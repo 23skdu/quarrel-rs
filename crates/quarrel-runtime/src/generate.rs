@@ -71,19 +71,26 @@ pub fn generate(
     prompt: &[u32],
     options: &GenerationOptions,
 ) -> Result<Vec<u32>, RuntimeError> {
-    let context_length = session.model().config().context_length;
-    let eos_token = session.model().config().eos_token;
+    let config = session.model().config();
+    let context_length = config.context_length;
+    let eos_token = config.eos_token;
+    let eot_token = config.eot_token;
     session.reset();
     generate_with(
         prompt,
         options,
         context_length,
         eos_token,
+        eot_token,
         |token, position| session.forward(token, position),
     )
 }
 
 /// Generate tokens from an already-encoded prompt using a GPU-resident session.
+///
+/// Prefills prompt tokens `0..prompt.len() - 1` without invoking the final
+/// `lm_head` projection, and uses device-side argmax when `options.temperature <= 0.0`
+/// so greedy decoding never downloads the full vocabulary logits over PCIe.
 ///
 /// # Errors
 ///
@@ -94,16 +101,72 @@ pub fn generate_gpu(
     prompt: &[u32],
     options: &GenerationOptions,
 ) -> Result<Vec<u32>, RuntimeError> {
-    let context_length = session.model().config().context_length;
-    let eos_token = session.model().config().eos_token;
+    options.validate()?;
+    if prompt.is_empty() {
+        return Err(RuntimeError::Generation(
+            "prompt must contain at least one token".to_owned(),
+        ));
+    }
+    let config = session.model().config();
+    let context_length = if session.offload_plan().gpu_layers() > 0 {
+        session.max_seq().min(config.context_length)
+    } else {
+        config.context_length
+    };
+    if prompt.len() > context_length {
+        return Err(RuntimeError::ContextLength {
+            actual: prompt.len(),
+            limit: context_length,
+        });
+    }
+    let eos_token = config.eos_token;
+    let eot_token = config.eot_token;
     session.reset();
-    generate_with(
-        prompt,
-        options,
-        context_length,
-        eos_token,
-        |token, position| session.forward(token, position),
-    )
+
+    // Prefill all prompt tokens except the last without running `lm_head`.
+    let mut position = 0;
+    for &token in &prompt[..prompt.len() - 1] {
+        session.forward_prefill(token, position)?;
+        position += 1;
+    }
+
+    // Fast greedy path: device-side argmax avoids downloading vocab logits.
+    if options.temperature <= 0.0 {
+        let mut generated = Vec::with_capacity(options.max_new_tokens);
+        let mut next = session.forward_greedy(prompt[prompt.len() - 1], position)?;
+        position += 1;
+        for step in 0..options.max_new_tokens {
+            if options.stop_on_eos && (next == eos_token || eot_token == Some(next)) {
+                break;
+            }
+            generated.push(next);
+            if step + 1 >= options.max_new_tokens || position >= context_length {
+                break;
+            }
+            next = session.forward_greedy(next, position)?;
+            position += 1;
+        }
+        return Ok(generated);
+    }
+
+    // Temperature/top-k/top-p sampling path: download logits for host sampler.
+    let mut logits = session.forward(prompt[prompt.len() - 1], position)?;
+    position += 1;
+    let mut rng = Rng::new(options.seed);
+    let mut generated = Vec::with_capacity(options.max_new_tokens);
+    for step in 0..options.max_new_tokens {
+        let next = sample(&logits, options, &mut rng)?;
+        if options.stop_on_eos && (next == eos_token || eot_token == Some(next)) {
+            break;
+        }
+        generated.push(next);
+        if step + 1 >= options.max_new_tokens || position >= context_length {
+            break;
+        }
+        logits = session.forward(next, position)?;
+        position += 1;
+    }
+    Ok(generated)
 }
 
 fn generate_with<F>(
@@ -111,6 +174,7 @@ fn generate_with<F>(
     options: &GenerationOptions,
     context_length: usize,
     eos_token: u32,
+    eot_token: Option<u32>,
     mut forward: F,
 ) -> Result<Vec<u32>, RuntimeError>
 where
@@ -140,7 +204,7 @@ where
     let mut generated = Vec::with_capacity(options.max_new_tokens);
     for _ in 0..options.max_new_tokens {
         let next = sample(&logits, options, &mut rng)?;
-        if options.stop_on_eos && next == eos_token {
+        if options.stop_on_eos && (next == eos_token || eot_token == Some(next)) {
             break;
         }
         generated.push(next);
@@ -321,22 +385,30 @@ mod tests {
             ..GenerationOptions::default()
         };
         // Empty prompt rejected.
-        assert!(generate_with(&[], &opts, 8, 99, |_, _| Ok(vec![1.0])).is_err());
+        assert!(generate_with(&[], &opts, 8, 99, None, |_, _| Ok(vec![1.0])).is_err());
         // Prompt exceeding context limit rejected.
         assert!(matches!(
-            generate_with(&[1, 2, 3], &opts, 2, 99, |_, _| Ok(vec![1.0])),
+            generate_with(&[1, 2, 3], &opts, 2, 99, None, |_, _| Ok(vec![1.0])),
             Err(RuntimeError::ContextLength {
                 actual: 3,
                 limit: 2
             })
         ));
         // Stops cleanly on EOS token (id 2).
-        let ids = generate_with(&[0], &opts, 8, 2, |_tok, pos| {
+        let ids = generate_with(&[0], &opts, 8, 2, None, |_tok, pos| {
             let mut logits = vec![0.0f32; 4];
             logits[(pos + 1).min(2)] = 5.0;
             Ok(logits)
         })
         .unwrap();
         assert_eq!(ids, vec![1]);
+        // Also stops cleanly on EOT token (id 3) even when eos_token is 99.
+        let ids_eot = generate_with(&[0], &opts, 8, 99, Some(3), |_tok, pos| {
+            let mut logits = vec![0.0f32; 4];
+            logits[(pos + 1).min(3)] = 5.0;
+            Ok(logits)
+        })
+        .unwrap();
+        assert_eq!(ids_eot, vec![1, 2]);
     }
 }

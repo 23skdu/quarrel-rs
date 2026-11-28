@@ -22,45 +22,102 @@ enum GpuWeight {
     F32(CudaSlice<f32>),
     F16(CudaSlice<u16>),
     Q4K(CudaSlice<u8>),
+    Q5_0(CudaSlice<u8>),
     Q8_0(CudaSlice<u8>),
     Q4_0(CudaSlice<u8>),
     Q6K(CudaSlice<u8>),
 }
 
 impl GpuWeight {
-    fn matvec(
+    fn matvec_into(
         &self,
         cuda: &CudaDeviceHandle,
         x: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
         rows: usize,
         cols: usize,
-    ) -> Result<CudaSlice<f32>, CudaError> {
+    ) -> Result<(), CudaError> {
         match self {
-            Self::F32(w) => cuda.matvec_f32_dev(w, x, rows, cols),
-            Self::F16(w) => cuda.matvec_f16_dev(w, x, rows, cols),
-            Self::Q4K(w) => cuda.matvec_q4_k_dev(w, x, rows, cols),
-            Self::Q8_0(w) => cuda.matvec_q8_0_dev(w, x, rows, cols),
-            Self::Q4_0(w) => cuda.matvec_q4_0_dev(w, x, rows, cols),
-            Self::Q6K(w) => cuda.matvec_q6_k_dev(w, x, rows, cols),
+            Self::F32(w) => cuda.matvec_f32_dev_into(w, x, out, rows, cols),
+            Self::F16(w) => cuda.matvec_f16_dev_into(w, x, out, rows, cols),
+            Self::Q4K(w) => cuda.matvec_q4_k_dev_into(w, x, out, rows, cols),
+            Self::Q5_0(w) => cuda.matvec_q5_0_dev_into(w, x, out, rows, cols),
+            Self::Q8_0(w) => cuda.matvec_q8_0_dev_into(w, x, out, rows, cols),
+            Self::Q4_0(w) => cuda.matvec_q4_0_dev_into(w, x, out, rows, cols),
+            Self::Q6K(w) => cuda.matvec_q6_k_dev_into(w, x, out, rows, cols),
         }
     }
 }
+
+struct GpuProjection {
+    name: String,
+    weight: GpuWeight,
+    rows: usize,
+    cols: usize,
+}
+
+struct GpuLayer {
+    attn_norm: CudaSlice<f32>,
+    ffn_norm: CudaSlice<f32>,
+    attn_q_norm: Option<CudaSlice<f32>>,
+    attn_k_norm: Option<CudaSlice<f32>>,
+    post_attn_norm: Option<CudaSlice<f32>>,
+    post_ffw_norm: Option<CudaSlice<f32>>,
+    attn_q: GpuProjection,
+    attn_k: GpuProjection,
+    attn_v: GpuProjection,
+    attn_output: GpuProjection,
+    ffn_gate: GpuProjection,
+    ffn_up: GpuProjection,
+    ffn_down: GpuProjection,
+    theta: f32,
+    window: usize,
+}
+
+struct GpuScratch {
+    x_host: Vec<f32>,
+    x: CudaSlice<f32>,
+    normed: CudaSlice<f32>,
+    q: CudaSlice<f32>,
+    k: CudaSlice<f32>,
+    v: CudaSlice<f32>,
+    attended: CudaSlice<f32>,
+    attn_out: CudaSlice<f32>,
+    post_norm: CudaSlice<f32>,
+    gate: CudaSlice<f32>,
+    up: CudaSlice<f32>,
+    activated: CudaSlice<f32>,
+    ffn_out: CudaSlice<f32>,
+    logits: Option<CudaSlice<f32>>,
+    argmax_vals: CudaSlice<f32>,
+    argmax_idxs: CudaSlice<u32>,
+}
+
+/// Default per-session KV cache sequence cap for GPU sessions (keeps VRAM modest
+/// on 32k+ context models while remaining overridable via [`GpuForwardPass::with_config`]).
+const DEFAULT_GPU_MAX_SEQ: usize = 4096;
 
 /// GPU-resident forward pass with optional partial `-ngl` offload and LoRA hot-swap.
 pub struct GpuForwardPass<'a> {
     model: &'a Model,
     cuda: CudaDeviceHandle,
     plan: LayerOffloadPlan,
-    /// Projection weights stored on device in their compact native/FP16 form.
-    weights: HashMap<String, (GpuWeight, usize, usize)>,
-    /// 1-D normalization vectors kept in FP32 on device.
-    norms: HashMap<String, CudaSlice<f32>>,
+    /// Pre-indexed per-layer GPU weights and norms (zero string formatting on hot path).
+    layers: Vec<GpuLayer>,
+    /// Final RMSNorm vector (present when `cpu_layers == 0`).
+    output_norm: Option<CudaSlice<f32>>,
+    /// Output projection / tied embedding head (present when `cpu_layers == 0`).
+    lm_head: Option<GpuProjection>,
     /// Device-resident merged LoRA weights, invalidated when `lora_revision` changes.
     lora_weights: HashMap<String, (CudaSlice<f32>, usize, usize)>,
     lora_revision: u64,
     /// Per-GPU-layer KV cache on device.
     kv_keys: Vec<CudaSlice<f32>>,
     kv_values: Vec<CudaSlice<f32>>,
+    /// Maximum sequence length allocated in the GPU KV cache.
+    max_seq: usize,
+    /// Reusable device scratch buffers (zero CUDA mallocs per token).
+    scratch: Option<GpuScratch>,
     /// CPU fallback session for trailing layers (`gpu_layers..block_count`).
     cpu_tail: InferenceSession<'a>,
     kv_len: usize,
@@ -114,81 +171,114 @@ impl<'a> GpuForwardPass<'a> {
         let kdim = config.key_dim();
         let vdim = config.value_dim();
 
-        let mut weights = HashMap::new();
-        let mut norms = HashMap::new();
-
+        let mut layers = Vec::with_capacity(plan.gpu_layers());
         for layer in 0..plan.gpu_layers() {
             let prefix = format!("blk.{layer}");
             let layer_norms = model.layer_norms(layer);
-            norms.insert(
-                format!("{prefix}.attn_norm"),
-                cuda.upload_f32(&layer_norms.attn).map_err(map_cuda)?,
-            );
-            norms.insert(
-                format!("{prefix}.ffn_norm"),
-                cuda.upload_f32(&layer_norms.ffn).map_err(map_cuda)?,
-            );
-            if let Some(qn) = &layer_norms.q {
-                norms.insert(
-                    format!("{prefix}.attn_q_norm"),
-                    cuda.upload_f32(qn).map_err(map_cuda)?,
-                );
-            }
-            if let Some(kn) = &layer_norms.k {
-                norms.insert(
-                    format!("{prefix}.attn_k_norm"),
-                    cuda.upload_f32(kn).map_err(map_cuda)?,
-                );
-            }
-            if let Some(pa) = &layer_norms.post_attn {
-                norms.insert(
-                    format!("{prefix}.post_attn_norm"),
-                    cuda.upload_f32(pa).map_err(map_cuda)?,
-                );
-            }
-            if let Some(pf) = &layer_norms.post_ffw {
-                norms.insert(
-                    format!("{prefix}.post_ffw_norm"),
-                    cuda.upload_f32(pf).map_err(map_cuda)?,
-                );
-            }
+            let attn_norm = cuda.upload_f32(&layer_norms.attn).map_err(map_cuda)?;
+            let ffn_norm = cuda.upload_f32(&layer_norms.ffn).map_err(map_cuda)?;
+            let attn_q_norm = match &layer_norms.q {
+                Some(qn) => Some(cuda.upload_f32(qn).map_err(map_cuda)?),
+                None => None,
+            };
+            let attn_k_norm = match &layer_norms.k {
+                Some(kn) => Some(cuda.upload_f32(kn).map_err(map_cuda)?),
+                None => None,
+            };
+            let post_attn_norm = match &layer_norms.post_attn {
+                Some(pa) => Some(cuda.upload_f32(pa).map_err(map_cuda)?),
+                None => None,
+            };
+            let post_ffw_norm = match &layer_norms.post_ffw {
+                Some(pf) => Some(cuda.upload_f32(pf).map_err(map_cuda)?),
+                None => None,
+            };
 
-            for (suffix, rows, cols) in [
-                ("attn_q.weight", qdim, hidden),
-                ("attn_k.weight", kdim, hidden),
-                ("attn_v.weight", vdim, hidden),
-                ("attn_output.weight", hidden, qdim),
-                ("ffn_gate.weight", intermediate, hidden),
-                ("ffn_up.weight", intermediate, hidden),
-                ("ffn_down.weight", hidden, intermediate),
-            ] {
-                let name = format!("{prefix}.{suffix}");
-                let w = upload_projection(model, &cuda, &name, rows, cols)?;
-                weights.insert(name, (w, rows, cols));
-            }
+            let load_proj =
+                |suffix: &str, rows: usize, cols: usize| -> Result<GpuProjection, RuntimeError> {
+                    let name = format!("{prefix}.{suffix}");
+                    let weight = upload_projection(model, &cuda, &name, rows, cols)?;
+                    Ok(GpuProjection {
+                        name,
+                        weight,
+                        rows,
+                        cols,
+                    })
+                };
+
+            layers.push(GpuLayer {
+                attn_norm,
+                ffn_norm,
+                attn_q_norm,
+                attn_k_norm,
+                post_attn_norm,
+                post_ffw_norm,
+                attn_q: load_proj("attn_q.weight", qdim, hidden)?,
+                attn_k: load_proj("attn_k.weight", kdim, hidden)?,
+                attn_v: load_proj("attn_v.weight", vdim, hidden)?,
+                attn_output: load_proj("attn_output.weight", hidden, qdim)?,
+                ffn_gate: load_proj("ffn_gate.weight", intermediate, hidden)?,
+                ffn_up: load_proj("ffn_up.weight", intermediate, hidden)?,
+                ffn_down: load_proj("ffn_down.weight", hidden, intermediate)?,
+                theta: config.rope_theta_for_layer(layer),
+                window: config.attention_window(layer),
+            });
         }
 
-        // Only upload final output norm & lm_head when all layers run on GPU;
-        // when trailing layers run on CPU, final norm + logits run on CPU without
-        // an extra host->device round-trip.
-        if plan.cpu_layers() == 0 {
-            norms.insert(
-                "output_norm".to_owned(),
-                cuda.upload_f32(model.output_norm()).map_err(map_cuda)?,
-            );
+        // Only upload final output norm & lm_head when all layers run on GPU.
+        let (output_norm, lm_head) = if plan.cpu_layers() == 0 {
+            let on = cuda.upload_f32(model.output_norm()).map_err(map_cuda)?;
             let lm_name = model.lm_head_tensor_name();
             let lm_w = upload_projection(model, &cuda, lm_name, config.vocab_size, hidden)?;
-            weights.insert(lm_name.to_owned(), (lm_w, config.vocab_size, hidden));
-        }
+            (
+                Some(on),
+                Some(GpuProjection {
+                    name: lm_name.to_owned(),
+                    weight: lm_w,
+                    rows: config.vocab_size,
+                    cols: hidden,
+                }),
+            )
+        } else {
+            (None, None)
+        };
 
-        // Device-resident KV cache for offloaded layers only.
+        // Device-resident KV cache and reusable scratch buffers for offloaded layers.
+        let max_seq = config.context_length.min(DEFAULT_GPU_MAX_SEQ);
         let mut kv_keys = Vec::with_capacity(plan.gpu_layers());
         let mut kv_values = Vec::with_capacity(plan.gpu_layers());
-        let max_seq = config.context_length;
         for _ in 0..plan.gpu_layers() {
             kv_keys.push(cuda.alloc_f32(max_seq * kdim).map_err(map_cuda)?);
             kv_values.push(cuda.alloc_f32(max_seq * vdim).map_err(map_cuda)?);
         }
+
+        let scratch = if plan.gpu_layers() > 0 {
+            let logits = if plan.cpu_layers() == 0 {
+                Some(cuda.alloc_f32(config.vocab_size).map_err(map_cuda)?)
+            } else {
+                None
+            };
+            Some(GpuScratch {
+                x_host: vec![0.0f32; hidden],
+                x: cuda.alloc_f32(hidden).map_err(map_cuda)?,
+                normed: cuda.alloc_f32(hidden).map_err(map_cuda)?,
+                q: cuda.alloc_f32(qdim).map_err(map_cuda)?,
+                k: cuda.alloc_f32(kdim).map_err(map_cuda)?,
+                v: cuda.alloc_f32(vdim).map_err(map_cuda)?,
+                attended: cuda.alloc_f32(qdim).map_err(map_cuda)?,
+                attn_out: cuda.alloc_f32(hidden).map_err(map_cuda)?,
+                post_norm: cuda.alloc_f32(hidden).map_err(map_cuda)?,
+                gate: cuda.alloc_f32(intermediate).map_err(map_cuda)?,
+                up: cuda.alloc_f32(intermediate).map_err(map_cuda)?,
+                activated: cuda.alloc_f32(intermediate).map_err(map_cuda)?,
+                ffn_out: cuda.alloc_f32(hidden).map_err(map_cuda)?,
+                logits,
+                argmax_vals: cuda.alloc_f32(256).map_err(map_cuda)?,
+                argmax_idxs: cuda.alloc_u32(256).map_err(map_cuda)?,
+            })
+        } else {
+            None
+        };
 
         let lora_revision = model.lora_revision()?;
         let cpu_tail = InferenceSession::new(model);
@@ -197,12 +287,15 @@ impl<'a> GpuForwardPass<'a> {
             model,
             cuda,
             plan,
-            weights,
-            norms,
+            layers,
+            output_norm,
+            lm_head,
             lora_weights: HashMap::new(),
             lora_revision,
             kv_keys,
             kv_values,
+            max_seq,
+            scratch,
             cpu_tail,
             kv_len: 0,
         })
@@ -232,6 +325,12 @@ impl<'a> GpuForwardPass<'a> {
         self.kv_len
     }
 
+    /// Maximum sequence length allocated in this GPU session's KV cache.
+    #[must_use]
+    pub const fn max_seq(&self) -> usize {
+        self.max_seq
+    }
+
     /// Persistent VRAM currently accounted for weights, norms and KV buffers.
     #[must_use]
     pub fn vram_allocated_bytes(&self) -> u64 {
@@ -253,123 +352,82 @@ impl<'a> GpuForwardPass<'a> {
         Ok(())
     }
 
-    fn project_dev(
-        &mut self,
-        name: &str,
-        x: &CudaSlice<f32>,
-        rows: usize,
-        cols: usize,
-    ) -> Result<CudaSlice<f32>, RuntimeError> {
-        if let Some(merged) = self.model.merged_lora_weight(name)? {
-            if !self.lora_weights.contains_key(name) {
-                let d_w = self.cuda.upload_f32(&merged).map_err(map_cuda)?;
-                self.lora_weights.insert(name.to_owned(), (d_w, rows, cols));
-            }
-            let (d_w, r, c) = &self.lora_weights[name];
-            return self.cuda.matvec_f32_dev(d_w, x, *r, *c).map_err(map_cuda);
-        }
-        let (w, r, c) = self.weights.get(name).ok_or_else(|| {
-            RuntimeError::Generation(format!("missing GPU weight tensor {name:?}"))
-        })?;
-        w.matvec(&self.cuda, x, *r, *c).map_err(map_cuda)
-    }
-
-    /// Run one token through the model and return unnormalized logits.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for out-of-range tokens or positions, non-sequential
-    /// positions, or CUDA execution failures.
-    pub fn forward(&mut self, token: u32, position: usize) -> Result<Vec<f32>, RuntimeError> {
-        self.sync_lora_cache()?;
+    fn run_gpu_layers(&mut self, token: u32, position: usize) -> Result<(), RuntimeError> {
         let config = self.model.config();
         let hidden = config.hidden_size;
         let intermediate = config.intermediate_size;
-        let qdim = config.query_dim();
         let kdim = config.key_dim();
         let vdim = config.value_dim();
         let eps = config.rms_epsilon;
         let gemma = config.architecture == Architecture::Gemma3;
-
-        if token as usize >= config.vocab_size {
-            return Err(RuntimeError::TokenId {
-                id: token,
-                vocab_size: config.vocab_size,
-            });
-        }
-        if position >= config.context_length {
-            return Err(RuntimeError::ContextLength {
-                actual: position + 1,
-                limit: config.context_length,
-            });
-        }
-        if position != self.kv_len {
-            return Err(RuntimeError::Generation(format!(
-                "session at {}, cannot run {position}",
-                self.kv_len
-            )));
-        }
-
-        // Token embedding on CPU (never materialises the vocabulary table).
-        let mut x_host = vec![0.0f32; hidden];
-        self.model.embedding(token, &mut x_host)?;
-        if gemma {
-            let scale = (hidden as f32).sqrt();
-            for v in &mut x_host {
-                *v *= scale;
-            }
-        }
-
-        // Pure CPU split (`gpu_layers == 0`): execute every layer on CPU directly.
-        if self.plan.gpu_layers() == 0 {
-            for layer in 0..config.block_count {
-                self.cpu_tail.run_layer(layer, position, &mut x_host)?;
-            }
-            let logits = self.cpu_tail.run_final_logits(&x_host)?;
-            self.kv_len += 1;
-            return Ok(logits);
-        }
-
-        let mut x = self.cuda.upload_f32(&x_host).map_err(map_cuda)?;
-
         let rotary = config.rope_dimension;
         let neox = config.rope_type() == RopeType::NeoX;
         let scale_attn = config.attention_scale();
 
-        for layer in 0..self.plan.gpu_layers() {
-            let prefix = format!("blk.{layer}");
-            let theta = config.rope_theta_for_layer(layer);
+        let scratch = self
+            .scratch
+            .as_mut()
+            .ok_or_else(|| RuntimeError::Generation("GPU scratch not initialized".into()))?;
 
-            let w_attn = &self.norms[&format!("{prefix}.attn_norm")];
-            let attn_norm_out = self
-                .cuda
-                .rmsnorm_dev(&x, w_attn, eps, hidden)
+        // Token embedding on CPU (never materialises the vocabulary table).
+        self.model.embedding(token, &mut scratch.x_host)?;
+        if gemma {
+            let scale = (hidden as f32).sqrt();
+            for v in &mut scratch.x_host {
+                *v *= scale;
+            }
+        }
+        self.cuda
+            .copy_htod_into(&scratch.x_host, &mut scratch.x)
+            .map_err(map_cuda)?;
+
+        let has_active_lora = self.model.active_lora()?.is_some();
+
+        for layer_idx in 0..self.layers.len() {
+            let layer = &self.layers[layer_idx];
+            self.cuda
+                .rmsnorm_dev_into(
+                    &scratch.x,
+                    &layer.attn_norm,
+                    &mut scratch.normed,
+                    eps,
+                    hidden,
+                )
                 .map_err(map_cuda)?;
 
-            let mut q = self.project_dev(
-                &format!("{prefix}.attn_q.weight"),
-                &attn_norm_out,
-                qdim,
-                hidden,
+            project_into(
+                self.model,
+                &self.cuda,
+                &mut self.lora_weights,
+                has_active_lora,
+                &layer.attn_q,
+                &scratch.normed,
+                &mut scratch.q,
             )?;
-            let mut k = self.project_dev(
-                &format!("{prefix}.attn_k.weight"),
-                &attn_norm_out,
-                kdim,
-                hidden,
+            project_into(
+                self.model,
+                &self.cuda,
+                &mut self.lora_weights,
+                has_active_lora,
+                &layer.attn_k,
+                &scratch.normed,
+                &mut scratch.k,
             )?;
-            let v = self.project_dev(
-                &format!("{prefix}.attn_v.weight"),
-                &attn_norm_out,
-                vdim,
-                hidden,
+            project_into(
+                self.model,
+                &self.cuda,
+                &mut self.lora_weights,
+                has_active_lora,
+                &layer.attn_v,
+                &scratch.normed,
+                &mut scratch.v,
             )?;
 
             if gemma {
-                if let Some(wq_norm) = self.norms.get(&format!("{prefix}.attn_q_norm")) {
+                if let Some(wq_norm) = &layer.attn_q_norm {
                     self.cuda
                         .head_rmsnorm_dev(
-                            &mut q,
+                            &mut scratch.q,
                             wq_norm,
                             config.head_count,
                             config.key_length,
@@ -377,10 +435,10 @@ impl<'a> GpuForwardPass<'a> {
                         )
                         .map_err(map_cuda)?;
                 }
-                if let Some(wk_norm) = self.norms.get(&format!("{prefix}.attn_k_norm")) {
+                if let Some(wk_norm) = &layer.attn_k_norm {
                     self.cuda
                         .head_rmsnorm_dev(
-                            &mut k,
+                            &mut scratch.k,
                             wk_norm,
                             config.head_count_kv,
                             config.key_length,
@@ -392,23 +450,23 @@ impl<'a> GpuForwardPass<'a> {
 
             self.cuda
                 .rope_dev(
-                    &mut q,
+                    &mut scratch.q,
                     config.head_count,
                     config.key_length,
                     rotary,
                     position,
-                    theta,
+                    layer.theta,
                     neox,
                 )
                 .map_err(map_cuda)?;
             self.cuda
                 .rope_dev(
-                    &mut k,
+                    &mut scratch.k,
                     config.head_count_kv,
                     config.key_length,
                     rotary,
                     position,
-                    theta,
+                    layer.theta,
                     neox,
                 )
                 .map_err(map_cuda)?;
@@ -416,27 +474,25 @@ impl<'a> GpuForwardPass<'a> {
             if gemma {
                 let q_scale = 1.0 / (config.key_length as f32).sqrt();
                 self.cuda
-                    .scale_in_place_dev(&mut q, q_scale)
+                    .scale_in_place_dev(&mut scratch.q, q_scale)
                     .map_err(map_cuda)?;
             }
 
-            // Append K/V directly into the device-resident KV cache slot.
             self.cuda
-                .kv_write_dev(&mut self.kv_keys[layer], &k, position, kdim)
+                .kv_write_dev(&mut self.kv_keys[layer_idx], &scratch.k, position, kdim)
                 .map_err(map_cuda)?;
             self.cuda
-                .kv_write_dev(&mut self.kv_values[layer], &v, position, vdim)
+                .kv_write_dev(&mut self.kv_values[layer_idx], &scratch.v, position, vdim)
                 .map_err(map_cuda)?;
 
-            let window = config.attention_window(layer);
-            let start_pos = position.saturating_sub(window.saturating_sub(1));
+            let start_pos = position.saturating_sub(layer.window.saturating_sub(1));
             let seq_len = position + 1;
-            let attended = self
-                .cuda
-                .attention_window_dev(
-                    &q,
-                    &self.kv_keys[layer],
-                    &self.kv_values[layer],
+            self.cuda
+                .attention_window_dev_into(
+                    &scratch.q,
+                    &self.kv_keys[layer_idx],
+                    &self.kv_values[layer_idx],
+                    &mut scratch.attended,
                     config.head_count,
                     config.head_count_kv,
                     config.key_length,
@@ -446,76 +502,282 @@ impl<'a> GpuForwardPass<'a> {
                 )
                 .map_err(map_cuda)?;
 
-            let mut attn_out = self.project_dev(
-                &format!("{prefix}.attn_output.weight"),
-                &attended,
-                hidden,
-                qdim,
+            project_into(
+                self.model,
+                &self.cuda,
+                &mut self.lora_weights,
+                has_active_lora,
+                &layer.attn_output,
+                &scratch.attended,
+                &mut scratch.attn_out,
             )?;
 
-            if gemma && let Some(wpa) = self.norms.get(&format!("{prefix}.post_attn_norm")) {
-                attn_out = self
-                    .cuda
-                    .rmsnorm_dev(&attn_out, wpa, eps, hidden)
-                    .map_err(map_cuda)?;
-            }
-
-            self.cuda
-                .add_assign_dev(&mut x, &attn_out, hidden)
-                .map_err(map_cuda)?;
-
-            let w_ffn = &self.norms[&format!("{prefix}.ffn_norm")];
-            let ffn_normed = self
-                .cuda
-                .rmsnorm_dev(&x, w_ffn, eps, hidden)
-                .map_err(map_cuda)?;
-
-            let gate = self.project_dev(
-                &format!("{prefix}.ffn_gate.weight"),
-                &ffn_normed,
-                intermediate,
-                hidden,
-            )?;
-            let up = self.project_dev(
-                &format!("{prefix}.ffn_up.weight"),
-                &ffn_normed,
-                intermediate,
-                hidden,
-            )?;
-
-            let activated = if gemma {
+            if gemma && let Some(wpa) = &layer.post_attn_norm {
                 self.cuda
-                    .geglu_tanh_dev(&gate, &up, intermediate)
-                    .map_err(map_cuda)?
+                    .rmsnorm_dev_into(&scratch.attn_out, wpa, &mut scratch.post_norm, eps, hidden)
+                    .map_err(map_cuda)?;
+                self.cuda
+                    .add_assign_dev(&mut scratch.x, &scratch.post_norm, hidden)
+                    .map_err(map_cuda)?;
             } else {
                 self.cuda
-                    .swiglu_dev(&gate, &up, intermediate)
-                    .map_err(map_cuda)?
-            };
-
-            let mut ffn_out = self.project_dev(
-                &format!("{prefix}.ffn_down.weight"),
-                &activated,
-                hidden,
-                intermediate,
-            )?;
-
-            if gemma && let Some(wpf) = self.norms.get(&format!("{prefix}.post_ffw_norm")) {
-                ffn_out = self
-                    .cuda
-                    .rmsnorm_dev(&ffn_out, wpf, eps, hidden)
+                    .add_assign_dev(&mut scratch.x, &scratch.attn_out, hidden)
                     .map_err(map_cuda)?;
             }
 
             self.cuda
-                .add_assign_dev(&mut x, &ffn_out, hidden)
+                .rmsnorm_dev_into(
+                    &scratch.x,
+                    &layer.ffn_norm,
+                    &mut scratch.normed,
+                    eps,
+                    hidden,
+                )
                 .map_err(map_cuda)?;
+
+            project_into(
+                self.model,
+                &self.cuda,
+                &mut self.lora_weights,
+                has_active_lora,
+                &layer.ffn_gate,
+                &scratch.normed,
+                &mut scratch.gate,
+            )?;
+            project_into(
+                self.model,
+                &self.cuda,
+                &mut self.lora_weights,
+                has_active_lora,
+                &layer.ffn_up,
+                &scratch.normed,
+                &mut scratch.up,
+            )?;
+
+            if gemma {
+                self.cuda
+                    .geglu_tanh_dev_into(
+                        &scratch.gate,
+                        &scratch.up,
+                        &mut scratch.activated,
+                        intermediate,
+                    )
+                    .map_err(map_cuda)?;
+            } else {
+                self.cuda
+                    .swiglu_dev_into(
+                        &scratch.gate,
+                        &scratch.up,
+                        &mut scratch.activated,
+                        intermediate,
+                    )
+                    .map_err(map_cuda)?;
+            }
+
+            project_into(
+                self.model,
+                &self.cuda,
+                &mut self.lora_weights,
+                has_active_lora,
+                &layer.ffn_down,
+                &scratch.activated,
+                &mut scratch.ffn_out,
+            )?;
+
+            if gemma && let Some(wpf) = &layer.post_ffw_norm {
+                self.cuda
+                    .rmsnorm_dev_into(&scratch.ffn_out, wpf, &mut scratch.post_norm, eps, hidden)
+                    .map_err(map_cuda)?;
+                self.cuda
+                    .add_assign_dev(&mut scratch.x, &scratch.post_norm, hidden)
+                    .map_err(map_cuda)?;
+            } else {
+                self.cuda
+                    .add_assign_dev(&mut scratch.x, &scratch.ffn_out, hidden)
+                    .map_err(map_cuda)?;
+            }
         }
+        Ok(())
+    }
+
+    fn validate_step(&self, token: u32, position: usize) -> Result<(), RuntimeError> {
+        let config = self.model.config();
+        if token as usize >= config.vocab_size {
+            return Err(RuntimeError::TokenId {
+                id: token,
+                vocab_size: config.vocab_size,
+            });
+        }
+        let limit = if self.plan.gpu_layers() > 0 {
+            self.max_seq.min(config.context_length)
+        } else {
+            config.context_length
+        };
+        if position >= limit {
+            return Err(RuntimeError::ContextLength {
+                actual: position + 1,
+                limit,
+            });
+        }
+        if position != self.kv_len {
+            return Err(RuntimeError::Generation(format!(
+                "session at {}, cannot run {position}",
+                self.kv_len
+            )));
+        }
+        Ok(())
+    }
+
+    /// Prefill one prompt token into the KV cache without running the final
+    /// `lm_head` vocabulary projection (saves ~70% of prefill bandwidth on large
+    /// vocabularies such as Gemma 3's 262k table).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for out-of-range tokens or positions, non-sequential
+    /// positions, or CUDA execution failures.
+    pub fn forward_prefill(&mut self, token: u32, position: usize) -> Result<(), RuntimeError> {
+        self.sync_lora_cache()?;
+        self.validate_step(token, position)?;
+        let config = self.model.config();
+        let hidden = config.hidden_size;
+        let gemma = config.architecture == Architecture::Gemma3;
+
+        if self.plan.gpu_layers() == 0 {
+            let mut x_host = vec![0.0f32; hidden];
+            self.model.embedding(token, &mut x_host)?;
+            if gemma {
+                let scale = (hidden as f32).sqrt();
+                for v in &mut x_host {
+                    *v *= scale;
+                }
+            }
+            for layer in 0..config.block_count {
+                self.cpu_tail.run_layer(layer, position, &mut x_host)?;
+            }
+            self.kv_len += 1;
+            return Ok(());
+        }
+
+        self.run_gpu_layers(token, position)?;
+        if self.plan.cpu_layers() > 0 {
+            let scratch = self.scratch.as_ref().expect("gpu scratch");
+            let mut x_tail = self.cuda.download_f32(&scratch.x).map_err(map_cuda)?;
+            for layer in self.plan.gpu_layers()..config.block_count {
+                self.cpu_tail.run_layer(layer, position, &mut x_tail)?;
+            }
+        }
+        self.kv_len += 1;
+        Ok(())
+    }
+
+    /// Run one token through the model and return the greedy argmax token id
+    /// directly from the GPU without downloading the full vocabulary logits.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid inputs, non-finite logits, or CUDA failures.
+    pub fn forward_greedy(&mut self, token: u32, position: usize) -> Result<u32, RuntimeError> {
+        if self.plan.cpu_layers() > 0 || self.plan.gpu_layers() == 0 {
+            let logits = self.forward(token, position)?;
+            return logits
+                .iter()
+                .enumerate()
+                .max_by(|l, r| l.1.total_cmp(r.1).then_with(|| r.0.cmp(&l.0)))
+                .map(|(idx, _)| idx as u32)
+                .ok_or_else(|| RuntimeError::Generation("no logits to sample".into()));
+        }
+
+        self.sync_lora_cache()?;
+        self.validate_step(token, position)?;
+        self.run_gpu_layers(token, position)?;
+
+        let config = self.model.config();
+        let hidden = config.hidden_size;
+        let eps = config.rms_epsilon;
+        let has_active_lora = self.model.active_lora()?.is_some();
+
+        let scratch = self
+            .scratch
+            .as_mut()
+            .ok_or_else(|| RuntimeError::Generation("GPU scratch not initialized".into()))?;
+        let won = self
+            .output_norm
+            .as_ref()
+            .ok_or_else(|| RuntimeError::Generation("missing GPU output_norm".into()))?;
+        let lm_head = self
+            .lm_head
+            .as_ref()
+            .ok_or_else(|| RuntimeError::Generation("missing GPU lm_head".into()))?;
+        let logits_dev = scratch
+            .logits
+            .as_mut()
+            .ok_or_else(|| RuntimeError::Generation("missing GPU logits scratch".into()))?;
+
+        self.cuda
+            .rmsnorm_dev_into(&scratch.x, won, &mut scratch.normed, eps, hidden)
+            .map_err(map_cuda)?;
+        project_into(
+            self.model,
+            &self.cuda,
+            &mut self.lora_weights,
+            has_active_lora,
+            lm_head,
+            &scratch.normed,
+            logits_dev,
+        )?;
+        let best = self
+            .cuda
+            .argmax_dev(
+                logits_dev,
+                &mut scratch.argmax_vals,
+                &mut scratch.argmax_idxs,
+                config.vocab_size,
+            )
+            .map_err(map_cuda)?;
+        self.kv_len += 1;
+        Ok(best)
+    }
+
+    /// Run one token through the model and return unnormalized logits.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for out-of-range tokens or positions, non-sequential
+    /// positions, or CUDA execution failures.
+    pub fn forward(&mut self, token: u32, position: usize) -> Result<Vec<f32>, RuntimeError> {
+        self.sync_lora_cache()?;
+        self.validate_step(token, position)?;
+        let config = self.model.config();
+        let hidden = config.hidden_size;
+        let eps = config.rms_epsilon;
+        let gemma = config.architecture == Architecture::Gemma3;
+
+        // Pure CPU split (`gpu_layers == 0`): execute every layer on CPU directly.
+        if self.plan.gpu_layers() == 0 {
+            let mut x_host = vec![0.0f32; hidden];
+            self.model.embedding(token, &mut x_host)?;
+            if gemma {
+                let scale = (hidden as f32).sqrt();
+                for v in &mut x_host {
+                    *v *= scale;
+                }
+            }
+            for layer in 0..config.block_count {
+                self.cpu_tail.run_layer(layer, position, &mut x_host)?;
+            }
+            let logits = self.cpu_tail.run_final_logits(&x_host)?;
+            self.kv_len += 1;
+            return Ok(logits);
+        }
+
+        self.run_gpu_layers(token, position)?;
 
         // Hybrid split: download activation once at the GPU→CPU boundary and
         // finish trailing layers + logits on CPU.
         if self.plan.cpu_layers() > 0 {
-            let mut x_tail = self.cuda.download_f32(&x).map_err(map_cuda)?;
+            let scratch = self.scratch.as_ref().expect("gpu scratch");
+            let mut x_tail = self.cuda.download_f32(&scratch.x).map_err(map_cuda)?;
             for layer in self.plan.gpu_layers()..config.block_count {
                 self.cpu_tail.run_layer(layer, position, &mut x_tail)?;
             }
@@ -525,17 +787,64 @@ impl<'a> GpuForwardPass<'a> {
         }
 
         // Full GPU path: final RMSNorm + lm_head on device, download logits.
-        let won = &self.norms["output_norm"];
-        let normed = self
-            .cuda
-            .rmsnorm_dev(&x, won, eps, hidden)
+        let has_active_lora = self.model.active_lora()?.is_some();
+        let scratch = self
+            .scratch
+            .as_mut()
+            .ok_or_else(|| RuntimeError::Generation("GPU scratch not initialized".into()))?;
+        let won = self
+            .output_norm
+            .as_ref()
+            .ok_or_else(|| RuntimeError::Generation("missing GPU output_norm".into()))?;
+        let lm_head = self
+            .lm_head
+            .as_ref()
+            .ok_or_else(|| RuntimeError::Generation("missing GPU lm_head".into()))?;
+        let logits_dev = scratch
+            .logits
+            .as_mut()
+            .ok_or_else(|| RuntimeError::Generation("missing GPU logits scratch".into()))?;
+
+        self.cuda
+            .rmsnorm_dev_into(&scratch.x, won, &mut scratch.normed, eps, hidden)
             .map_err(map_cuda)?;
-        let lm_name = self.model.lm_head_tensor_name();
-        let logits_dev = self.project_dev(lm_name, &normed, config.vocab_size, hidden)?;
-        let logits = self.cuda.download_f32(&logits_dev).map_err(map_cuda)?;
+        project_into(
+            self.model,
+            &self.cuda,
+            &mut self.lora_weights,
+            has_active_lora,
+            lm_head,
+            &scratch.normed,
+            logits_dev,
+        )?;
+        let logits = self.cuda.download_f32(logits_dev).map_err(map_cuda)?;
         self.kv_len += 1;
         Ok(logits)
     }
+}
+
+fn project_into(
+    model: &Model,
+    cuda: &CudaDeviceHandle,
+    lora_weights: &mut HashMap<String, (CudaSlice<f32>, usize, usize)>,
+    has_active_lora: bool,
+    proj: &GpuProjection,
+    x: &CudaSlice<f32>,
+    out: &mut CudaSlice<f32>,
+) -> Result<(), RuntimeError> {
+    if has_active_lora && let Some(merged) = model.merged_lora_weight(&proj.name)? {
+        if !lora_weights.contains_key(&proj.name) {
+            let d_w = cuda.upload_f32(&merged).map_err(map_cuda)?;
+            lora_weights.insert(proj.name.clone(), (d_w, proj.rows, proj.cols));
+        }
+        let (d_w, r, c) = &lora_weights[&proj.name];
+        return cuda
+            .matvec_f32_dev_into(d_w, x, out, *r, *c)
+            .map_err(map_cuda);
+    }
+    proj.weight
+        .matvec_into(cuda, x, out, proj.rows, proj.cols)
+        .map_err(map_cuda)
 }
 
 fn upload_projection(
@@ -556,6 +865,9 @@ fn upload_projection(
     }
     match tensor.dtype() {
         DType::Q4_K => Ok(GpuWeight::Q4K(
+            cuda.upload_u8(tensor.as_bytes()).map_err(map_cuda)?,
+        )),
+        DType::Q5_0 => Ok(GpuWeight::Q5_0(
             cuda.upload_u8(tensor.as_bytes()).map_err(map_cuda)?,
         )),
         DType::Q8_0 => Ok(GpuWeight::Q8_0(

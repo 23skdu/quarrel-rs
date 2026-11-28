@@ -88,11 +88,22 @@ pub struct ModelConfig {
     pub bos_token: u32,
     /// End-of-sequence token id.
     pub eos_token: u32,
+    /// End-of-turn token id (e.g. Gemma 3 `<end_of_turn>` = 106 or ChatML `<|im_end|>`).
+    pub eot_token: Option<u32>,
     /// Whether plain text prompts receive a BOS token automatically.
     pub add_bos: bool,
 }
 
 impl ModelConfig {
+    /// Whether `token` terminates generation (matches either [`Self::eos_token`]
+    /// or [`Self::eot_token`]).
+    #[must_use]
+    pub const fn is_stop_token(&self, token: u32) -> bool {
+        if token == self.eos_token {
+            return true;
+        }
+        matches!(self.eot_token, Some(eot) if token == eot)
+    }
     /// Width of the concatenated query projection.
     #[must_use]
     pub const fn query_dim(&self) -> usize {
@@ -212,6 +223,9 @@ impl ModelConfig {
                 .unwrap_or(6),
             bos_token: optional_u32(header, "tokenizer.ggml.bos_token_id")?.unwrap_or(0),
             eos_token: optional_u32(header, "tokenizer.ggml.eos_token_id")?.unwrap_or(0),
+            eot_token: optional_u32(header, "tokenizer.ggml.eot_token_id")?
+                .or_else(|| find_token_id(header, "<end_of_turn>"))
+                .or_else(|| find_token_id(header, "<|im_end|>")),
             add_bos: optional_bool(header, "tokenizer.ggml.add_bos_token")?.unwrap_or(false),
         };
         config.validate()?;
@@ -716,6 +730,16 @@ fn optional_usize(header: &GgufHeader, key: &str) -> Result<Option<usize>, Runti
             })
         })
         .transpose()
+}
+
+fn find_token_id(header: &GgufHeader, needle: &str) -> Option<u32> {
+    let MetadataValue::Array(items) = header.metadata.get("tokenizer.ggml.tokens")? else {
+        return None;
+    };
+    items.iter().enumerate().find_map(|(idx, val)| match val {
+        MetadataValue::String(s) if s == needle => u32::try_from(idx).ok(),
+        _ => None,
+    })
 }
 
 fn optional_u32(header: &GgufHeader, key: &str) -> Result<Option<u32>, RuntimeError> {

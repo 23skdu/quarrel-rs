@@ -170,6 +170,27 @@ fn gemma_3_270m_gpu_forward_pass_matches_cpu_logits() -> Result<(), Box<dyn Erro
             "Gemma 3 logit[{idx}] diverged: cpu={c} gpu={g}"
         );
     }
+
+    // Full greedy generation parity across CPU InferenceSession and CUDA GpuForwardPass (P10-04).
+    let opts = GenerationOptions {
+        max_new_tokens: 12,
+        ..GenerationOptions::default()
+    };
+    let cpu_tokens = quarrel_runtime::generate(&mut cpu_session, &prompt, &opts)?;
+    let gpu_tokens = quarrel_runtime::generate_gpu(&mut gpu, &prompt, &opts)?;
+    assert_eq!(
+        gpu_tokens, cpu_tokens,
+        "Gemma 3 GPU greedy generation diverged from CPU"
+    );
+    assert_eq!(
+        gpu_tokens,
+        [818, 5279, 529, 7001, 563, 9079, 236761],
+        "Gemma 3 GPU golden token ids"
+    );
+    assert_eq!(
+        tokenizer.decode(&gpu_tokens),
+        "The capital of France is Paris."
+    );
     Ok(())
 }
 

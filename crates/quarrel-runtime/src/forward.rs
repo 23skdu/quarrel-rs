@@ -216,6 +216,9 @@ impl<'a> InferenceSession<'a> {
                 quarrel_gguf::DType::Q4_K => {
                     cuda.matvec_q4_k(tensor.as_bytes(), input, rows, input.len())
                 }
+                quarrel_gguf::DType::Q5_0 => {
+                    cuda.matvec_q5_0(tensor.as_bytes(), input, rows, input.len())
+                }
                 quarrel_gguf::DType::Q8_0 => {
                     cuda.matvec_q8_0(tensor.as_bytes(), input, rows, input.len())
                 }
