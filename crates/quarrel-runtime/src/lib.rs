@@ -10,6 +10,8 @@
 pub mod error;
 pub mod forward;
 pub mod generate;
+#[cfg(feature = "cuda")]
+pub mod gpu_forward;
 pub mod lora;
 pub mod model;
 pub mod tokenizer;
@@ -17,6 +19,8 @@ pub mod tokenizer;
 pub use error::RuntimeError;
 pub use forward::{InferenceSession, KvCache};
 pub use generate::{GenerationOptions, generate};
+#[cfg(feature = "cuda")]
+pub use gpu_forward::GpuForwardPass;
 pub use lora::LoraAdapter;
 pub use model::{Architecture, Model, ModelConfig, RopeType};
 pub use tokenizer::{ChatMessage, Tokenizer, TokenizerKind};

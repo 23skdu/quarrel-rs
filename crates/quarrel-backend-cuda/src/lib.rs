@@ -34,7 +34,7 @@ impl From<DriverError> for CudaError {
     }
 }
 
-use cudarc::driver::CudaSlice;
+pub use cudarc::driver::CudaSlice;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -58,6 +58,35 @@ impl CudaDeviceHandle {
     /// Number of devices reported by the driver (best effort).
     pub fn device_count() -> usize {
         CudaContext::new(0).map(|_| 1usize).unwrap_or(0)
+    }
+
+    /// Upload a host slice to device memory.
+    pub fn upload_f32(&self, data: &[f32]) -> Result<CudaSlice<f32>, CudaError> {
+        self.ctx
+            .default_stream()
+            .clone_htod(data)
+            .map_err(CudaError::from)
+    }
+
+    /// Allocate zeroed device memory.
+    pub fn alloc_f32(&self, n: usize) -> Result<CudaSlice<f32>, CudaError> {
+        self.ctx
+            .default_stream()
+            .alloc_zeros::<f32>(n)
+            .map_err(CudaError::from)
+    }
+
+    /// Download device memory to a host vector.
+    pub fn download_f32(&self, s: &CudaSlice<f32>) -> Result<Vec<f32>, CudaError> {
+        self.ctx
+            .default_stream()
+            .clone_dtoh(s)
+            .map_err(CudaError::from)
+    }
+
+    /// Borrow the underlying context.
+    pub fn context(&self) -> Arc<CudaContext> {
+        self.ctx.clone()
     }
 
     fn load_ptx_cached(

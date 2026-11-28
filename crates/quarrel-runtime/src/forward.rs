@@ -450,7 +450,7 @@ fn rmsnorm(
     Ok(())
 }
 
-fn head_rmsnorm(
+pub(crate) fn head_rmsnorm(
     values: &mut [f32],
     heads: usize,
     head_dim: usize,

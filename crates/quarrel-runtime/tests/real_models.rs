@@ -6,7 +6,7 @@
 //! workspace test suite stays fast and offline.
 
 use quarrel_runtime::{
-    ChatMessage, GenerationOptions, InferenceSession, LoraAdapter, Model, Tokenizer,
+    ChatMessage, GenerationOptions, GpuForwardPass, InferenceSession, LoraAdapter, Model, Tokenizer,
 };
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -69,6 +69,56 @@ fn gemma_3_270m_chat_greedy_tokens() {
         "greedy Gemma 3 token ids"
     );
     assert_eq!(text, "The capital of France is Paris.");
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn gpu_forward_pass_matches_cpu_logits() -> Result<(), Box<dyn Error>> {
+    let Some(dir) = model_dir() else {
+        eprintln!("skipping: QUARREL_MODEL_DIR not set");
+        return Ok(());
+    };
+    let path = dir.join("smollm2-360m-q4_k_m.gguf");
+    if !path.exists() {
+        eprintln!("skipping: {} absent", path.display());
+        return Ok(());
+    }
+    let model = Model::open(&path)?;
+    let tokenizer = Tokenizer::from_header(model.header())?;
+    let prompt = tokenizer
+        .encode_chat(&[ChatMessage::new("user", "What is the capital of France?")])
+        .expect("encode");
+
+    // CPU
+    let mut cpu_session = InferenceSession::new(&model);
+    cpu_session.forward(prompt[0], 0).expect("cpu fwd");
+
+    // GPU
+    let mut gpu = GpuForwardPass::new(&model).expect("gpu fwd");
+    let gpu_logits = gpu.forward(prompt[0], 0).expect("gpu fwd");
+
+    // Compare lengths
+    assert_eq!(gpu_logits.len(), model.config().vocab_size);
+
+    // CPU logits
+    let mut cpu_session = InferenceSession::new(&model);
+    let cpu_logits = cpu_session.forward(prompt[0], 0).expect("cpu fwd");
+
+    // argmax should match
+    let gpu_argmax = gpu_logits
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+        .unwrap()
+        .0;
+    let cpu_argmax = cpu_logits
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+        .unwrap()
+        .0;
+    assert_eq!(gpu_argmax, cpu_argmax, "argmax mismatch");
+    Ok(())
 }
 
 #[cfg(feature = "cuda")]
