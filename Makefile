@@ -34,7 +34,7 @@ BREW_TOOLS := cargo-nextest cargo-deny cargo-audit bacon cargo-llvm-cov cargo-ed
 	cargo-mutants cargo-bloat cargo-outdated taplo yq jq shellcheck helm
 CARGO_TOOLS := cargo-fuzz cargo-udeps cargo-geiger
 MIRI_TOOLCHAIN := nightly
-FUZZ_TARGETS := gguf_parse sampling_params arrow_ipc
+FUZZ_TARGETS := gguf_parse sampling_params arrow_ipc turboquant
 ACCURACY_MODELS := smollm2-360m-q4_k_m.gguf gemma-3-270m-it-q4_k_m.gguf
 ORACLE_DIR ?= $(or $(QUARREL_ORACLE_DIR),tests/oracle)
 ORACLE_FIXTURES := logits.json tokens.json kv_blocks.json

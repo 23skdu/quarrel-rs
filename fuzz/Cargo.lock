@@ -1344,6 +1344,7 @@ dependencies = [
  "quarrel-engine",
  "quarrel-flight",
  "quarrel-gguf",
+ "quarrel-simd",
 ]
 
 [[package]]

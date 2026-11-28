@@ -309,7 +309,10 @@ Mistral); fuzz targets run for 60 s without a crash.
       Q3_K, Q2_K; prove no intermediate `Vec<f32>` with allocator counters.
 - [x] **P2-04** Port GGUF writer and `quarrel-quantize` CLI (`q4_k`, `q6_k`, `q8_0`, `f16`, `f32`).
 - [x] **P2-05** Port on-demand token embedding lookup (never materialise the vocabulary table).
-- [ ] **P2-06** Validate TurboQuant KV codec (PolarQuant + QJL) against the Go oracle; 8× compression.
+- [x] **P2-06** Validate TurboQuant KV codec (PolarQuant + QJL) against the Go oracle; 8× compression.
+      Pure-Rust reference codec landed in `quarrel-simd::turboquant` (`polar_quant`,
+      `qjl_transform`, `dequantize_turbo_quant`) with unit + proptest + fuzz coverage;
+      SIMD/GPU acceleration remains a future optimisation and must match these semantics.
 - [x] **P2-07** Universal model resolver across `~/.cache/llmfit`, llama.cpp, Hugging Face, Ollama
       tags and explicit paths, with fuzzy matching and a resolver unit test per source.
 

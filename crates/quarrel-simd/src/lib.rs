@@ -42,6 +42,7 @@
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
 mod scalar;
+pub mod turboquant;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
@@ -413,3 +414,8 @@ pub fn softmax_into(logits: &[f32], out: &mut [f32]) -> Result<(), SimdError> {
 pub fn argmax(values: &[f32]) -> Result<usize, SimdError> {
     default_kernels().argmax(values)
 }
+
+pub use turboquant::{
+    TurboQuantError, TurboQuantType, dequantize_turbo_quant, polar_quant, polar_quant_variant,
+    qjl_transform,
+};

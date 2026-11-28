@@ -18,6 +18,7 @@ quarrel-core = { path = "../crates/quarrel-core", version = "0.1.0" }
 quarrel-engine = { path = "../crates/quarrel-engine", version = "0.1.0" }
 quarrel-flight = { path = "../crates/quarrel-flight", version = "0.1.0" }
 quarrel-gguf = { path = "../crates/quarrel-gguf", version = "0.1.0" }
+quarrel-simd = { path = "../crates/quarrel-simd", version = "0.1.0" }
 
 [[bin]]
 name = "gguf_parse"
@@ -34,5 +35,11 @@ doc = false
 [[bin]]
 name = "arrow_ipc"
 path = "fuzz_targets/arrow_ipc.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "turboquant"
+path = "fuzz_targets/turboquant.rs"
 test = false
 doc = false
