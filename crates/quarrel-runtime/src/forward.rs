@@ -82,6 +82,8 @@ impl KvCache {
 pub struct InferenceSession<'a> {
     model: &'a Model,
     kv: KvCache,
+    #[cfg(feature = "cuda")]
+    cuda: Option<quarrel_backend_cuda::CudaDeviceHandle>,
 }
 
 impl<'a> InferenceSession<'a> {
@@ -89,7 +91,12 @@ impl<'a> InferenceSession<'a> {
     #[must_use]
     pub fn new(model: &'a Model) -> Self {
         let kv = KvCache::new(model);
-        Self { model, kv }
+        Self {
+            model,
+            kv,
+            #[cfg(feature = "cuda")]
+            cuda: None,
+        }
     }
 
     /// Borrow the session's model.
@@ -107,6 +114,18 @@ impl<'a> InferenceSession<'a> {
     /// Reset the KV cache so the next call uses position zero.
     pub fn reset(&mut self) {
         self.kv.clear();
+    }
+
+    #[cfg(feature = "cuda")]
+    /// Enable CUDA acceleration for projections (best effort).
+    pub fn enable_cuda(&mut self) {
+        self.cuda = quarrel_backend_cuda::CudaDeviceHandle::new().ok();
+    }
+
+    #[cfg(feature = "cuda")]
+    /// Whether CUDA is active.
+    pub fn cuda_active(&self) -> bool {
+        self.cuda.is_some()
     }
 
     /// Run one token through the model and return unnormalized logits.
@@ -181,6 +200,31 @@ impl<'a> InferenceSession<'a> {
                 expected,
             });
         }
+
+        #[cfg(feature = "cuda")]
+        if let Some(cuda) = &self.cuda {
+            // Dequantize to F32 on CPU, then run the matvec on the device.
+            let mut weights = vec![0.0f32; rows * input.len()];
+            quarrel_gguf::quant::dequantize(tensor.as_bytes(), tensor.dtype(), &mut weights)
+                .map_err(|err| RuntimeError::Generation(err.to_string()))?;
+            let gpu = match tensor.dtype() {
+                quarrel_gguf::DType::Q4_K => {
+                    cuda.matvec_q4_k(tensor.as_bytes(), input, rows, input.len())
+                }
+                quarrel_gguf::DType::Q8_0 => {
+                    cuda.matvec_q8_0(tensor.as_bytes(), input, rows, input.len())
+                }
+                quarrel_gguf::DType::Q4_0 => {
+                    cuda.matvec_q4_0(tensor.as_bytes(), input, rows, input.len())
+                }
+                quarrel_gguf::DType::Q6_K => {
+                    cuda.matvec_q6_k(tensor.as_bytes(), input, rows, input.len())
+                }
+                _ => cuda.matvec_f32(&weights, input, rows, input.len()),
+            };
+            return Ok(gpu.map_err(|err| RuntimeError::Generation(err.to_string()))?);
+        }
+
         matvec(tensor.dtype(), tensor.as_bytes(), input, &mut out)?;
         Ok(out)
     }

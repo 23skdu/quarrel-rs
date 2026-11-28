@@ -2145,6 +2145,7 @@ name = "quarrel-runtime"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "quarrel-backend-cuda",
  "quarrel-gguf",
  "quarrel-simd",
  "thiserror",

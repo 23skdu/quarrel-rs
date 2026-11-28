@@ -71,6 +71,46 @@ fn gemma_3_270m_chat_greedy_tokens() {
     assert_eq!(text, "The capital of France is Paris.");
 }
 
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_generation_matches_cpu_on_smollm2() -> Result<(), Box<dyn Error>> {
+    let Some(dir) = model_dir() else {
+        eprintln!("skipping CUDA test: QUARREL_MODEL_DIR is not set");
+        return Ok(());
+    };
+    let path = dir.join("smollm2-360m-q4_k_m.gguf");
+    if !path.exists() {
+        eprintln!("skipping CUDA test: {} is absent", path.display());
+        return Ok(());
+    }
+    let model = Model::open(&path)?;
+    let tokenizer = Tokenizer::from_header(model.header())?;
+    let prompt = tokenizer
+        .encode_chat(&[ChatMessage::new("user", "What is the capital of France?")])
+        .expect("encode chat prompt");
+
+    let opts = GenerationOptions {
+        max_new_tokens: 8,
+        ..GenerationOptions::default()
+    };
+
+    // CPU
+    let mut cpu_session = InferenceSession::new(&model);
+    let cpu_tokens = quarrel_runtime::generate(&mut cpu_session, &prompt, &opts).expect("cpu gen");
+
+    // GPU
+    let mut gpu_session = InferenceSession::new(&model);
+    gpu_session.enable_cuda();
+    if !gpu_session.cuda_active() {
+        eprintln!("skipping CUDA test: no device");
+        return Ok(());
+    }
+    let gpu_tokens = quarrel_runtime::generate(&mut gpu_session, &prompt, &opts).expect("gpu gen");
+
+    assert_eq!(cpu_tokens, gpu_tokens);
+    Ok(())
+}
+
 #[test]
 fn lora_zero_update_installs_and_swaps_on_a_real_model() -> Result<(), Box<dyn Error>> {
     let Some(dir) = model_dir() else {

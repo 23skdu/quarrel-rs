@@ -8,9 +8,13 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+cuda = ["dep:quarrel-backend-cuda"]
+
 [dependencies]
 clap.workspace = true
 quarrel-gguf.workspace = true
 quarrel-simd.workspace = true
+quarrel-backend-cuda = { workspace = true, optional = true }
 thiserror.workspace = true
 tracing.workspace = true
