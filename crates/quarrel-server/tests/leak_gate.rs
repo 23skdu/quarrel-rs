@@ -245,6 +245,8 @@ fn cycle(runtime: &Runtime, metrics: &Metrics) {
         models_dir: models.path().to_path_buf(),
         log_json: false,
         api_key: None,
+        longbow_endpoint: None,
+        longbow_meta_endpoint: None,
         print_openapi: false,
     };
 

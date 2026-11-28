@@ -1,4 +1,4 @@
-//! Regenerate the golden Arrow IPC fixtures used by the drift tests.
+//! Regenerate the golden Arrow IPC and Longbow parity fixtures used by the drift tests.
 //!
 //! Run from the workspace root with:
 //! `cargo run -p quarrel-flight --example write_fixtures`
@@ -7,9 +7,9 @@ use std::{fs, path::PathBuf};
 
 use quarrel_core::{ModelId, RequestId, SamplingParams, Token};
 use quarrel_flight::{
-    SUPPORTED_EMBEDDING_DIMS, batch_to_ipc, compute_pooled_embedding, encode_embedding,
-    encode_generate_request, encode_generate_response, generate_request_schema,
-    generate_response_schema,
+    SUPPORTED_EMBEDDING_DIMS, batch_to_ipc, build_turboquant_parity_fixture,
+    compute_pooled_embedding, encode_embedding, encode_generate_request, encode_generate_response,
+    generate_request_schema, generate_response_schema,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -45,11 +45,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("wrote {filename} ({} bytes)", bytes.len());
     }
 
+    let parity_fixture = build_turboquant_parity_fixture()?;
+    let parity_json = serde_json::to_string_pretty(&parity_fixture)?;
+    fs::write(
+        directory.join("turboquant_parity.json"),
+        format!("{parity_json}\n"),
+    )?;
     println!(
-        "wrote {} ({} bytes) and generate_response.arrow ({} bytes)",
+        "wrote {} ({} bytes), generate_response.arrow ({} bytes), and turboquant_parity.json ({} bytes)",
         directory.display(),
         request_bytes.len(),
-        response_bytes.len()
+        response_bytes.len(),
+        parity_json.len() + 1,
     );
 
     // Touch the schema helpers so the generator also validates that the

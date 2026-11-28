@@ -27,6 +27,14 @@ pub struct Config {
     #[arg(long, env = "QUARREL_API_KEY")]
     pub api_key: Option<String>,
 
+    /// Optional Longbow data-plane Arrow Flight endpoint (for example `http://127.0.0.1:3000`).
+    #[arg(long, env = "QUARREL_LONGBOW_ENDPOINT")]
+    pub longbow_endpoint: Option<String>,
+
+    /// Optional Longbow meta-plane Arrow Flight endpoint (defaults to data port + 1, e.g. `:3001`).
+    #[arg(long, env = "QUARREL_LONGBOW_META_ENDPOINT")]
+    pub longbow_meta_endpoint: Option<String>,
+
     /// Print the generated OpenAPI document to stdout and exit.
     #[arg(long, env = "QUARREL_PRINT_OPENAPI", default_value_t = false)]
     pub print_openapi: bool,
@@ -44,6 +52,8 @@ mod tests {
         assert_eq!(config.models_dir, std::path::PathBuf::from("./models"));
         assert!(!config.log_json);
         assert!(config.api_key.is_none());
+        assert!(config.longbow_endpoint.is_none());
+        assert!(config.longbow_meta_endpoint.is_none());
         assert!(!config.print_openapi);
     }
 
@@ -57,9 +67,21 @@ mod tests {
             "--models-dir",
             "/models",
             "--log-json",
+            "--longbow-endpoint",
+            "http://127.0.0.1:3000",
+            "--longbow-meta-endpoint",
+            "http://127.0.0.1:3001",
         ]);
         assert_eq!(config.listen.to_string(), "127.0.0.1:9090");
         assert_eq!(config.models_dir, std::path::PathBuf::from("/models"));
         assert!(config.log_json);
+        assert_eq!(
+            config.longbow_endpoint.as_deref(),
+            Some("http://127.0.0.1:3000")
+        );
+        assert_eq!(
+            config.longbow_meta_endpoint.as_deref(),
+            Some("http://127.0.0.1:3001")
+        );
     }
 }

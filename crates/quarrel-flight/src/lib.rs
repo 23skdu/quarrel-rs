@@ -1,14 +1,16 @@
 //! Arrow Flight Agent plane for `quarrel-rs`.
 //!
-//! This crate implements the schemas, zero-copy-friendly adapters and gRPC
-//! service described by `api/flight-schema.md`. All payloads stay as Arrow
-//! `RecordBatch`es until they reach an adapter.
+//! This crate implements the schemas, zero-copy-friendly adapters, Longbow
+//! split-port streaming client and gRPC service described by
+//! `api/flight-schema.md`. All payloads stay as Arrow `RecordBatch`es until
+//! they reach an adapter.
 
 #![deny(missing_docs)]
 
 mod adapters;
 mod error;
 mod ipc;
+pub mod longbow;
 #[cfg(feature = "otel")]
 pub mod otel;
 mod pool;
@@ -31,6 +33,17 @@ pub use adapters::{
 };
 pub use error::FlightError;
 pub use ipc::{batch_to_ipc, ipc_to_batch};
+pub use longbow::{
+    DEFAULT_LONGBOW_DATA_URI, DEFAULT_LONGBOW_META_URI, LONGBOW_ENDPOINT_ENV,
+    LONGBOW_META_ENDPOINT_ENV, LONGBOW_PRIMARY_DIMS, LongbowBatchMetadata, LongbowClient,
+    LongbowConfig, LongbowDtype, LongbowSearchTicket, SearchHit, TurboQuantParityCase,
+    TurboQuantParityFixture, brute_force_topk, build_turboquant_parity_fixture, cosine_similarity,
+    decode_longbow_turboquant_batch, decode_search_hits, encode_longbow_f32_batch,
+    encode_longbow_f32_batch_zero_copy, encode_longbow_turboquant_batch, encode_search_hits,
+    l2_distance_squared, longbow_embedding_schema, longbow_f32_vector_slice,
+    longbow_search_result_schema, longbow_turboquant_schema, recall_at_k,
+    validate_longbow_export_batch,
+};
 pub use pool::{PooledResponseBuilder, ResponseBatchPool};
 pub use schema::{
     DEFAULT_EMBEDDING_DIM, DEFAULT_KV_BLOCK_BYTES, MAX_EMBEDDING_DIM, SUPPORTED_EMBEDDING_DIMS,

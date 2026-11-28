@@ -1,11 +1,11 @@
-//! Golden IPC fixture drift tests.
+//! Golden IPC and Longbow TurboQuant parity fixture drift tests.
 //!
 //! Regenerate with `cargo run -p quarrel-flight --example write_fixtures`.
 
 use quarrel_flight::{
-    batch_to_ipc, compute_pooled_embedding, decode_embedding, decode_generate_request,
-    decode_generate_response, embedding_response_schema_for, generate_request_schema,
-    generate_response_schema, ipc_to_batch,
+    TurboQuantParityFixture, batch_to_ipc, build_turboquant_parity_fixture,
+    compute_pooled_embedding, decode_embedding, decode_generate_request, decode_generate_response,
+    embedding_response_schema_for, generate_request_schema, generate_response_schema, ipc_to_batch,
 };
 
 static GENERATE_REQUEST_IPC: &[u8] = include_bytes!("fixtures/generate_request.arrow");
@@ -16,6 +16,7 @@ static EMBED_RESPONSE_768_IPC: &[u8] = include_bytes!("fixtures/embed_response_7
 static EMBED_RESPONSE_1024_IPC: &[u8] = include_bytes!("fixtures/embed_response_1024.arrow");
 static EMBED_RESPONSE_1536_IPC: &[u8] = include_bytes!("fixtures/embed_response_1536.arrow");
 static EMBED_RESPONSE_3072_IPC: &[u8] = include_bytes!("fixtures/embed_response_3072.arrow");
+static TURBOQUANT_PARITY_JSON: &str = include_str!("fixtures/turboquant_parity.json");
 
 #[test]
 fn generate_request_fixture_does_not_drift() {
@@ -70,6 +71,23 @@ fn per_dimension_embed_response_fixtures_do_not_drift() {
             batch_to_ipc(&batch).unwrap(),
             fixture_bytes,
             "Arrow IPC fixture drifted for dim={dim}"
+        );
+    }
+}
+
+#[test]
+fn turboquant_parity_fixture_does_not_drift() {
+    let committed: TurboQuantParityFixture =
+        serde_json::from_str(TURBOQUANT_PARITY_JSON).expect("parse committed turboquant fixture");
+    let recomputed = build_turboquant_parity_fixture().unwrap();
+    assert_eq!(committed, recomputed);
+    assert_eq!(committed.cases.len(), 6);
+    for case in &committed.cases {
+        assert!(
+            case.cosine_similarity >= 0.98,
+            "case {} cosine similarity too low: {}",
+            case.name,
+            case.cosine_similarity
         );
     }
 }

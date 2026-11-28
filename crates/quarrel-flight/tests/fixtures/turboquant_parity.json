@@ -1,0 +1,210 @@
+{
+  "version": 1,
+  "codec": "polar_quant_identity_rotation",
+  "cases": [
+    {
+      "name": "dim128_bits4",
+      "dimension": 128,
+      "bits": 4,
+      "seed_tokens": [
+        128000,
+        271,
+        42,
+        7
+      ],
+      "scale": 0.03165112,
+      "quantized_prefix": [
+        3,
+        0,
+        -1,
+        1,
+        -1,
+        3,
+        1,
+        -4,
+        0,
+        -1,
+        6,
+        -2,
+        -1,
+        5,
+        0,
+        -3
+      ],
+      "quantized_digest": "e82916b8989881b2",
+      "reconstructed_digest": "f652e246ba1928b6",
+      "cosine_similarity": 0.9947441,
+      "max_abs_error": 0.01581433
+    },
+    {
+      "name": "dim128_bits8",
+      "dimension": 128,
+      "bits": 8,
+      "seed_tokens": [
+        128000,
+        271,
+        42,
+        7
+      ],
+      "scale": 0.0017445501,
+      "quantized_prefix": [
+        61,
+        0,
+        -24,
+        12,
+        -25,
+        50,
+        26,
+        -67,
+        4,
+        -19,
+        110,
+        -41,
+        -13,
+        86,
+        -6,
+        -59
+      ],
+      "quantized_digest": "d4815c5980f4f21b",
+      "reconstructed_digest": "2aa0f9e100e060e1",
+      "cosine_similarity": 0.99998504,
+      "max_abs_error": 0.00085794926
+    },
+    {
+      "name": "dim384_bits4",
+      "dimension": 384,
+      "bits": 4,
+      "seed_tokens": [
+        128000,
+        271,
+        42,
+        7
+      ],
+      "scale": 0.021166207,
+      "quantized_prefix": [
+        3,
+        0,
+        -1,
+        1,
+        -1,
+        2,
+        1,
+        -3,
+        0,
+        -1,
+        5,
+        -2,
+        -1,
+        4,
+        0,
+        -3
+      ],
+      "quantized_digest": "a0ed3e2cc41fd10e",
+      "reconstructed_digest": "a87db1eeab0d4098",
+      "cosine_similarity": 0.99330735,
+      "max_abs_error": 0.010574374
+    },
+    {
+      "name": "dim384_bits8",
+      "dimension": 384,
+      "bits": 8,
+      "seed_tokens": [
+        128000,
+        271,
+        42,
+        7
+      ],
+      "scale": 0.0011666414,
+      "quantized_prefix": [
+        47,
+        0,
+        -19,
+        10,
+        -19,
+        39,
+        20,
+        -52,
+        3,
+        -15,
+        85,
+        -32,
+        -10,
+        67,
+        -5,
+        -46
+      ],
+      "quantized_digest": "1978ca648f3c1397",
+      "reconstructed_digest": "08ec65a8061f9b2d",
+      "cosine_similarity": 0.9999771,
+      "max_abs_error": 0.00058317184
+    },
+    {
+      "name": "dim768_bits4",
+      "dimension": 768,
+      "bits": 4,
+      "seed_tokens": [
+        128000,
+        271,
+        42,
+        7
+      ],
+      "scale": 0.01483895,
+      "quantized_prefix": [
+        3,
+        0,
+        -1,
+        1,
+        -1,
+        2,
+        1,
+        -3,
+        0,
+        -1,
+        5,
+        -2,
+        -1,
+        4,
+        0,
+        -3
+      ],
+      "quantized_digest": "152ff8b0be94d87e",
+      "reconstructed_digest": "93b43c1ce8442810",
+      "cosine_similarity": 0.99300593,
+      "max_abs_error": 0.0074156113
+    },
+    {
+      "name": "dim768_bits8",
+      "dimension": 768,
+      "bits": 8,
+      "seed_tokens": [
+        128000,
+        271,
+        42,
+        7
+      ],
+      "scale": 0.0008178949,
+      "quantized_prefix": [
+        47,
+        0,
+        -19,
+        10,
+        -19,
+        39,
+        20,
+        -52,
+        3,
+        -15,
+        85,
+        -32,
+        -10,
+        67,
+        -5,
+        -46
+      ],
+      "quantized_digest": "c9bab645a5960ba9",
+      "reconstructed_digest": "99189197f788889d",
+      "cosine_similarity": 0.9999771,
+      "max_abs_error": 0.00040884316
+    }
+  ]
+}
