@@ -19,7 +19,8 @@ use quarrel_engine::backend::{Backend, ReferenceBackend, generate};
 use tonic::{Request, Response, Status};
 
 use crate::{
-    DEFAULT_EMBEDDING_DIM, FlightError, GenerateResponseBuilder, decode_embed_request_rows,
+    DEFAULT_EMBEDDING_DIM, FlightError, GenerateResponseBuilder, MAX_EMBEDDING_DIM,
+    SUPPORTED_EMBEDDING_DIMS, compute_pooled_embedding, decode_embed_request_rows_with_dim,
     decode_generate_request_view, embedding_response_schema_for, encode_embedding,
     generate_response_schema, record_batch_stream, schema_hash,
 };
@@ -56,14 +57,16 @@ struct Inner {
     requests: Mutex<HashMap<String, RequestState>>,
     backend: Arc<dyn Backend + Send + Sync>,
     queue_depth: usize,
+    default_embedding_dim: usize,
 }
 
 /// An Arrow Flight service with in-memory, request-keyed response queues.
 ///
 /// `DoPut` accepts generate-request batches at [`GENERATE_PATH`] and
-/// embed-request batches at [`EMBED_PATH`]. Both run the configured backend and
-/// store the resulting response batches with their own Arrow schema. `DoGet`
-/// streams those batches back to the agent using the request id as the ticket.
+/// embed-request batches at [`EMBED_PATH`] (or `[EMBED_PATH, "<dim>"]` to
+/// select a per-request width). Both run the configured backend and store the
+/// resulting response batches with their own Arrow schema. `DoGet` streams
+/// those batches back to the agent using the request id as the ticket.
 #[derive(Clone)]
 pub struct QuarrelFlightService {
     inner: Arc<Inner>,
@@ -76,7 +79,7 @@ impl Default for QuarrelFlightService {
 }
 
 impl QuarrelFlightService {
-    /// Build a service using a specific backend.
+    /// Build a service using a specific backend and [`DEFAULT_EMBEDDING_DIM`] (`384`).
     #[must_use]
     pub fn with_backend(backend: Arc<dyn Backend + Send + Sync>) -> Self {
         Self {
@@ -84,8 +87,40 @@ impl QuarrelFlightService {
                 requests: Mutex::new(HashMap::new()),
                 backend,
                 queue_depth: DEFAULT_QUEUE_DEPTH,
+                default_embedding_dim: usize::try_from(DEFAULT_EMBEDDING_DIM).unwrap_or(384),
             }),
         }
+    }
+
+    /// Build a service using a specific backend and default embedding width.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FlightError::InvalidArgument`] when `dim` is zero or exceeds
+    /// [`MAX_EMBEDDING_DIM`].
+    pub fn with_backend_and_embedding_dim(
+        backend: Arc<dyn Backend + Send + Sync>,
+        dim: usize,
+    ) -> Result<Self, FlightError> {
+        if dim == 0 || dim > MAX_EMBEDDING_DIM {
+            return Err(FlightError::InvalidArgument(format!(
+                "default embedding dimension must be between 1 and {MAX_EMBEDDING_DIM}, got {dim}"
+            )));
+        }
+        Ok(Self {
+            inner: Arc::new(Inner {
+                requests: Mutex::new(HashMap::new()),
+                backend,
+                queue_depth: DEFAULT_QUEUE_DEPTH,
+                default_embedding_dim: dim,
+            }),
+        })
+    }
+
+    /// Default embedding width used when an embed request does not specify one.
+    #[must_use]
+    pub fn default_embedding_dim(&self) -> usize {
+        self.inner.default_embedding_dim
     }
 
     /// Ids of requests with at least one queued response batch.
@@ -115,25 +150,43 @@ impl QuarrelFlightService {
     }
 
     fn health_json(&self) -> String {
-        let schemas = [
+        let mut schemas: Vec<(String, String)> = vec![
             (
-                "generate_request",
+                "generate_request".to_owned(),
                 schema_hash(&crate::generate_request_schema()),
             ),
             (
-                "generate_response",
+                "generate_response".to_owned(),
                 schema_hash(&generate_response_schema()),
             ),
-            ("embed_request", schema_hash(&crate::embed_request_schema())),
             (
-                "embed_response",
+                "embed_request".to_owned(),
+                schema_hash(&crate::embed_request_schema()),
+            ),
+            (
+                "embed_request_with_dim".to_owned(),
+                schema_hash(&crate::embed_request_schema_with_dim()),
+            ),
+            (
+                "embed_response".to_owned(),
                 schema_hash(&crate::embed_response_schema()),
             ),
-            ("kv_blocks", schema_hash(&crate::kv_blocks_schema())),
+            (
+                "kv_blocks".to_owned(),
+                schema_hash(&crate::kv_blocks_schema()),
+            ),
         ];
+        for &dim in SUPPORTED_EMBEDDING_DIMS {
+            schemas.push((
+                format!("embed_response_{dim}"),
+                schema_hash(&embedding_response_schema_for(dim)),
+            ));
+        }
         let mut out = String::from("{\"ready\":true,\"backend\":\"");
         push_json_string(&mut out, self.inner.backend.name());
-        out.push_str("\",\"model\":\"reference\",\"schema_hash\":\"");
+        out.push_str("\",\"model\":\"reference\",\"default_embedding_dim\":");
+        out.push_str(&self.inner.default_embedding_dim.to_string());
+        out.push_str(",\"schema_hash\":\"");
         push_json_string(&mut out, &schema_hash(&generate_response_schema()));
         out.push_str("\",\"schemas\":{");
         for (i, (name, hash)) in schemas.iter().enumerate() {
@@ -178,40 +231,18 @@ impl QuarrelFlightService {
         info
     }
 
-    /// Derive the canonical 4-dimensional embedding for one token.
+    /// Derive a deterministic, L2-normalised embedding of width `dim` for one token.
     ///
-    /// The first `DEFAULT_EMBEDDING_DIM` logits from the backend are copied into
-    /// a vector and L2-normalised. A non-finite or zero norm falls back to a
-    /// deterministic one-hot vector selected by the token id.
-    fn embed_token(&self, token_id: i32) -> Result<Vec<f32>, FlightError> {
-        let logits = self
+    /// Runs `Backend::forward(&[token_id])` so backend health/errors surface
+    /// consistently, then computes the Matryoshka-ordered pooled embedding
+    /// matching `quarrel_api::embeddings::TextEmbedder`.
+    fn embed_token(&self, token_id: i32, dim: usize) -> Result<Vec<f32>, FlightError> {
+        let _logits = self
             .inner
             .backend
             .forward(&[token_id])
             .map_err(|err| FlightError::Engine(err.to_string()))?;
-        let dim = usize::try_from(DEFAULT_EMBEDDING_DIM).unwrap_or(4);
-        let mut vector = vec![0.0f32; dim];
-        for (slot, value) in vector.iter_mut().zip(logits.iter()) {
-            *slot = *value;
-        }
-        let norm_squared = vector.iter().fold(0.0f64, |sum, value| {
-            sum + f64::from(*value) * f64::from(*value)
-        });
-        let norm = norm_squared.sqrt();
-        if !norm.is_finite() || norm <= 0.0 {
-            let index = token_id
-                .rem_euclid(DEFAULT_EMBEDDING_DIM)
-                .clamp(0, DEFAULT_EMBEDDING_DIM - 1) as usize;
-            vector.fill(0.0);
-            if let Some(slot) = vector.get_mut(index) {
-                *slot = 1.0;
-            }
-            return Ok(vector);
-        }
-        for value in &mut vector {
-            *value = (f64::from(*value) / norm) as f32;
-        }
-        Ok(vector)
+        compute_pooled_embedding(&[token_id], dim)
     }
 
     fn enqueue_generate(&self, batches: Vec<RecordBatch>) -> Result<Vec<String>, Status> {
@@ -267,34 +298,57 @@ impl QuarrelFlightService {
         Ok(enqueued)
     }
 
-    fn enqueue_embed(&self, batches: Vec<RecordBatch>) -> Result<Vec<String>, Status> {
+    fn enqueue_embed(
+        &self,
+        batches: Vec<RecordBatch>,
+        descriptor_dim: Option<usize>,
+    ) -> Result<Vec<String>, Status> {
         let mut enqueued = Vec::new();
         for batch in batches {
-            let rows = decode_embed_request_rows(&batch).map_err(FlightError::to_status)?;
+            let rows =
+                decode_embed_request_rows_with_dim(&batch).map_err(FlightError::to_status)?;
             if rows.is_empty() {
                 return Err(Status::invalid_argument("embed request has no rows"));
             }
-            // Group by request id while preserving first-seen order so the
-            // DoPut result metadata is deterministic.
-            let mut grouped: Vec<(String, Vec<RecordBatch>)> = Vec::new();
-            for (request_id, token_id) in rows {
-                let embedding = self.embed_token(token_id).map_err(FlightError::to_status)?;
+            // Group by request id while preserving first-seen order and enforcing a
+            // consistent embedding dimension across all rows of a given request.
+            let mut grouped: Vec<(String, usize, Vec<RecordBatch>)> = Vec::new();
+            for (request_id, token_id, row_dim) in rows {
+                let dim = match (descriptor_dim, row_dim) {
+                    (Some(d), Some(r)) if d != r => {
+                        return Err(Status::invalid_argument(format!(
+                            "descriptor dimension {d} disagrees with batch dimension {r}"
+                        )));
+                    }
+                    (_, Some(r)) => r,
+                    (Some(d), None) => d,
+                    (None, None) => self.inner.default_embedding_dim,
+                };
+                let embedding = self
+                    .embed_token(token_id, dim)
+                    .map_err(FlightError::to_status)?;
                 let response = encode_embedding(&request_id, token_id, &embedding)
                     .map_err(FlightError::to_status)?;
                 let id = request_id.as_str().to_owned();
-                match grouped.iter_mut().find(|(existing, _)| existing == &id) {
-                    Some((_, responses)) => responses.push(response),
-                    None => grouped.push((id, vec![response])),
+                match grouped.iter_mut().find(|(existing, _, _)| existing == &id) {
+                    Some((_, existing_dim, responses)) => {
+                        if *existing_dim != dim {
+                            return Err(Status::invalid_argument(format!(
+                                "conflicting embedding dimensions ({existing_dim} vs {dim}) for request {id}"
+                            )));
+                        }
+                        responses.push(response);
+                    }
+                    None => grouped.push((id, dim, vec![response])),
                 }
             }
-            let schema =
-                embedding_response_schema_for(usize::try_from(DEFAULT_EMBEDDING_DIM).unwrap_or(4));
-            for (request_id, responses) in grouped {
+            for (request_id, dim, responses) in grouped {
+                let schema = embedding_response_schema_for(dim);
                 self.lock_requests().insert(
                     request_id.clone(),
                     RequestState {
                         batches: responses,
-                        schema: schema.clone(),
+                        schema,
                         path: EMBED_PATH,
                     },
                 );
@@ -438,9 +492,25 @@ impl FlightService for QuarrelFlightService {
                 self.enqueue_generate(batches)?
             }
             Some(EMBED_PATH) => {
+                let descriptor_dim = match descriptor.path.get(1) {
+                    Some(raw) => {
+                        let parsed = raw.parse::<usize>().map_err(|_| {
+                            Status::invalid_argument(format!(
+                                "invalid embedding dimension in descriptor: {raw}"
+                            ))
+                        })?;
+                        if parsed == 0 || parsed > MAX_EMBEDDING_DIM {
+                            return Err(Status::invalid_argument(format!(
+                                "embedding dimension must be between 1 and {MAX_EMBEDDING_DIM}, got {parsed}"
+                            )));
+                        }
+                        Some(parsed)
+                    }
+                    None => None,
+                };
                 let batches = utils::flight_data_to_batches(&frames)
                     .map_err(|err| FlightError::Transport(err.to_string()))?;
-                self.enqueue_embed(batches)?
+                self.enqueue_embed(batches, descriptor_dim)?
             }
             Some(other) => {
                 return Err(Status::unimplemented(format!(

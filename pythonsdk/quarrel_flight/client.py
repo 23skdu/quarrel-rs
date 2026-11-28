@@ -12,7 +12,9 @@ from typing import Any, Iterable, Mapping, Sequence
 
 from .schemas import (
     EMBED_REQUEST_SCHEMA,
+    EMBED_REQUEST_WITH_DIM_SCHEMA,
     GENERATE_REQUEST_SCHEMA,
+    MAX_EMBEDDING_DIM,
     MissingPyArrowError,
     require_pyarrow,
 )
@@ -95,12 +97,38 @@ def generate_request_columns(
     )
 
 
-def embed_request_columns(request_id: str, token_ids: Sequence[int]) -> dict[str, list[Any]]:
-    """Build the exact ``embed.request`` column mapping (no pyarrow needed)."""
-    return EMBED_REQUEST_SCHEMA.columns(
+def embed_request_columns(
+    request_id: str,
+    token_ids: Sequence[int],
+    *,
+    dimensions: int | None = None,
+) -> dict[str, list[Any]]:
+    """Build the exact ``embed.request`` column mapping (no pyarrow needed).
+
+    When ``dimensions`` is provided, uses ``EMBED_REQUEST_WITH_DIM_SCHEMA``
+    (requesting a per-request width in ``1..=MAX_EMBEDDING_DIM``).
+    """
+    ids = _validate_token_ids(token_ids)
+    if dimensions is None:
+        return EMBED_REQUEST_SCHEMA.columns(
+            {
+                "request_id": [request_id] * len(ids),
+                "token_id": ids,
+            }
+        )
+    if (
+        not isinstance(dimensions, int)
+        or isinstance(dimensions, bool)
+        or not 1 <= dimensions <= MAX_EMBEDDING_DIM
+    ):
+        raise ValueError(
+            f"dimensions must be an integer between 1 and {MAX_EMBEDDING_DIM}, got {dimensions!r}"
+        )
+    return EMBED_REQUEST_WITH_DIM_SCHEMA.columns(
         {
-            "request_id": [request_id] * len(token_ids),
-            "token_id": _validate_token_ids(token_ids),
+            "request_id": [request_id] * len(ids),
+            "token_id": ids,
+            "dimensions": [dimensions] * len(ids),
         }
     )
 
@@ -208,14 +236,24 @@ class QuarrelFlightClient:
             GENERATE_PATH, GENERATE_REQUEST_SCHEMA, columns, request_id
         )
 
-    def embed(self, request_id: str, token_ids: Sequence[int]) -> list[dict[str, Any]]:
+    def embed(
+        self,
+        request_id: str,
+        token_ids: Sequence[int],
+        *,
+        dimensions: int | None = None,
+    ) -> list[dict[str, Any]]:
         """Embed one or more token ids and return their ``embed.response`` rows.
 
-        The server derives a deterministic, L2-normalised 4-dimensional vector
-        per token and keys all response batches by ``request_id``.
+        The server derives a deterministic, L2-normalised vector per token
+        (default 384 dims, or ``dimensions`` in ``1..=3072`` when specified)
+        and keys all response batches by ``request_id``.
         """
-        columns = embed_request_columns(request_id, token_ids)
-        return self._round_trip(EMBED_PATH, EMBED_REQUEST_SCHEMA, columns, request_id)
+        columns = embed_request_columns(request_id, token_ids, dimensions=dimensions)
+        schema = (
+            EMBED_REQUEST_WITH_DIM_SCHEMA if dimensions is not None else EMBED_REQUEST_SCHEMA
+        )
+        return self._round_trip(EMBED_PATH, schema, columns, request_id)
 
     def health(self) -> dict[str, Any]:
         """Read the server health action as a decoded JSON object."""

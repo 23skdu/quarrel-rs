@@ -59,9 +59,14 @@ gRPC with no JSON conversion and no payload copies. HTTP/OpenAI remains the comp
 |-------|------------|-------|
 | `request_id` | `Utf8` | Client-generated id used as the `DoGet` ticket |
 | `token_id` | `Int32` | Token to embed; one row per token |
+| `dimensions` *(optional schema)* | `UInt32` | Optional per-request width in `1..=3072` (`embed_request_schema_with_dim`) |
 
 A batch may carry several rows. The server groups response batches by
-`request_id`, so one request id per `DoPut` call is recommended.
+`request_id`, so one request id per `DoPut` call is recommended. Callers may
+select an explicit embedding width per request either via the optional
+`dimensions` column or via a two-segment descriptor path
+`["/quarrel/v1/embed", "<dim>"]` (for example `128`, `384`, `768`, `1024`,
+`1536`, `3072`); omitting both uses `DEFAULT_EMBEDDING_DIM = 384`.
 
 ### `embed.response`
 
@@ -69,13 +74,23 @@ A batch may carry several rows. The server groups response batches by
 |-------|------------|-------|
 | `request_id` | `Utf8` | Echoed |
 | `token_id` | `Int32` | Source token |
-| `embedding` | `FixedSizeList<Float32, D>` | Backed by a mapped buffer slice; `D = 4` for the reference backend |
+| `embedding` | `FixedSizeList<Float32, D>` | Backed by a mapped buffer slice; `D = 384` by default (`128`, `384`, `768`, `1024`, `1536`, `3072` canonical) |
 
-Embeddings are deterministic: the first four logits produced by
-`Backend::forward(&[token_id])` are L2-normalised (`f64` accumulator, stored as
-`Float32`). A non-finite or zero-norm result falls back to a token-derived unit
-vector. `GetFlightInfo` and `DoGet` report the stored embed response schema,
-not the generate response schema.
+Embeddings are deterministic, Matryoshka-ordered, mean-pooled and L2-normalised
+(`f64` accumulator, stored as `Float32`), matching `/v1/embeddings` bit-for-bit.
+`GetFlightInfo` and `DoGet` report the per-request stored embed response schema
+`FixedSizeList<Float32, D>`, not the generate response schema. Golden IPC
+fixtures for every canonical width (`128`, `384`, `768`, `1024`, `1536`, `3072`)
+are checked in under `crates/quarrel-flight/tests/fixtures/`.
+
+### Longbow split-port export (`longbow` module, Phase 12)
+
+`quarrel-flight::longbow` exports zero-copy `FixedSizeList<Float32, D>` and
+`turboquant`-encoded (`FixedSizeList<UInt8, D>` + `scale: Float32`) batches
+directly into Longbow's **data server (`:3000`)** via `DoPut` while routing
+discovery (`ListFlights`, `GetFlightInfo`, `DoAction`) to its **meta server
+(`:3001`)**. Schema metadata carries `quarrel.model_id`, `quarrel.dimension`,
+`quarrel.dtype` and `quarrel.corpus_tag`.
 
 ### `kv.blocks`
 

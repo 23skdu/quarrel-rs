@@ -21,16 +21,19 @@ from quarrel_flight import (  # noqa: E402
     DEFAULT_EMBEDDING_DIM,
     EMBED_PATH,
     EMBED_REQUEST_SCHEMA,
+    EMBED_REQUEST_WITH_DIM_SCHEMA,
     EMBED_RESPONSE_SCHEMA,
     GENERATE_PATH,
     GENERATE_REQUEST_SCHEMA,
     GENERATE_RESPONSE_SCHEMA,
     HEALTH_ACTION,
     KV_BLOCKS_SCHEMA,
+    SUPPORTED_EMBEDDING_DIMS,
     MissingPyArrowError,
     QuarrelFlightClient,
     SchemaSpec,
     embed_request_columns,
+    embed_response_schema_for,
     generate_request_columns,
     schema_hash,
     ticket_for,
@@ -164,11 +167,28 @@ class SchemaSpecTests(unittest.TestCase):
         self.assertTrue(GENERATE_RESPONSE_SCHEMA.field("finish_reason").nullable)
 
     def test_schema_hashes_match_rust_contract(self) -> None:
+        self.assertEqual(DEFAULT_EMBEDDING_DIM, 384)
         self.assertEqual(schema_hash(GENERATE_REQUEST_SCHEMA), "4e648477ea810831")
         self.assertEqual(schema_hash(GENERATE_RESPONSE_SCHEMA), "e10101ceca033e3e")
         self.assertEqual(schema_hash(EMBED_REQUEST_SCHEMA), "f8ea32cf6498f9e7")
-        self.assertEqual(schema_hash(EMBED_RESPONSE_SCHEMA), "1e2c5be4abd217ba")
+        self.assertEqual(schema_hash(EMBED_REQUEST_WITH_DIM_SCHEMA), "7c739c2cd92f8603")
+        self.assertEqual(schema_hash(EMBED_RESPONSE_SCHEMA), "1dfedf57dd3c54d7")
         self.assertEqual(schema_hash(KV_BLOCKS_SCHEMA), "7b33a401c93c62d1")
+        expected_dims = {
+            128: "5941569e2a58ccab",
+            384: "1dfedf57dd3c54d7",
+            768: "5fc9fc01db203579",
+            1024: "12aafa74202ebfdd",
+            1536: "e9057631387c8ed1",
+            3072: "9b6735129f5bf228",
+        }
+        self.assertEqual(tuple(expected_dims), SUPPORTED_EMBEDDING_DIMS)
+        for dim, expected_hash in expected_dims.items():
+            self.assertEqual(schema_hash(embed_response_schema_for(dim)), expected_hash)
+        with self.assertRaises(ValueError):
+            embed_response_schema_for(0)
+        with self.assertRaises(ValueError):
+            embed_response_schema_for(4096)
 
     def test_columns_are_validated_and_ordered_without_pyarrow(self) -> None:
         columns = EMBED_REQUEST_SCHEMA.columns(
@@ -204,7 +224,7 @@ class SchemaSpecTests(unittest.TestCase):
             EMBED_RESPONSE_SCHEMA: {
                 "request_id": ["agent-1"],
                 "token_id": [11],
-                "embedding": [[0.0, 0.0, 0.0, 1.0]],
+                "embedding": [[0.0] * (DEFAULT_EMBEDDING_DIM - 1) + [1.0]],
             },
             KV_BLOCKS_SCHEMA: {
                 "request_id": ["agent-1"],
@@ -263,6 +283,19 @@ class RequestBuilderTests(unittest.TestCase):
                 "token_id": [11, -7, 42],
             },
         )
+        columns_with_dim = embed_request_columns("agent-embed", [11, 42], dimensions=768)
+        self.assertEqual(
+            columns_with_dim,
+            {
+                "request_id": ["agent-embed"] * 2,
+                "token_id": [11, 42],
+                "dimensions": [768, 768],
+            },
+        )
+        with self.assertRaises(ValueError):
+            embed_request_columns("agent-embed", [11], dimensions=0)
+        with self.assertRaises(ValueError):
+            embed_request_columns("agent-embed", [11], dimensions=9999)
 
     def test_invalid_requests_are_rejected(self) -> None:
         for bad_ids in ([], [1.5], [2**31], [True]):
@@ -322,7 +355,7 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(record_batch.call_args.args[0]["max_tokens"], [8])
 
     def test_embed_uses_do_put_then_do_get(self) -> None:
-        rows = [{"token_id": 11, "embedding": [0.0, 0.0, 0.0, 1.0]}]
+        rows = [{"token_id": 11, "embedding": [0.0] * 383 + [1.0]}]
         connection = _Connection(rows)
         client = _client_with_fakes(connection)
         with patch.object(SchemaSpec, "record_batch", return_value="batch") as record_batch:
@@ -332,6 +365,13 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(connection.descriptor, EMBED_PATH)
         self.assertEqual(connection.ticket, b"agent-embed")
         self.assertEqual(record_batch.call_args.args[0]["token_id"], [11])
+
+        with patch.object(SchemaSpec, "record_batch", return_value="batch") as record_batch:
+            with patch.object(SchemaSpec, "to_pyarrow", return_value="schema"):
+                result = client.embed("agent-embed-768", [11, 22], dimensions=768)
+        self.assertEqual(result, rows)
+        self.assertEqual(connection.ticket, b"agent-embed-768")
+        self.assertEqual(record_batch.call_args.args[0]["dimensions"], [768, 768])
 
     def test_health_action_decodes_json(self) -> None:
         connection = _Connection()

@@ -7,7 +7,8 @@ use std::{fs, path::PathBuf};
 
 use quarrel_core::{ModelId, RequestId, SamplingParams, Token};
 use quarrel_flight::{
-    batch_to_ipc, encode_generate_request, encode_generate_response, generate_request_schema,
+    SUPPORTED_EMBEDDING_DIMS, batch_to_ipc, compute_pooled_embedding, encode_embedding,
+    encode_generate_request, encode_generate_response, generate_request_schema,
     generate_response_schema,
 };
 
@@ -33,6 +34,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         true,
     )?)?;
     fs::write(directory.join("generate_response.arrow"), &response_bytes)?;
+
+    let embed_request_id = RequestId::new("fixture-embed-0001")?;
+    for &dim in SUPPORTED_EMBEDDING_DIMS {
+        let vector = compute_pooled_embedding(&[271], dim)?;
+        let batch = encode_embedding(&embed_request_id, 271, &vector)?;
+        let bytes = batch_to_ipc(&batch)?;
+        let filename = format!("embed_response_{dim}.arrow");
+        fs::write(directory.join(&filename), &bytes)?;
+        println!("wrote {filename} ({} bytes)", bytes.len());
+    }
 
     println!(
         "wrote {} ({} bytes) and generate_response.arrow ({} bytes)",

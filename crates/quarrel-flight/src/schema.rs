@@ -9,11 +9,18 @@ use arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit, Uni
 
 /// Default width of the `embedding` fixed-size list in [`embed_response_schema`].
 ///
-/// [`encode_embedding`](crate::encode_embedding) uses the actual length of the
-/// supplied embedding as `D`, so embeddings of any dimension round-trip. This
-/// constant only fixes the canonical schema returned by the helper (and hence
-/// the value reported by [`schema_hash`](crate::schema_hash)).
-pub const DEFAULT_EMBEDDING_DIM: i32 = 4;
+/// Matches the canonical 384-dimensional retrieval embedding width (P11-02)
+/// shared with Longbow's AVX2/NEON SIMD kernels. [`encode_embedding`](crate::encode_embedding)
+/// uses the actual length of the supplied embedding as `D`, so embeddings of any
+/// dimension in `1..=MAX_EMBEDDING_DIM` round-trip.
+pub const DEFAULT_EMBEDDING_DIM: i32 = 384;
+
+/// Canonical retrieval and extended embedding widths supported across the HTTP,
+/// Arrow Flight and Longbow planes (`128`, `384`, `768`, `1024`, `1536`, `3072`).
+pub const SUPPORTED_EMBEDDING_DIMS: &[usize] = &[128, 384, 768, 1024, 1536, 3072];
+
+/// Maximum permitted embedding width accepted by the Flight plane.
+pub const MAX_EMBEDDING_DIM: usize = 3072;
 
 /// Default width of the raw `blocks` fixed-size list in [`kv_blocks_schema`].
 pub const DEFAULT_KV_BLOCK_BYTES: i32 = 16;
@@ -65,11 +72,20 @@ pub fn generate_response_schema() -> SchemaRef {
     ]))
 }
 
-/// `/quarrel/v1/embed` request batch schema.
+/// `/quarrel/v1/embed` request batch schema (uses the server's default width, 384).
 pub fn embed_request_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("request_id", DataType::Utf8, false),
         Field::new("token_id", DataType::Int32, false),
+    ]))
+}
+
+/// `/quarrel/v1/embed` request batch schema with an explicit per-request `dimensions` column.
+pub fn embed_request_schema_with_dim() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("request_id", DataType::Utf8, false),
+        Field::new("token_id", DataType::Int32, false),
+        Field::new("dimensions", DataType::UInt32, false),
     ]))
 }
 

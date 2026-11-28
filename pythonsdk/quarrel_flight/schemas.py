@@ -18,17 +18,23 @@ __all__ = [
     "DEFAULT_EMBEDDING_DIM",
     "DEFAULT_KV_BLOCK_BYTES",
     "EMBED_REQUEST_SCHEMA",
+    "EMBED_REQUEST_WITH_DIM_SCHEMA",
     "EMBED_RESPONSE_SCHEMA",
     "GENERATE_REQUEST_SCHEMA",
     "GENERATE_RESPONSE_SCHEMA",
     "KV_BLOCKS_SCHEMA",
+    "MAX_EMBEDDING_DIM",
+    "SUPPORTED_EMBEDDING_DIMS",
     "FieldSpec",
     "SchemaSpec",
+    "embed_response_schema_for",
     "require_pyarrow",
     "schema_hash",
 ]
 
-DEFAULT_EMBEDDING_DIM = 4
+DEFAULT_EMBEDDING_DIM = 384
+SUPPORTED_EMBEDDING_DIMS = (128, 384, 768, 1024, 1536, 3072)
+MAX_EMBEDDING_DIM = 3072
 DEFAULT_KV_BLOCK_BYTES = 16
 
 
@@ -143,6 +149,30 @@ EMBED_REQUEST_SCHEMA = SchemaSpec(
         FieldSpec("token_id", "int32", False),
     ),
 )
+
+EMBED_REQUEST_WITH_DIM_SCHEMA = SchemaSpec(
+    "embed.request.with_dim",
+    (
+        FieldSpec("request_id", "utf8", False),
+        FieldSpec("token_id", "int32", False),
+        FieldSpec("dimensions", "uint32", False),
+    ),
+)
+
+
+def embed_response_schema_for(dim: int) -> SchemaSpec:
+    """Return the parametrised ``embed.response`` schema for width ``dim``."""
+    if not isinstance(dim, int) or isinstance(dim, bool) or not 1 <= dim <= MAX_EMBEDDING_DIM:
+        raise ValueError(f"dim must be an integer between 1 and {MAX_EMBEDDING_DIM}, got {dim!r}")
+    return SchemaSpec(
+        f"embed.response.{dim}",
+        (
+            FieldSpec("request_id", "utf8", False),
+            FieldSpec("token_id", "int32", False),
+            FieldSpec("embedding", f"fixed_size_list<float32, {dim}>", False),
+        ),
+    )
+
 
 EMBED_RESPONSE_SCHEMA = SchemaSpec(
     "embed.response",

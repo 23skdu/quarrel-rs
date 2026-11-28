@@ -19,8 +19,8 @@ use arrow::{
 use quarrel_core::{GenerateRequest, KvBlock, KvDtype, ModelId, RequestId, SamplingParams, Token};
 
 use crate::{
-    FlightError, embed_request_schema, generate_request_schema, generate_response_schema,
-    schema_hash,
+    FlightError, MAX_EMBEDDING_DIM, embed_request_schema, embed_request_schema_with_dim,
+    generate_request_schema, generate_response_schema, schema_hash,
 };
 
 /// Model reported for decoded requests whose batch does not carry a model
@@ -755,6 +755,238 @@ pub fn decode_embed_request_rows(
         rows.push((request_id, token_ids.value(row)));
     }
     Ok(rows)
+}
+
+/// Encode an embed request with an explicit target embedding width.
+///
+/// The batch uses [`crate::embed_request_schema_with_dim`].
+///
+/// # Errors
+///
+/// Returns [`FlightError::InvalidArgument`] when `dimensions` is zero or exceeds
+/// [`MAX_EMBEDDING_DIM`].
+pub fn encode_embed_request_with_dim(
+    request_id: &RequestId,
+    token_id: i32,
+    dimensions: u32,
+) -> Result<RecordBatch, FlightError> {
+    let dim = usize::try_from(dimensions).unwrap_or(usize::MAX);
+    if dim == 0 || dim > MAX_EMBEDDING_DIM {
+        return Err(FlightError::InvalidArgument(format!(
+            "embedding dimensions must be between 1 and {MAX_EMBEDDING_DIM}, got {dimensions}"
+        )));
+    }
+    let mut request_ids = StringBuilder::new();
+    let mut token_ids = Int32Builder::new();
+    let mut dims = UInt32Builder::new();
+    request_ids.append_value(request_id.as_str());
+    token_ids.append_value(token_id);
+    dims.append_value(dimensions);
+    Ok(RecordBatch::try_new(
+        embed_request_schema_with_dim(),
+        vec![
+            Arc::new(request_ids.finish()),
+            Arc::new(token_ids.finish()),
+            Arc::new(dims.finish()),
+        ],
+    )?)
+}
+
+/// Decode every row of an embed request batch into `(request_id, token_id, Option<dimensions>)`.
+///
+/// Accepts both the canonical 2-column [`crate::embed_request_schema`] (yielding `None`
+/// for `dimensions`) and the 3-column [`crate::embed_request_schema_with_dim`] (yielding
+/// `Some(dim)` validated against `1..=MAX_EMBEDDING_DIM`).
+///
+/// # Errors
+///
+/// Returns [`FlightError::SchemaMismatch`] if the schema matches neither embed request
+/// schema, or [`FlightError::InvalidArgument`] for null/invalid identifiers or widths.
+pub fn decode_embed_request_rows_with_dim(
+    batch: &RecordBatch,
+) -> Result<Vec<(RequestId, i32, Option<usize>)>, FlightError> {
+    let actual_hash = schema_hash(&batch.schema());
+    let base_schema = embed_request_schema();
+    let with_dim_schema = embed_request_schema_with_dim();
+    let has_dim = if actual_hash == schema_hash(&base_schema) {
+        false
+    } else if actual_hash == schema_hash(&with_dim_schema) {
+        true
+    } else {
+        return Err(FlightError::SchemaMismatch {
+            expected: schema_hash(&base_schema),
+            actual: actual_hash,
+        });
+    };
+
+    let request_ids = array_column::<StringArray>(batch, "request_id")?;
+    let token_ids = array_column::<Int32Array>(batch, "token_id")?;
+    let dimensions = if has_dim {
+        Some(array_column::<UInt32Array>(batch, "dimensions")?)
+    } else {
+        None
+    };
+
+    let mut rows = Vec::with_capacity(batch.num_rows());
+    for row in 0..batch.num_rows() {
+        if request_ids.is_null(row) {
+            return Err(FlightError::InvalidArgument(format!(
+                "missing value for request_id at row {row}"
+            )));
+        }
+        if token_ids.is_null(row) {
+            return Err(FlightError::InvalidArgument(format!(
+                "missing value for token_id at row {row}"
+            )));
+        }
+        let request_id = RequestId::new(request_ids.value(row))
+            .map_err(|err| FlightError::InvalidArgument(err.to_string()))?;
+        let dim = match dimensions {
+            Some(col) => {
+                if col.is_null(row) {
+                    return Err(FlightError::InvalidArgument(format!(
+                        "missing value for dimensions at row {row}"
+                    )));
+                }
+                let raw = col.value(row);
+                let parsed = usize::try_from(raw).unwrap_or(usize::MAX);
+                if parsed == 0 || parsed > MAX_EMBEDDING_DIM {
+                    return Err(FlightError::InvalidArgument(format!(
+                        "embedding dimensions must be between 1 and {MAX_EMBEDDING_DIM}, got {raw}"
+                    )));
+                }
+                Some(parsed)
+            }
+            None => None,
+        };
+        rows.push((request_id, token_ids.value(row), dim));
+    }
+    Ok(rows)
+}
+
+/// Compute a deterministic, Matryoshka-ordered, mean-pooled, L2-normalised
+/// embedding of width `dim` for a non-empty token sequence.
+///
+/// The coordinate basis matches `quarrel_api::embeddings::TextEmbedder::embed_tokens`
+/// bit-for-bit so HTTP `/v1/embeddings` and Arrow Flight `/quarrel/v1/embed`
+/// produce identical vectors for every width in `1..=MAX_EMBEDDING_DIM`.
+///
+/// # Errors
+///
+/// Returns [`FlightError::InvalidArgument`] for an empty token slice or an
+/// invalid dimension outside `1..=MAX_EMBEDDING_DIM`.
+pub fn compute_pooled_embedding(tokens: &[i32], dim: usize) -> Result<Vec<f32>, FlightError> {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15;
+
+    if dim == 0 || dim > MAX_EMBEDDING_DIM {
+        return Err(FlightError::InvalidArgument(format!(
+            "embedding dimensions must be between 1 and {MAX_EMBEDDING_DIM}, got {dim}"
+        )));
+    }
+    if tokens.is_empty() {
+        return Err(FlightError::InvalidArgument(
+            "cannot compute embedding for empty token sequence".into(),
+        ));
+    }
+
+    let mut pooled = vec![0.0_f64; dim];
+    for (pos, &token) in tokens.iter().enumerate() {
+        let pos_weight = 1.0 / (1.0 + 0.01 * pos as f64);
+        let base_seed = mix64(
+            FNV_OFFSET
+                ^ (i64::from(token) as u64).wrapping_mul(GOLDEN)
+                ^ (pos as u64).wrapping_mul(0xD1B5_4A32_D192_ED03),
+        );
+        for (coord, slot) in pooled.iter_mut().enumerate() {
+            let h = mix64(base_seed ^ (coord as u64).wrapping_mul(GOLDEN));
+            let val = ((h >> 11) as f64 / ((1_u64 << 53) as f64)) * 2.0 - 1.0;
+            *slot += val * pos_weight;
+        }
+    }
+
+    let inv_count = 1.0 / (tokens.len() as f64);
+    for slot in &mut pooled {
+        *slot *= inv_count;
+    }
+    let norm = pooled.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if !norm.is_finite() || norm <= 0.0 {
+        let mut out = vec![0.0_f32; dim];
+        if let Some(first) = out.first_mut() {
+            *first = 1.0;
+        }
+        return Ok(out);
+    }
+    Ok(pooled.iter().map(|v| (*v / norm) as f32).collect())
+}
+
+const fn mix64(mut value: u64) -> u64 {
+    value ^= value >> 30;
+    value = value.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    value ^= value >> 27;
+    value = value.wrapping_mul(0x94D0_49BB_1331_11EB);
+    value ^ (value >> 31)
+}
+
+/// Build a multi-row embedding response batch by wrapping an existing Arrow
+/// [`Float32Array`] with zero payload copies.
+///
+/// The returned `FixedSizeListArray` shares the underlying float buffer of
+/// `values` directly without cloning or re-allocating the float payload.
+///
+/// # Errors
+///
+/// Returns [`FlightError::InvalidArgument`] if column lengths or `dim` are inconsistent.
+pub fn encode_embedding_batch_zero_copy(
+    request_ids: StringArray,
+    token_ids: Int32Array,
+    values: Float32Array,
+    dim: usize,
+) -> Result<RecordBatch, FlightError> {
+    if dim == 0 || dim > MAX_EMBEDDING_DIM {
+        return Err(FlightError::InvalidArgument(format!(
+            "embedding dimensions must be between 1 and {MAX_EMBEDDING_DIM}, got {dim}"
+        )));
+    }
+    if request_ids.len() != token_ids.len() {
+        return Err(FlightError::InvalidArgument(format!(
+            "request_ids length {} != token_ids length {}",
+            request_ids.len(),
+            token_ids.len()
+        )));
+    }
+    let expected_values = request_ids
+        .len()
+        .checked_mul(dim)
+        .ok_or_else(|| FlightError::InvalidArgument("embedding matrix size overflow".into()))?;
+    if values.len() != expected_values {
+        return Err(FlightError::InvalidArgument(format!(
+            "embedding values length {} != rows ({}) * dim ({dim})",
+            values.len(),
+            request_ids.len()
+        )));
+    }
+    if values.null_count() != 0 {
+        return Err(FlightError::InvalidArgument(
+            "null value in zero-copy embedding buffer".into(),
+        ));
+    }
+    let dim_i32 = i32::try_from(dim)
+        .map_err(|_| FlightError::InvalidArgument("embedding dimension overflow".into()))?;
+    let embeddings = FixedSizeListArray::try_new(
+        Arc::new(Field::new("item", DataType::Float32, true)),
+        dim_i32,
+        Arc::new(values),
+        None,
+    )?;
+    Ok(RecordBatch::try_new(
+        embedding_response_schema_for(dim),
+        vec![
+            Arc::new(request_ids),
+            Arc::new(token_ids),
+            Arc::new(embeddings),
+        ],
+    )?)
 }
 
 /// Return the embedding-response schema for a specific vector width.

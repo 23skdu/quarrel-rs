@@ -180,8 +180,52 @@ fn embedding_round_trip_including_empty_vector() {
         }
     }
 
-    let canonical = encode_embedding(&request_id(), 1, &[1.0, 2.0, 3.0, 4.0]).unwrap();
+    let canonical_vec = vec![0.25_f32; quarrel_flight::DEFAULT_EMBEDDING_DIM as usize];
+    let canonical = encode_embedding(&request_id(), 1, &canonical_vec).unwrap();
     assert_eq!(canonical.schema(), embed_response_schema());
+}
+
+#[test]
+fn embed_request_with_dim_and_zero_copy_batch_round_trip() {
+    let req_batch = quarrel_flight::encode_embed_request_with_dim(&request_id(), 42, 768).unwrap();
+    assert_eq!(
+        req_batch.schema(),
+        quarrel_flight::embed_request_schema_with_dim()
+    );
+    let rows = quarrel_flight::decode_embed_request_rows_with_dim(&req_batch).unwrap();
+    assert_eq!(rows, vec![(request_id(), 42, Some(768))]);
+
+    assert!(matches!(
+        quarrel_flight::encode_embed_request_with_dim(&request_id(), 42, 0),
+        Err(FlightError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        quarrel_flight::encode_embed_request_with_dim(
+            &request_id(),
+            42,
+            quarrel_flight::MAX_EMBEDDING_DIM as u32 + 1
+        ),
+        Err(FlightError::InvalidArgument(_))
+    ));
+
+    let dim = 128;
+    let v0 = quarrel_flight::compute_pooled_embedding(&[10], dim).unwrap();
+    let v1 = quarrel_flight::compute_pooled_embedding(&[20], dim).unwrap();
+    let mut flat = Vec::with_capacity(dim * 2);
+    flat.extend_from_slice(&v0);
+    flat.extend_from_slice(&v1);
+    let values = arrow::array::Float32Array::from(flat);
+    let orig_ptr = values.values().as_ptr();
+    let batch = quarrel_flight::encode_embedding_batch_zero_copy(
+        StringArray::from(vec!["a", "b"]),
+        Int32Array::from(vec![10, 20]),
+        values,
+        dim,
+    )
+    .unwrap();
+    let borrowed = embedding_matrix_values(&batch).unwrap();
+    assert_eq!(borrowed.as_ptr(), orig_ptr);
+    assert_eq!(borrowed.len(), dim * 2);
 }
 
 #[test]

@@ -1,7 +1,8 @@
 use arrow::datatypes::{DataType, Field, Schema};
 use quarrel_flight::{
-    canonical_fields_json, embed_request_schema, embed_response_schema, generate_request_schema,
-    generate_response_schema, kv_blocks_schema, schema_hash,
+    DEFAULT_EMBEDDING_DIM, SUPPORTED_EMBEDDING_DIMS, canonical_fields_json, embed_request_schema,
+    embed_request_schema_with_dim, embed_response_schema, embedding_response_schema_for,
+    generate_request_schema, generate_response_schema, kv_blocks_schema, schema_hash,
 };
 
 #[test]
@@ -73,18 +74,24 @@ fn generate_response_schema_matches_contract() {
 
 #[test]
 fn embed_and_kv_schemas_match_contract() {
+    assert_eq!(DEFAULT_EMBEDDING_DIM, 384);
     let embed = embed_response_schema();
     assert_eq!(embed.field(0).data_type(), &DataType::Utf8);
     assert_eq!(embed.field(1).data_type(), &DataType::Int32);
     assert!(matches!(
         embed.field(2).data_type(),
-        DataType::FixedSizeList(_, 4)
+        DataType::FixedSizeList(_, 384)
     ));
 
     let request = embed_request_schema();
     assert_eq!(request.fields().len(), 2);
     assert_eq!(request.field(0).name(), "request_id");
     assert_eq!(request.field(1).name(), "token_id");
+
+    let request_with_dim = embed_request_schema_with_dim();
+    assert_eq!(request_with_dim.fields().len(), 3);
+    assert_eq!(request_with_dim.field(2).name(), "dimensions");
+    assert_eq!(request_with_dim.field(2).data_type(), &DataType::UInt32);
 
     let kv = kv_blocks_schema();
     let names: Vec<&str> = kv.fields().iter().map(|f| f.name().as_str()).collect();
@@ -138,7 +145,28 @@ fn embed_schema_hashes_are_stable_and_distinct() {
     // Hashes are part of the health action contract; changing a field is a
     // wire-format change and must be reported by quarrel_build_info.
     assert_eq!(schema_hash(&embed_request_schema()), "f8ea32cf6498f9e7");
-    assert_eq!(schema_hash(&embed_response_schema()), "1e2c5be4abd217ba");
+    assert_eq!(
+        schema_hash(&embed_request_schema_with_dim()),
+        "7c739c2cd92f8603"
+    );
+    assert_eq!(schema_hash(&embed_response_schema()), "1dfedf57dd3c54d7");
+
+    let expected_per_dim = [
+        (128usize, "5941569e2a58ccab"),
+        (384, "1dfedf57dd3c54d7"),
+        (768, "5fc9fc01db203579"),
+        (1024, "12aafa74202ebfdd"),
+        (1536, "e9057631387c8ed1"),
+        (3072, "9b6735129f5bf228"),
+    ];
+    assert_eq!(expected_per_dim.len(), SUPPORTED_EMBEDDING_DIMS.len());
+    for (dim, expected_hash) in expected_per_dim {
+        assert_eq!(
+            schema_hash(&embedding_response_schema_for(dim)),
+            expected_hash,
+            "hash mismatch for dim={dim}"
+        );
+    }
     assert_ne!(
         schema_hash(&embed_request_schema()),
         schema_hash(&embed_response_schema())

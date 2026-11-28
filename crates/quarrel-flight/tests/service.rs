@@ -13,10 +13,12 @@ use futures::{StreamExt, TryStreamExt};
 use quarrel_core::{GenerateRequest, ModelId, RequestId, SamplingParams};
 use quarrel_engine::backend::{Backend, ReferenceBackend, generate};
 use quarrel_flight::{
-    DEFAULT_QUEUE_DEPTH, EMBED_PATH, GENERATE_PATH, HEALTH_ACTION, QuarrelFlightService,
-    decode_embedding, decode_finished, decode_generate_request, decode_generate_response,
-    embed_request_schema, embed_response_schema, encode_embed_request, encode_generate_request,
-    flight_server, generate_response_schema, schema_hash,
+    DEFAULT_EMBEDDING_DIM, DEFAULT_QUEUE_DEPTH, EMBED_PATH, GENERATE_PATH, HEALTH_ACTION,
+    QuarrelFlightService, SUPPORTED_EMBEDDING_DIMS, compute_pooled_embedding, decode_embedding,
+    decode_finished, decode_generate_request, decode_generate_response, embed_request_schema,
+    embed_response_schema, embedding_response_schema_for, encode_embed_request,
+    encode_embed_request_with_dim, encode_generate_request, flight_server,
+    generate_response_schema, schema_hash,
 };
 use tonic::Request;
 
@@ -186,34 +188,26 @@ async fn service_rejects_unknown_ticket() {
     assert!(result.is_err());
 }
 
-/// Expected server embedding: first four backend logits, L2-normalised in f64.
-fn expected_embedding(token_id: i32) -> Vec<f32> {
-    let logits: Vec<f32> = ReferenceBackend::new()
-        .forward(&[token_id])
-        .unwrap()
-        .into_iter()
-        .take(4)
-        .collect();
-    let norm = logits
-        .iter()
-        .fold(0.0f64, |sum, value| {
-            sum + f64::from(*value) * f64::from(*value)
-        })
-        .sqrt();
-    logits
-        .iter()
-        .map(|value| (f64::from(*value) / norm) as f32)
-        .collect()
+/// Expected server embedding: deterministic Matryoshka-ordered pooled vector of width `dim`.
+fn expected_embedding(token_id: i32, dim: usize) -> Vec<f32> {
+    compute_pooled_embedding(&[token_id], dim).unwrap()
+}
+
+fn uploads_path(
+    batch: RecordBatch,
+    path: Vec<String>,
+) -> impl futures::Stream<Item = Result<FlightData, arrow_flight::error::FlightError>> + Send {
+    let descriptor = FlightDescriptor::new_path(path);
+    FlightDataEncoderBuilder::new()
+        .with_flight_descriptor(Some(descriptor))
+        .build(futures::stream::iter(vec![Ok(batch)]))
 }
 
 fn uploads(
     batch: RecordBatch,
     path: &str,
 ) -> impl futures::Stream<Item = Result<FlightData, arrow_flight::error::FlightError>> + Send {
-    let descriptor = FlightDescriptor::new_path(vec![path.to_owned()]);
-    FlightDataEncoderBuilder::new()
-        .with_flight_descriptor(Some(descriptor))
-        .build(futures::stream::iter(vec![Ok(batch)]))
+    uploads_path(batch, vec![path.to_owned()])
 }
 
 async fn spawn_server(service: QuarrelFlightService) -> (String, tokio::task::JoinHandle<()>) {
@@ -290,8 +284,11 @@ async fn embed_do_put_do_get_round_trip() {
         let (request_id, token_id, values) = decode_embedding(batch).unwrap();
         assert_eq!(request_id, id);
         assert_eq!(token_id, token);
-        assert_eq!(values.len(), 4);
-        for (actual, expected) in values.iter().zip(expected_embedding(token)) {
+        assert_eq!(values.len(), DEFAULT_EMBEDDING_DIM as usize);
+        for (actual, expected) in values
+            .iter()
+            .zip(expected_embedding(token, DEFAULT_EMBEDDING_DIM as usize))
+        {
             assert!((actual - expected).abs() < 1e-6, "{actual} vs {expected}");
         }
         let norm: f64 = values
@@ -342,10 +339,92 @@ async fn embed_round_trip_over_tonic_flight_client() {
     let (request_id, token_id, values) = decode_embedding(&batches[0]).unwrap();
     assert_eq!(request_id, id);
     assert_eq!(token_id, 271);
-    let expected = expected_embedding(271);
+    let expected = expected_embedding(271, DEFAULT_EMBEDDING_DIM as usize);
+    assert_eq!(values.len(), DEFAULT_EMBEDDING_DIM as usize);
     for (actual, expected) in values.iter().zip(expected) {
         assert!((actual - expected).abs() < 1e-6);
     }
+    server.abort();
+}
+
+#[tokio::test]
+async fn embed_supports_per_request_dimensions_via_column_and_descriptor() {
+    let service = QuarrelFlightService::default();
+    let (address, server) = spawn_server(service).await;
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = FlightClient::new(channel);
+
+    // Every canonical width (128, 384, 768, 1024, 1536, 3072) via dimensions column.
+    for &dim in SUPPORTED_EMBEDDING_DIMS {
+        let id = format!("embed-col-{dim}");
+        let req_id = RequestId::new(&id).unwrap();
+        let batch = encode_embed_request_with_dim(&req_id, 42, dim as u32).unwrap();
+        let mut put_results = client.do_put(uploads(batch, EMBED_PATH)).await.unwrap();
+        let put = put_results.next().await.unwrap().unwrap();
+        assert_eq!(String::from_utf8(put.app_metadata.to_vec()).unwrap(), id);
+
+        let stream = client.do_get(Ticket::new(id.clone())).await.unwrap();
+        let batches: Vec<_> = stream.try_collect().await.unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].schema(), embedding_response_schema_for(dim));
+        let (_, token_id, values) = decode_embedding(&batches[0]).unwrap();
+        assert_eq!(token_id, 42);
+        assert_eq!(values.len(), dim);
+        assert_eq!(values, expected_embedding(42, dim));
+    }
+
+    // Descriptor path override: ["/quarrel/v1/embed", "768"] with base 2-column schema.
+    let desc_id = "embed-desc-768";
+    let batch = encode_embed_request(&RequestId::new(desc_id).unwrap(), 99).unwrap();
+    let mut put_results = client
+        .do_put(uploads_path(
+            batch,
+            vec![EMBED_PATH.to_owned(), "768".to_owned()],
+        ))
+        .await
+        .unwrap();
+    let put = put_results.next().await.unwrap().unwrap();
+    assert_eq!(
+        String::from_utf8(put.app_metadata.to_vec()).unwrap(),
+        desc_id
+    );
+    let stream = client.do_get(Ticket::new(desc_id)).await.unwrap();
+    let batches: Vec<_> = stream.try_collect().await.unwrap();
+    let (_, _, values) = decode_embedding(&batches[0]).unwrap();
+    assert_eq!(values.len(), 768);
+    assert_eq!(values, expected_embedding(99, 768));
+
+    // Conflicting descriptor dim vs batch column dim -> InvalidArgument.
+    let conflict =
+        encode_embed_request_with_dim(&RequestId::new("conflict").unwrap(), 1, 128).unwrap();
+    match client
+        .do_put(uploads_path(
+            conflict,
+            vec![EMBED_PATH.to_owned(), "768".to_owned()],
+        ))
+        .await
+    {
+        Err(error) => assert_tonic_code(error, tonic::Code::InvalidArgument),
+        Ok(_) => panic!("conflicting dimension request should fail"),
+    }
+
+    // Out-of-range descriptor dim -> InvalidArgument.
+    let bad_dim = encode_embed_request(&RequestId::new("bad-dim").unwrap(), 1).unwrap();
+    match client
+        .do_put(uploads_path(
+            bad_dim,
+            vec![EMBED_PATH.to_owned(), "99999".to_owned()],
+        ))
+        .await
+    {
+        Err(error) => assert_tonic_code(error, tonic::Code::InvalidArgument),
+        Ok(_) => panic!("out-of-range descriptor dimension should fail"),
+    }
+
     server.abort();
 }
 
