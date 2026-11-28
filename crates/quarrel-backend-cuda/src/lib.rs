@@ -34,22 +34,84 @@ impl From<DriverError> for CudaError {
     }
 }
 
+use cudarc::driver::CudaSlice;
+use std::collections::HashMap;
+use std::sync::Mutex;
+
 /// A handle to a single CUDA device.
 #[derive(Clone)]
 pub struct CudaDeviceHandle {
     ctx: Arc<CudaContext>,
+    modules: Arc<Mutex<HashMap<String, Arc<cudarc::driver::CudaModule>>>>,
 }
 
 impl CudaDeviceHandle {
     /// Initialise device 0.
     pub fn new() -> Result<Self, CudaError> {
         let ctx = CudaContext::new(0).map_err(CudaError::from)?;
-        Ok(Self { ctx })
+        Ok(Self {
+            ctx,
+            modules: Arc::new(Mutex::new(HashMap::new())),
+        })
     }
 
     /// Number of devices reported by the driver (best effort).
     pub fn device_count() -> usize {
         CudaContext::new(0).map(|_| 1usize).unwrap_or(0)
+    }
+
+    fn load_ptx_cached(
+        &self,
+        name: &str,
+        ptx_src: &str,
+    ) -> Result<Arc<cudarc::driver::CudaModule>, CudaError> {
+        let mut mods = self.modules.lock().unwrap();
+        if let Some(m) = mods.get(name) {
+            return Ok(m.clone());
+        }
+        let ptx = compile_ptx(ptx_src).map_err(|e| CudaError::Compile(e.to_string()))?;
+        let m = self
+            .ctx
+            .load_module(ptx)
+            .map_err(|e| CudaError::Driver(e.to_string()))?;
+        mods.insert(name.to_owned(), m.clone());
+        Ok(m)
+    }
+
+    /// Device-resident F32 matvec: out = W @ x, where W is [rows, cols] on device.
+    pub fn matvec_f32_dev(
+        &self,
+        w: &CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+        rows: usize,
+        cols: usize,
+    ) -> Result<CudaSlice<f32>, CudaError> {
+        let ptx = r#"
+extern "C" __global__ void mv_f32(const float* w, const float* x, float* out, int rows, int cols) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows) return;
+    float acc = 0.0f;
+    for (int j = 0; j < cols; j++) acc += w[i*cols + j] * x[j];
+    out[i] = acc;
+}
+"#;
+        let module = self.load_ptx_cached("mv_f32", ptx)?;
+        let f = module
+            .load_function("mv_f32")
+            .map_err(|e| CudaError::Driver(e.to_string()))?;
+        let stream = self.ctx.default_stream();
+        let mut d_out = stream.alloc_zeros::<f32>(rows).map_err(CudaError::from)?;
+        let cfg = LaunchConfig::for_num_elems(rows as u32);
+        let mut launch = stream.launch_builder(&f);
+        launch.arg(w);
+        launch.arg(x);
+        launch.arg(&mut d_out);
+        let r = rows as i32;
+        let c = cols as i32;
+        launch.arg(&r);
+        launch.arg(&c);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        Ok(d_out)
     }
 
     /// Run a vector-add kernel: `out[i] = a[i] + b[i]`.
