@@ -157,6 +157,187 @@ extern "C" __global__ void rmsnorm_d(const float* xin, const float* w, float* xo
         Ok(d_out)
     }
 
+    /// Device-resident RoPE in place.
+    pub fn rope_dev(
+        &self,
+        data: &mut CudaSlice<f32>,
+        heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        position: usize,
+        theta: f32,
+        neox: bool,
+    ) -> Result<(), CudaError> {
+        let ptx = if neox {
+            r#"
+extern "C" __global__ void rope_neox(float* data, int heads, int head_dim, int rotary_dim, int position, float theta) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int half = rotary_dim / 2;
+    int total = heads * half;
+    if (idx >= total) return;
+    int h = idx / half;
+    int i = idx % half;
+    int base = h * head_dim;
+    float freq = 1.0f / powf(theta, (2.0f * (float)i) / (float)rotary_dim);
+    float angle = (float)position * freq;
+    float c = cosf(angle);
+    float s = sinf(angle);
+    float x0 = data[base + i];
+    float x1 = data[base + half + i];
+    data[base + i] = x0 * c - x1 * s;
+    data[base + half + i] = x0 * s + x1 * c;
+}
+"#
+        } else {
+            r#"
+extern "C" __global__ void rope_interleaved(float* data, int heads, int head_dim, int rotary_dim, int position, float theta) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = heads * (rotary_dim / 2);
+    if (idx >= total) return;
+    int h = idx / (rotary_dim / 2);
+    int i = idx % (rotary_dim / 2);
+    int base = h * head_dim + 2 * i;
+    float freq = 1.0f / powf(theta, (2.0f * (float)i) / (float)rotary_dim);
+    float angle = (float)position * freq;
+    float c = cosf(angle);
+    float s = sinf(angle);
+    float x0 = data[base];
+    float x1 = data[base + 1];
+    data[base] = x0 * c - x1 * s;
+    data[base + 1] = x0 * s + x1 * c;
+}
+"#
+        };
+        let name = if neox { "rope_neox_d" } else { "rope_inter_d" };
+        let fname = if neox {
+            "rope_neox"
+        } else {
+            "rope_interleaved"
+        };
+        let module = self.load_ptx_cached(name, ptx)?;
+        let f = module
+            .load_function(fname)
+            .map_err(|e| CudaError::Driver(e.to_string()))?;
+        let stream = self.ctx.default_stream();
+        let nthreads = if neox {
+            heads * (rotary_dim / 2)
+        } else {
+            heads * (rotary_dim / 2)
+        };
+        let cfg = LaunchConfig::for_num_elems(nthreads as u32);
+        let mut launch = stream.launch_builder(&f);
+        launch.arg(data);
+        let hi = heads as i32;
+        let hdi = head_dim as i32;
+        let rdi = rotary_dim as i32;
+        let pos = position as i32;
+        launch.arg(&hi);
+        launch.arg(&hdi);
+        launch.arg(&rdi);
+        launch.arg(&pos);
+        launch.arg(&theta);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        Ok(())
+    }
+
+    /// Device-resident SiLU in place.
+    pub fn silu_dev(&self, x: &mut CudaSlice<f32>) -> Result<(), CudaError> {
+        let n = x.len();
+        let ptx = r#"
+extern "C" __global__ void silu_d(float* x, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float v = x[i];
+        x[i] = v / (1.0f + expf(-v));
+    }
+}
+"#;
+        let module = self.load_ptx_cached("silu_d", ptx)?;
+        let f = module
+            .load_function("silu_d")
+            .map_err(|e| CudaError::Driver(e.to_string()))?;
+        let stream = self.ctx.default_stream();
+        let cfg = LaunchConfig::for_num_elems(n as u32);
+        let mut launch = stream.launch_builder(&f);
+        launch.arg(x);
+        let ni = n as i32;
+        launch.arg(&ni);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        Ok(())
+    }
+
+    /// Device-resident attention. Returns attended [num_heads*head_dim].
+    pub fn attention_dev(
+        &self,
+        q: &CudaSlice<f32>,
+        keys: &CudaSlice<f32>,
+        values: &CudaSlice<f32>,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        seq_len: usize,
+        scale: f32,
+    ) -> Result<CudaSlice<f32>, CudaError> {
+        let out_size = num_heads * head_dim;
+        let ptx = r#"
+extern "C" __global__ void attn_d(const float* q, const float* K, const float* V, float* out,
+    int num_heads, int num_kv_heads, int head_dim, int seq_len, float scale) {
+    int h = blockIdx.x;
+    if (h >= num_heads) return;
+    if (threadIdx.x != 0) return;
+    int kv_head = h / (num_heads / num_kv_heads);
+    int hd = head_dim;
+    float* scores = (float*)malloc(seq_len * sizeof(float));
+    float maxs = -1e30f;
+    for (int t = 0; t < seq_len; t++) {
+        float s = 0.0f;
+        for (int d = 0; d < hd; d++) s += q[h*hd + d] * K[t*num_kv_heads*hd + kv_head*hd + d];
+        s *= scale;
+        scores[t] = s;
+        if (s > maxs) maxs = s;
+    }
+    float sum = 0.0f;
+    for (int t = 0; t < seq_len; t++) { scores[t] = expf(scores[t] - maxs); sum += scores[t]; }
+    for (int t = 0; t < seq_len; t++) scores[t] /= sum;
+    for (int d = 0; d < hd; d++) {
+        float acc = 0.0f;
+        for (int t = 0; t < seq_len; t++) acc += scores[t] * V[t*num_kv_heads*hd + kv_head*hd + d];
+        out[h*hd + d] = acc;
+    }
+    free(scores);
+}
+"#;
+        let module = self.load_ptx_cached("attn_d", ptx)?;
+        let f = module
+            .load_function("attn_d")
+            .map_err(|e| CudaError::Driver(e.to_string()))?;
+        let stream = self.ctx.default_stream();
+        let mut d_out = stream
+            .alloc_zeros::<f32>(out_size)
+            .map_err(CudaError::from)?;
+        let cfg = LaunchConfig {
+            grid_dim: (num_heads as u32, 1, 1),
+            block_dim: (1, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut launch = stream.launch_builder(&f);
+        launch.arg(q);
+        launch.arg(keys);
+        launch.arg(values);
+        launch.arg(&mut d_out);
+        let nh = num_heads as i32;
+        let nkh = num_kv_heads as i32;
+        let hd = head_dim as i32;
+        let sl = seq_len as i32;
+        launch.arg(&nh);
+        launch.arg(&nkh);
+        launch.arg(&hd);
+        launch.arg(&sl);
+        launch.arg(&scale);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        Ok(d_out)
+    }
+
     /// Run a vector-add kernel: `out[i] = a[i] + b[i]`.
     pub fn vector_add(&self, a: &[f32], b: &[f32]) -> Result<Vec<f32>, CudaError> {
         if a.len() != b.len() {
