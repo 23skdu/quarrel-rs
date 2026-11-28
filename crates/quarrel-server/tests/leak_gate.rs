@@ -247,6 +247,8 @@ fn cycle(runtime: &Runtime, metrics: &Metrics) {
         api_key: None,
         longbow_endpoint: None,
         longbow_meta_endpoint: None,
+        cuda: false,
+        gpu_layers: None,
         print_openapi: false,
     };
 

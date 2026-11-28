@@ -18,11 +18,11 @@ use axum::{
 use quarrel_api::{
     ChatCompletionRequest, ChatCompletionResponse, ChatEventSse, ChatMessage, CompletionRequest,
     CompletionResponse, EmbeddingList, EmbeddingRequest, ErrorEnvelope, HealthResponse,
-    InferenceService, ModelList, OllamaChatRequest, OllamaChatResponse, OllamaCopyRequest,
-    OllamaDeleteRequest, OllamaEmbedRequest, OllamaEmbedResponse, OllamaGenerateRequest,
-    OllamaGenerateResponse, OllamaPsResponse, OllamaPullRequest, OllamaPullStatus,
-    OllamaShowRequest, OllamaShowResponse, OllamaTagsResponse, OllamaVersionResponse, RateLimiter,
-    ReadyResponse, WEBUI_HTML,
+    InferenceService, ModelList, NativeRuntimeConfig, OllamaChatRequest, OllamaChatResponse,
+    OllamaCopyRequest, OllamaDeleteRequest, OllamaEmbedRequest, OllamaEmbedResponse,
+    OllamaGenerateRequest, OllamaGenerateResponse, OllamaPsResponse, OllamaPullRequest,
+    OllamaPullStatus, OllamaShowRequest, OllamaShowResponse, OllamaTagsResponse,
+    OllamaVersionResponse, RateLimiter, ReadyResponse, WEBUI_HTML,
 };
 use tower_http::{cors::CorsLayer, limit::RequestBodyLimitLayer, trace::TraceLayer};
 use tracing::warn;
@@ -50,7 +50,13 @@ impl AppState {
     /// Creates application state with the production limits.
     #[must_use]
     pub fn new(config: Config, metrics: Metrics) -> Self {
-        let service = Arc::new(InferenceService::new(config.models_dir.clone()));
+        let native_config = NativeRuntimeConfig {
+            use_cuda: config.cuda,
+            gpu_layers: config.gpu_layers,
+        };
+        let service = Arc::new(
+            InferenceService::new(config.models_dir.clone()).with_native_config(native_config),
+        );
         let limiter = Arc::new(RateLimiter::default());
         Self {
             config: Arc::new(config),
@@ -356,10 +362,17 @@ async fn chat_completions(
     payload: Result<Json<ChatCompletionRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(request) = payload.map_err(rejection_error)?;
+    let service = Arc::clone(&state.service);
     if request.stream.unwrap_or(false) {
-        Ok(state.service.chat_stream(&request)?.into_response())
+        let sse = tokio::task::spawn_blocking(move || service.chat_stream(&request))
+            .await
+            .map_err(|error| ApiError::Engine(error.to_string()))??;
+        Ok(sse.into_response())
     } else {
-        Ok(Json(state.service.chat(&request)?).into_response())
+        let response = tokio::task::spawn_blocking(move || service.chat(&request))
+            .await
+            .map_err(|error| ApiError::Engine(error.to_string()))??;
+        Ok(Json(response).into_response())
     }
 }
 
@@ -382,6 +395,7 @@ async fn completions(
     payload: Result<Json<CompletionRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(request) = payload.map_err(rejection_error)?;
+    let service = Arc::clone(&state.service);
     if request.stream.unwrap_or(false) {
         let prompt = request.prompt.as_slice().join("\n");
         let chat_request = ChatCompletionRequest {
@@ -398,10 +412,16 @@ async fn completions(
             tools: None,
             tool_choice: None,
         };
-        let sse: ChatEventSse = state.service.chat_stream(&chat_request)?;
+        let sse: ChatEventSse =
+            tokio::task::spawn_blocking(move || service.chat_stream(&chat_request))
+                .await
+                .map_err(|error| ApiError::Engine(error.to_string()))??;
         Ok(sse.into_response())
     } else {
-        Ok(Json(state.service.completion(&request)?).into_response())
+        let response = tokio::task::spawn_blocking(move || service.completion(&request))
+            .await
+            .map_err(|error| ApiError::Engine(error.to_string()))??;
+        Ok(Json(response).into_response())
     }
 }
 
@@ -448,15 +468,21 @@ async fn ollama_generate(
     payload: Result<Json<OllamaGenerateRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(request) = payload.map_err(rejection_error)?;
+    let service = Arc::clone(&state.service);
     if request.stream.unwrap_or(false) {
-        let stream = state.service.ollama_generate_stream(&request)?;
+        let stream = tokio::task::spawn_blocking(move || service.ollama_generate_stream(&request))
+            .await
+            .map_err(|error| ApiError::Engine(error.to_string()))??;
         Ok((
             [(CONTENT_TYPE, "application/x-ndjson")],
             Body::from_stream(stream),
         )
             .into_response())
     } else {
-        Ok(Json(state.service.ollama_generate(&request)?).into_response())
+        let response = tokio::task::spawn_blocking(move || service.ollama_generate(&request))
+            .await
+            .map_err(|error| ApiError::Engine(error.to_string()))??;
+        Ok(Json(response).into_response())
     }
 }
 
@@ -481,15 +507,21 @@ async fn ollama_chat(
     payload: Result<Json<OllamaChatRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(request) = payload.map_err(rejection_error)?;
+    let service = Arc::clone(&state.service);
     if request.stream.unwrap_or(false) {
-        let stream = state.service.ollama_chat_stream(&request)?;
+        let stream = tokio::task::spawn_blocking(move || service.ollama_chat_stream(&request))
+            .await
+            .map_err(|error| ApiError::Engine(error.to_string()))??;
         Ok((
             [(CONTENT_TYPE, "application/x-ndjson")],
             Body::from_stream(stream),
         )
             .into_response())
     } else {
-        Ok(Json(state.service.ollama_chat(&request)?).into_response())
+        let response = tokio::task::spawn_blocking(move || service.ollama_chat(&request))
+            .await
+            .map_err(|error| ApiError::Engine(error.to_string()))??;
+        Ok(Json(response).into_response())
     }
 }
 

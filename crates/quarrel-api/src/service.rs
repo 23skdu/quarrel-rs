@@ -49,6 +49,7 @@ use crate::{
         decode_base64_bounded, decode_input_audio, media_projection_summary, parse_data_url,
         sniff_media,
     },
+    native::{NativeInput, NativeRuntimeConfig, NativeRuntimePool, NativeStreamItem},
     tokenizer,
 };
 
@@ -70,11 +71,13 @@ pub type ChatEventSse = Sse<ChatEventStream>;
 /// Newline-delimited JSON byte stream used by the Ollama compatibility shims.
 pub type OllamaEventStream = Pin<Box<dyn Stream<Item = Result<Bytes, Infallible>> + Send>>;
 
-/// Stateless service that resolves models and runs deterministic reference inference.
+/// Service that resolves models and runs native GGUF inference (with automatic fallback to
+/// deterministic reference inference for contract-test stub files).
 #[derive(Debug, Clone)]
 pub struct InferenceService {
     models_dir: PathBuf,
     backend: ReferenceBackend,
+    native: NativeRuntimePool,
     created_at: u64,
     heartbeat: Duration,
     chunk_delay: Duration,
@@ -90,10 +93,18 @@ impl InferenceService {
         Self {
             models_dir: models_dir.into(),
             backend: ReferenceBackend::new(),
+            native: NativeRuntimePool::new(NativeRuntimeConfig::default()),
             created_at,
             heartbeat: DEFAULT_HEARTBEAT,
             chunk_delay: DEFAULT_CHUNK_DELAY,
         }
+    }
+
+    /// Configures native GGUF runtime execution (CUDA offload and `-ngl` layer count).
+    #[must_use]
+    pub fn with_native_config(mut self, config: NativeRuntimeConfig) -> Self {
+        self.native = NativeRuntimePool::new(config);
+        self
     }
 
     /// Overrides the timestamp written to responses; useful for reproducible contract fixtures.
@@ -173,6 +184,51 @@ impl InferenceService {
         if let Some(plan) = plan_tool_call(request, &prompt)? {
             return self.tool_call_response(request, &model, &prompt, &plan);
         }
+        let params = sampling_params(
+            request.temperature,
+            request.top_p,
+            request.top_k,
+            request.repetition_penalty,
+            request.max_tokens,
+            request.stop.as_ref(),
+        )?;
+        let id = self.request_id(
+            CHAT_ID_PREFIX,
+            model.as_str(),
+            &prompt,
+            &request.temperature,
+            &request.seed,
+        );
+        if let Ok(path) = self.resolve_model_path(model.as_str()) {
+            let runtime_messages: Vec<quarrel_runtime::ChatMessage> = messages
+                .iter()
+                .map(|m| quarrel_runtime::ChatMessage::new(&m.role, &m.content))
+                .collect();
+            let stops = request
+                .stop
+                .as_ref()
+                .map(|s| s.as_slice().to_vec())
+                .unwrap_or_default();
+            if let Some(output) = self.native.generate(
+                &path,
+                NativeInput::Chat(runtime_messages),
+                native_options(&params, request.seed),
+                stops,
+            )? {
+                return Ok(ChatCompletionResponse::new(
+                    id,
+                    self.created_at,
+                    model.as_str().to_owned(),
+                    vec![ChatChoice {
+                        index: 0,
+                        message: ChatMessage::new("assistant", output.text),
+                        finish_reason: Some(output.finish_reason.to_owned()),
+                        tool_calls: None,
+                    }],
+                    Usage::new(output.prompt_tokens, output.completion_tokens),
+                ));
+            }
+        }
         let tokens = self.generate(&model, &prompt, request)?;
 
         let text = apply_stops(
@@ -181,13 +237,6 @@ impl InferenceService {
         );
         let finish_reason = finish_reason(tokens.len(), request.max_tokens, text.stopped);
         let usage = Usage::new(encode_prompt(&prompt)?.len() as u32, tokens.len() as u32);
-        let id = self.request_id(
-            CHAT_ID_PREFIX,
-            model.as_str(),
-            &prompt,
-            &request.temperature,
-            &request.seed,
-        );
 
         Ok(ChatCompletionResponse::new(
             id,
@@ -224,11 +273,29 @@ impl InferenceService {
             None,
         )?;
         let seed = request.seed.unwrap_or(0);
+        let model_path = self.resolve_model_path(model.as_str()).ok();
         let mut choices = Vec::with_capacity(prompts.len());
         let mut prompt_tokens = 0_u32;
         let mut completion_tokens = 0_u32;
 
         for (index, prompt) in prompts.iter().enumerate() {
+            if let Some(path) = model_path.as_deref()
+                && let Some(output) = self.native.generate(
+                    path,
+                    NativeInput::RawPrompt(prompt.clone()),
+                    native_options(&params, Some(seed.wrapping_add(index as u64))),
+                    Vec::new(),
+                )?
+            {
+                prompt_tokens += output.prompt_tokens;
+                completion_tokens += output.completion_tokens;
+                choices.push(CompletionChoice {
+                    index: index as u32,
+                    text: output.text,
+                    finish_reason: Some(output.finish_reason.to_owned()),
+                });
+                continue;
+            }
             let ids = encode_prompt(prompt)?;
             prompt_tokens += ids.len() as u32;
             let tokens = self.generate_tokens(&model, &ids, &params, seed + index as u64, false)?;
@@ -309,14 +376,17 @@ impl InferenceService {
 
     /// Prepares a streamed chat response.
     ///
-    /// Tokens are generated before the response starts so validation errors are still regular JSON
-    /// 400s; the SSE stream then paces the precomputed chunks, emits heartbeat comments and stops
-    /// as soon as the client drops the connection.
+    /// For real GGUF models supported by `quarrel-runtime`, tokens stream immediately as they are
+    /// decoded (zero artificial chunk pacing) so clients observe true time-to-first-token. For
+    /// contract-test stub fixtures, chunks are precomputed and paced via `ReferenceBackend`.
     ///
     /// # Errors
     ///
     /// Returns the same errors as [`Self::chat`].
     pub fn chat_stream(&self, request: &ChatCompletionRequest) -> Result<ChatEventSse, ApiError> {
+        if let Some(sse) = self.try_native_chat_stream(request)? {
+            return Ok(sse);
+        }
         let events = self.chat_events(request)?;
         let (receiver, _producer) = spawn_events(events, self.chunk_delay, self.heartbeat);
         Ok(sse_from_receiver(receiver))
@@ -385,7 +455,11 @@ impl InferenceService {
         &self,
         request: &OllamaGenerateRequest,
     ) -> Result<OllamaEventStream, ApiError> {
-        let events = self.chat_events(&generate_chat_request(request))?;
+        let chat_req = generate_chat_request(request);
+        if let Some(stream) = self.try_native_ollama_stream(&chat_req, OllamaLineKind::Generate)? {
+            return Ok(stream);
+        }
+        let events = self.chat_events(&chat_req)?;
         Ok(ndjson_stream(
             ollama_lines(events, OllamaLineKind::Generate)?,
             self.chunk_delay,
@@ -402,7 +476,11 @@ impl InferenceService {
         &self,
         request: &OllamaChatRequest,
     ) -> Result<OllamaEventStream, ApiError> {
-        let events = self.chat_events(&chat_request_from_ollama(request)?)?;
+        let chat_req = chat_request_from_ollama(request)?;
+        if let Some(stream) = self.try_native_ollama_stream(&chat_req, OllamaLineKind::Chat)? {
+            return Ok(stream);
+        }
+        let events = self.chat_events(&chat_req)?;
         Ok(ndjson_stream(
             ollama_lines(events, OllamaLineKind::Chat)?,
             self.chunk_delay,
@@ -553,14 +631,20 @@ impl InferenceService {
         let models = tags
             .models
             .into_iter()
-            .map(|entry| OllamaPsModel {
-                name: entry.name,
-                model: entry.model,
-                size: entry.size,
-                digest: entry.digest,
-                details: entry.details,
-                expires_at: expires_at.clone(),
-                size_vram: 0,
+            .map(|entry| {
+                let size_vram = self
+                    .resolve_model_path(&entry.name)
+                    .ok()
+                    .map_or(0, |path| self.native.loaded_vram_bytes(&path));
+                OllamaPsModel {
+                    name: entry.name,
+                    model: entry.model,
+                    size: entry.size,
+                    digest: entry.digest,
+                    details: entry.details,
+                    expires_at: expires_at.clone(),
+                    size_vram,
+                }
             })
             .collect();
         Ok(OllamaPsResponse { models })
@@ -648,7 +732,276 @@ impl InferenceService {
         }
         std::fs::remove_file(&canonical_target)
             .map_err(|error| ApiError::Unavailable(format!("failed to delete model: {error}")))?;
+        self.native.evict(&canonical_target);
         Ok(())
+    }
+
+    fn try_native_chat_stream(
+        &self,
+        request: &ChatCompletionRequest,
+    ) -> Result<Option<ChatEventSse>, ApiError> {
+        if request.messages.is_empty() {
+            return Err(ApiError::BadRequest(
+                "messages must not be empty".to_owned(),
+            ));
+        }
+        let model = self.validate_model(&request.model)?;
+        let messages = prepare_chat_messages(&request.messages)?;
+        let prompt = chat_template::fallback(&messages);
+        if plan_tool_call(request, &prompt)?.is_some() {
+            return Ok(None);
+        }
+        let params = sampling_params(
+            request.temperature,
+            request.top_p,
+            request.top_k,
+            request.repetition_penalty,
+            request.max_tokens,
+            request.stop.as_ref(),
+        )?;
+        let Ok(path) = self.resolve_model_path(model.as_str()) else {
+            return Ok(None);
+        };
+        let runtime_messages: Vec<quarrel_runtime::ChatMessage> = messages
+            .iter()
+            .map(|m| quarrel_runtime::ChatMessage::new(&m.role, &m.content))
+            .collect();
+        let stops = request
+            .stop
+            .as_ref()
+            .map(|s| s.as_slice().to_vec())
+            .unwrap_or_default();
+        let Some(mut native_rx) = self.native.generate_stream(
+            &path,
+            NativeInput::Chat(runtime_messages),
+            native_options(&params, request.seed),
+            stops,
+        )?
+        else {
+            return Ok(None);
+        };
+
+        let id = self.request_id(
+            CHAT_ID_PREFIX,
+            model.as_str(),
+            &prompt,
+            &request.temperature,
+            &request.seed,
+        );
+        let model_name = model.as_str().to_owned();
+        let created_at = self.created_at;
+        let heartbeat = self.heartbeat;
+        let (tx, rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+
+        tokio::spawn(async move {
+            let role_chunk = chunk_event(&ChatCompletionChunk::new(
+                id.clone(),
+                created_at,
+                model_name.clone(),
+                vec![ChatStreamChoice {
+                    index: 0,
+                    delta: ChatDelta {
+                        role: Some("assistant".to_owned()),
+                        content: None,
+                        tool_calls: None,
+                    },
+                    finish_reason: None,
+                }],
+            ));
+            if tx.send(role_chunk).await.is_err() {
+                return;
+            }
+            let mut timer = tokio::time::interval(heartbeat);
+            timer.tick().await;
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    _ = timer.tick() => {
+                        if tx.send(StreamEvent::Heartbeat).await.is_err() {
+                            break;
+                        }
+                    }
+                    item = native_rx.recv() => {
+                        match item {
+                            Some(NativeStreamItem::Delta(piece)) => {
+                                let event = chunk_event(&ChatCompletionChunk::new(
+                                    id.clone(),
+                                    created_at,
+                                    model_name.clone(),
+                                    vec![ChatStreamChoice {
+                                        index: 0,
+                                        delta: ChatDelta::content(piece),
+                                        finish_reason: None,
+                                    }],
+                                ));
+                                if tx.send(event).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(NativeStreamItem::Done { finish_reason, .. }) => {
+                                let final_event = chunk_event(&ChatCompletionChunk::new(
+                                    id.clone(),
+                                    created_at,
+                                    model_name.clone(),
+                                    vec![ChatStreamChoice {
+                                        index: 0,
+                                        delta: ChatDelta::default(),
+                                        finish_reason: Some(finish_reason.to_owned()),
+                                    }],
+                                ));
+                                let _ = tx.send(final_event).await;
+                                let _ = tx.send(StreamEvent::Done).await;
+                                break;
+                            }
+                            Some(NativeStreamItem::Error(message)) => {
+                                tracing::warn!(%message, "native chat stream aborted");
+                                let _ = tx.send(StreamEvent::Done).await;
+                                break;
+                            }
+                            None => {
+                                let _ = tx.send(StreamEvent::Done).await;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Some(sse_from_receiver(rx)))
+    }
+
+    fn try_native_ollama_stream(
+        &self,
+        request: &ChatCompletionRequest,
+        kind: OllamaLineKind,
+    ) -> Result<Option<OllamaEventStream>, ApiError> {
+        if request.messages.is_empty() {
+            return Err(ApiError::BadRequest(
+                "messages must not be empty".to_owned(),
+            ));
+        }
+        let model = self.validate_model(&request.model)?;
+        let messages = prepare_chat_messages(&request.messages)?;
+        let params = sampling_params(
+            request.temperature,
+            request.top_p,
+            request.top_k,
+            request.repetition_penalty,
+            request.max_tokens,
+            request.stop.as_ref(),
+        )?;
+        let Ok(path) = self.resolve_model_path(model.as_str()) else {
+            return Ok(None);
+        };
+        let runtime_messages: Vec<quarrel_runtime::ChatMessage> = messages
+            .iter()
+            .map(|m| quarrel_runtime::ChatMessage::new(&m.role, &m.content))
+            .collect();
+        let stops = request
+            .stop
+            .as_ref()
+            .map(|s| s.as_slice().to_vec())
+            .unwrap_or_default();
+        let Some(native_rx) = self.native.generate_stream(
+            &path,
+            NativeInput::Chat(runtime_messages),
+            native_options(&params, request.seed),
+            stops,
+        )?
+        else {
+            return Ok(None);
+        };
+
+        let model_name = model.as_str().to_owned();
+        let created_at = format_timestamp(self.created_at);
+        let stream = futures::stream::unfold(
+            (native_rx, model_name, created_at, kind, false),
+            |(mut rx, model_name, created_at, kind, finished)| async move {
+                if finished {
+                    return None;
+                }
+                loop {
+                    let item = rx.recv().await?;
+                    match item {
+                        NativeStreamItem::Delta(piece) => {
+                            let line = match kind {
+                                OllamaLineKind::Generate => {
+                                    serde_json::to_string(&OllamaGenerateResponse {
+                                        model: model_name.clone(),
+                                        created_at: created_at.clone(),
+                                        response: piece,
+                                        done: false,
+                                        done_reason: None,
+                                        prompt_eval_count: None,
+                                        eval_count: None,
+                                    })
+                                }
+                                OllamaLineKind::Chat => {
+                                    serde_json::to_string(&OllamaChatResponse {
+                                        model: model_name.clone(),
+                                        created_at: created_at.clone(),
+                                        message: OllamaChatMessage::new("assistant", piece),
+                                        done: false,
+                                        done_reason: None,
+                                        prompt_eval_count: None,
+                                        eval_count: None,
+                                    })
+                                }
+                            };
+                            if let Ok(encoded) = line {
+                                return Some((
+                                    Ok(Bytes::from(format!("{encoded}\n"))),
+                                    (rx, model_name, created_at, kind, false),
+                                ));
+                            }
+                        }
+                        NativeStreamItem::Done {
+                            prompt_tokens,
+                            completion_tokens,
+                            finish_reason,
+                        } => {
+                            let line = match kind {
+                                OllamaLineKind::Generate => {
+                                    serde_json::to_string(&OllamaGenerateResponse {
+                                        model: model_name.clone(),
+                                        created_at: created_at.clone(),
+                                        response: String::new(),
+                                        done: true,
+                                        done_reason: Some(finish_reason.to_owned()),
+                                        prompt_eval_count: Some(prompt_tokens),
+                                        eval_count: Some(completion_tokens),
+                                    })
+                                }
+                                OllamaLineKind::Chat => {
+                                    serde_json::to_string(&OllamaChatResponse {
+                                        model: model_name.clone(),
+                                        created_at: created_at.clone(),
+                                        message: OllamaChatMessage::new("assistant", String::new()),
+                                        done: true,
+                                        done_reason: Some(finish_reason.to_owned()),
+                                        prompt_eval_count: Some(prompt_tokens),
+                                        eval_count: Some(completion_tokens),
+                                    })
+                                }
+                            };
+                            if let Ok(encoded) = line {
+                                return Some((
+                                    Ok(Bytes::from(format!("{encoded}\n"))),
+                                    (rx, model_name, created_at, kind, true),
+                                ));
+                            }
+                            return None;
+                        }
+                        NativeStreamItem::Error(message) => {
+                            tracing::warn!(%message, "native Ollama stream aborted");
+                            return None;
+                        }
+                    }
+                }
+            },
+        );
+        Ok(Some(Box::pin(stream)))
     }
 
     fn resolve_model_path(&self, model: &str) -> Result<PathBuf, ApiError> {
@@ -1124,6 +1477,20 @@ fn encode_prompt(prompt: &str) -> Result<Vec<i32>, ApiError> {
         ));
     }
     Ok(ids)
+}
+
+fn native_options(
+    params: &SamplingParams,
+    seed: Option<u64>,
+) -> quarrel_runtime::GenerationOptions {
+    quarrel_runtime::GenerationOptions {
+        max_new_tokens: params.max_tokens as usize,
+        temperature: params.temperature,
+        top_k: params.top_k as usize,
+        top_p: params.top_p,
+        stop_on_eos: true,
+        seed: seed.unwrap_or(0x9E37_79B9_7F4A_7C15),
+    }
 }
 
 fn sampling_params(

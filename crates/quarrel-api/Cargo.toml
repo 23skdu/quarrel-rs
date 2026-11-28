@@ -8,12 +8,18 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+default = []
+# Enable CUDA GPU acceleration inside the native GGUF runtime worker pool.
+cuda = ["quarrel-runtime/cuda"]
+
 [dependencies]
 axum.workspace = true
 clap.workspace = true
 futures.workspace = true
 quarrel-core.workspace = true
 quarrel-engine.workspace = true
+quarrel-runtime.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -24,4 +30,5 @@ utoipa.workspace = true
 [dev-dependencies]
 insta.workspace = true
 proptest.workspace = true
+quarrel-gguf.workspace = true
 tower = { workspace = true, features = ["util"] }

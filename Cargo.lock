@@ -2031,6 +2031,8 @@ dependencies = [
  "proptest",
  "quarrel-core",
  "quarrel-engine",
+ "quarrel-gguf",
+ "quarrel-runtime",
  "serde",
  "serde_json",
  "thiserror",

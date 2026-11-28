@@ -16,6 +16,7 @@ pub mod dto;
 pub mod embeddings;
 pub mod error;
 pub mod multimodal;
+pub mod native;
 pub mod ratelimit;
 pub mod service;
 pub mod tokenizer;
@@ -44,6 +45,7 @@ pub use multimodal::{
     MediaKind, VisionTower, VisionTowerConfig, decode_base64_bounded, decode_input_audio,
     downscale_rgb, media_projection_summary, parse_data_url, parse_multipart_media, sniff_media,
 };
+pub use native::NativeRuntimeConfig;
 pub use ratelimit::RateLimiter;
 pub use service::{ChatEventSse, ChatEventStream, InferenceService, OllamaEventStream};
 pub use webui::WEBUI_HTML;

@@ -35,6 +35,20 @@ pub struct Config {
     #[arg(long, env = "QUARREL_LONGBOW_META_ENDPOINT")]
     pub longbow_meta_endpoint: Option<String>,
 
+    /// Enable CUDA GPU offload for real GGUF models (defaults to true when built with `--features cuda`).
+    #[arg(
+        long,
+        env = "QUARREL_CUDA",
+        default_value_t = cfg!(feature = "cuda"),
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
+    pub cuda: bool,
+
+    /// Optional number of transformer layers to offload to CUDA (`-ngl`; defaults to all layers).
+    #[arg(long, env = "QUARREL_GPU_LAYERS")]
+    pub gpu_layers: Option<usize>,
+
     /// Print the generated OpenAPI document to stdout and exit.
     #[arg(long, env = "QUARREL_PRINT_OPENAPI", default_value_t = false)]
     pub print_openapi: bool,
@@ -54,6 +68,8 @@ mod tests {
         assert!(config.api_key.is_none());
         assert!(config.longbow_endpoint.is_none());
         assert!(config.longbow_meta_endpoint.is_none());
+        assert_eq!(config.cuda, cfg!(feature = "cuda"));
+        assert!(config.gpu_layers.is_none());
         assert!(!config.print_openapi);
     }
 
@@ -71,6 +87,9 @@ mod tests {
             "http://127.0.0.1:3000",
             "--longbow-meta-endpoint",
             "http://127.0.0.1:3001",
+            "--cuda",
+            "--gpu-layers",
+            "18",
         ]);
         assert_eq!(config.listen.to_string(), "127.0.0.1:9090");
         assert_eq!(config.models_dir, std::path::PathBuf::from("/models"));
@@ -83,5 +102,7 @@ mod tests {
             config.longbow_meta_endpoint.as_deref(),
             Some("http://127.0.0.1:3001")
         );
+        assert!(config.cuda);
+        assert_eq!(config.gpu_layers, Some(18));
     }
 }
