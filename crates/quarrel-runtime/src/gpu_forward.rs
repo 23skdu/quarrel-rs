@@ -37,10 +37,8 @@ impl<'a> GpuForwardPass<'a> {
         let hidden = config.hidden_size;
         let intermediate = config.intermediate_size;
         let qdim = config.query_dim();
-        let vocab = config.vocab_size;
 
         // Output norm
-        let _ = (hidden, intermediate, qdim, vocab);
         let out_norm = model.output_norm();
         let sl = out_norm.len();
         let slice = cuda
@@ -203,7 +201,7 @@ impl<'a> GpuForwardPass<'a> {
 
             // gemma q/k norm
             if gemma {
-                if let Some(_) = &norms.q {
+                if norms.q.is_some() {
                     let mut qh = self
                         .cuda
                         .download_f32(&q)
@@ -220,7 +218,7 @@ impl<'a> GpuForwardPass<'a> {
                         .upload_f32(&qh)
                         .map_err(|e| RuntimeError::Generation(e.to_string()))?;
                 }
-                if let Some(_) = &norms.k {
+                if norms.k.is_some() {
                     let mut kh = self
                         .cuda
                         .download_f32(&k)
@@ -339,14 +337,12 @@ impl<'a> GpuForwardPass<'a> {
                 .map_err(|e| RuntimeError::Generation(e.to_string()))?;
 
             // post-attn norm (gemma)
-            if gemma {
-                if let Some(_) = &norms.post_attn {
-                    let wpa = &self.weights[&format!("{prefix}.post_attn_norm")].0;
-                    attn_out = self
-                        .cuda
-                        .rmsnorm_dev(&attn_out, wpa, eps, hidden)
-                        .map_err(|e| RuntimeError::Generation(e.to_string()))?;
-                }
+            if gemma && norms.post_attn.is_some() {
+                let wpa = &self.weights[&format!("{prefix}.post_attn_norm")].0;
+                attn_out = self
+                    .cuda
+                    .rmsnorm_dev(&attn_out, wpa, eps, hidden)
+                    .map_err(|e| RuntimeError::Generation(e.to_string()))?;
             }
 
             // residual add: download, add, upload

@@ -36,13 +36,19 @@ impl From<DriverError> for CudaError {
 
 pub use cudarc::driver::CudaSlice;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 /// A handle to a single CUDA device.
+///
+/// Cloning a handle shares the underlying context and the PTX module cache,
+/// so a `GpuForwardPass` and an `InferenceSession` can cheaply fork from one
+/// another without recompiling kernels.
 #[derive(Clone)]
 pub struct CudaDeviceHandle {
     ctx: Arc<CudaContext>,
     modules: Arc<Mutex<HashMap<String, Arc<cudarc::driver::CudaModule>>>>,
+    compiles: Arc<AtomicU64>,
 }
 
 impl CudaDeviceHandle {
@@ -52,7 +58,17 @@ impl CudaDeviceHandle {
         Ok(Self {
             ctx,
             modules: Arc::new(Mutex::new(HashMap::new())),
+            compiles: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    /// Number of NVRTC compilations this handle's module cache has performed.
+    ///
+    /// Every kernel is compiled at most once per handle; this counter exists so
+    /// tests can assert that repeated calls do not recompile.
+    #[must_use]
+    pub fn compile_count(&self) -> u64 {
+        self.compiles.load(Ordering::Relaxed)
     }
 
     /// Number of devices reported by the driver (best effort).
@@ -89,20 +105,37 @@ impl CudaDeviceHandle {
         self.ctx.clone()
     }
 
+    /// Fetch (or compile once) the PTX module for `name`.
+    ///
+    /// The NVRTC compile runs *outside* the cache lock: it is a multi-millisecond
+    /// operation and holding the mutex across it would serialise every other
+    /// kernel launch behind it. A second check after compiling drops the work if
+    /// another thread won the race.
     fn load_ptx_cached(
         &self,
         name: &str,
         ptx_src: &str,
     ) -> Result<Arc<cudarc::driver::CudaModule>, CudaError> {
-        let mut mods = self.modules.lock().unwrap();
-        if let Some(m) = mods.get(name) {
-            return Ok(m.clone());
+        if let Some(m) = self
+            .modules
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+            .cloned()
+        {
+            return Ok(m);
         }
         let ptx = compile_ptx(ptx_src).map_err(|e| CudaError::Compile(e.to_string()))?;
+        self.compiles.fetch_add(1, Ordering::Relaxed);
         let m = self
             .ctx
             .load_module(ptx)
             .map_err(|e| CudaError::Driver(e.to_string()))?;
+        let mut mods = self.modules.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = mods.get(name) {
+            // Another thread compiled the same kernel while we were compiling.
+            return Ok(existing.clone());
+        }
         mods.insert(name.to_owned(), m.clone());
         Ok(m)
     }
@@ -187,6 +220,8 @@ extern "C" __global__ void rmsnorm_d(const float* xin, const float* w, float* xo
     }
 
     /// Device-resident RoPE in place.
+    // Kernel wrapper mirrors the CUDA signature one-to-one; splitting it would obscure that.
+    #[allow(clippy::too_many_arguments)]
     pub fn rope_dev(
         &self,
         data: &mut CudaSlice<f32>,
@@ -248,11 +283,7 @@ extern "C" __global__ void rope_interleaved(float* data, int heads, int head_dim
             .load_function(fname)
             .map_err(|e| CudaError::Driver(e.to_string()))?;
         let stream = self.ctx.default_stream();
-        let nthreads = if neox {
-            heads * (rotary_dim / 2)
-        } else {
-            heads * (rotary_dim / 2)
-        };
+        let nthreads = heads * (rotary_dim / 2);
         let cfg = LaunchConfig::for_num_elems(nthreads as u32);
         let mut launch = stream.launch_builder(&f);
         launch.arg(data);
@@ -296,6 +327,8 @@ extern "C" __global__ void silu_d(float* x, int n) {
     }
 
     /// Device-resident attention. Returns attended [num_heads*head_dim].
+    // Mirrors the multi-head attention kernel's parameter list one-to-one.
+    #[allow(clippy::too_many_arguments)]
     pub fn attention_dev(
         &self,
         q: &CudaSlice<f32>,
@@ -373,19 +406,15 @@ extern "C" __global__ void attn_d(const float* q, const float* K, const float* V
             return Err(CudaError::Driver("length mismatch".to_owned()));
         }
         let n = a.len();
-        let ptx = compile_ptx(
+        let module = self.load_ptx_cached(
+            "vadd",
             r#"
 extern "C" __global__ void vadd(const float* a, const float* b, float* out, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = a[i] + b[i];
 }
 "#,
-        )
-        .map_err(|err| CudaError::Compile(err.to_string()))?;
-        let module = self
-            .ctx
-            .load_module(ptx)
-            .map_err(|err| CudaError::Driver(err.to_string()))?;
+        )?;
         let f = module
             .load_function("vadd")
             .map_err(|err| CudaError::Driver(err.to_string()))?;
@@ -419,8 +448,8 @@ extern "C" __global__ void vadd(const float* a, const float* b, float* out, int 
         if weights.len() != rows * cols || x.len() != cols {
             return Err(CudaError::Driver("shape mismatch".to_owned()));
         }
-        let ptx = compile_ptx(
-            r#"
+        let module = self.load_ptx_cached("matvec_f32",
+        r#"
 extern "C" __global__ void matvec_f32(const float* w, const float* x, float* out, int rows, int cols) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < rows) {
@@ -429,13 +458,7 @@ extern "C" __global__ void matvec_f32(const float* w, const float* x, float* out
         out[i] = acc;
     }
 }
-"#,
-        )
-        .map_err(|e| CudaError::Compile(e.to_string()))?;
-        let module = self
-            .ctx
-            .load_module(ptx)
-            .map_err(|e| CudaError::Driver(e.to_string()))?;
+"#)?;
         let f = module
             .load_function("matvec_f32")
             .map_err(|e| CudaError::Driver(e.to_string()))?;
@@ -470,8 +493,8 @@ extern "C" __global__ void matvec_f32(const float* w, const float* x, float* out
         if weights.len() != rows * row_bytes || x.len() != cols {
             return Err(CudaError::Driver("shape mismatch".to_owned()));
         }
-        let ptx = compile_ptx(
-            r#"
+        let module = self.load_ptx_cached("matvec_q4k",
+        r#"
 __device__ float f16_to_f32(unsigned short h) {
     unsigned int sign = (h & 0x8000) << 16;
     int exp = (h >> 10) & 0x1f;
@@ -526,13 +549,7 @@ extern "C" __global__ void matvec_q4k(const unsigned char* w, const float* x, fl
     }
     out[i] = acc;
 }
-"#,
-        )
-        .map_err(|e| CudaError::Compile(e.to_string()))?;
-        let module = self
-            .ctx
-            .load_module(ptx)
-            .map_err(|e| CudaError::Driver(e.to_string()))?;
+"#)?;
         let f = module
             .load_function("matvec_q4k")
             .map_err(|e| CudaError::Driver(e.to_string()))?;
@@ -568,8 +585,8 @@ extern "C" __global__ void matvec_q4k(const unsigned char* w, const float* x, fl
         if weights.len() != rows * row_bytes || x.len() != cols {
             return Err(CudaError::Driver("shape mismatch".to_owned()));
         }
-        let ptx = compile_ptx(
-            r#"
+        let module = self.load_ptx_cached("matvec_q8_0",
+        r#"
 __device__ float f16_to_f32(unsigned short h) {
     unsigned int sign = (h & 0x8000) << 16;
     int exp = (h >> 10) & 0x1f;
@@ -596,13 +613,7 @@ extern "C" __global__ void matvec_q8_0(const unsigned char* w, const float* x, f
     }
     out[i] = acc;
 }
-"#,
-        )
-        .map_err(|e| CudaError::Compile(e.to_string()))?;
-        let module = self
-            .ctx
-            .load_module(ptx)
-            .map_err(|e| CudaError::Driver(e.to_string()))?;
+"#)?;
         let f = module
             .load_function("matvec_q8_0")
             .map_err(|e| CudaError::Driver(e.to_string()))?;
@@ -639,8 +650,8 @@ extern "C" __global__ void matvec_q8_0(const unsigned char* w, const float* x, f
         if weights.len() != rows * row_bytes || x.len() != cols {
             return Err(CudaError::Driver("shape mismatch".to_owned()));
         }
-        let ptx = compile_ptx(
-            r#"
+        let module = self.load_ptx_cached("matvec_q4_0",
+        r#"
 __device__ float f16_to_f32(unsigned short h) {
     unsigned int sign = (h & 0x8000) << 16;
     int exp = (h >> 10) & 0x1f;
@@ -669,13 +680,7 @@ extern "C" __global__ void matvec_q4_0(const unsigned char* w, const float* x, f
     }
     out[i] = acc;
 }
-"#,
-        )
-        .map_err(|e| CudaError::Compile(e.to_string()))?;
-        let module = self
-            .ctx
-            .load_module(ptx)
-            .map_err(|e| CudaError::Driver(e.to_string()))?;
+"#)?;
         let f = module
             .load_function("matvec_q4_0")
             .map_err(|e| CudaError::Driver(e.to_string()))?;
@@ -712,8 +717,8 @@ extern "C" __global__ void matvec_q4_0(const unsigned char* w, const float* x, f
         if weights.len() != rows * row_bytes || x.len() != cols {
             return Err(CudaError::Driver("shape mismatch".to_owned()));
         }
-        let ptx = compile_ptx(
-            r#"
+        let module = self.load_ptx_cached("matvec_q6k",
+        r#"
 __device__ float f16_to_f32(unsigned short h) {
     unsigned int sign = (h & 0x8000) << 16;
     int exp = (h >> 10) & 0x1f;
@@ -757,13 +762,7 @@ extern "C" __global__ void matvec_q6k(const unsigned char* w, const float* x, fl
     }
     out[i] = acc;
 }
-"#,
-        )
-        .map_err(|e| CudaError::Compile(e.to_string()))?;
-        let module = self
-            .ctx
-            .load_module(ptx)
-            .map_err(|e| CudaError::Driver(e.to_string()))?;
+"#)?;
         let f = module
             .load_function("matvec_q6k")
             .map_err(|e| CudaError::Driver(e.to_string()))?;
@@ -792,7 +791,8 @@ extern "C" __global__ void matvec_q6k(const unsigned char* w, const float* x, fl
         if w.len() != n {
             return Err(CudaError::Driver("length mismatch".to_owned()));
         }
-        let ptx = compile_ptx(
+        let module = self.load_ptx_cached(
+            "rmsnorm",
             r#"
 extern "C" __global__ void rmsnorm(const float* x, const float* w, float* out, int n, float eps) {
     // single-block reduction
@@ -807,12 +807,7 @@ extern "C" __global__ void rmsnorm(const float* x, const float* w, float* out, i
     for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = x[i] / rms * w[i];
 }
 "#,
-        )
-        .map_err(|e| CudaError::Compile(e.to_string()))?;
-        let module = self
-            .ctx
-            .load_module(ptx)
-            .map_err(|e| CudaError::Driver(e.to_string()))?;
+        )?;
         let f = module
             .load_function("rmsnorm")
             .map_err(|e| CudaError::Driver(e.to_string()))?;
@@ -846,8 +841,8 @@ extern "C" __global__ void rmsnorm(const float* x, const float* w, float* out, i
         position: usize,
         theta: f32,
     ) -> Result<(), CudaError> {
-        let ptx = compile_ptx(
-            r#"
+        let module = self.load_ptx_cached("rope",
+        r#"
 extern "C" __global__ void rope(float* data, int heads, int head_dim, int rotary_dim, int position, float theta) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int total = heads * (rotary_dim / 2);
@@ -864,13 +859,7 @@ extern "C" __global__ void rope(float* data, int heads, int head_dim, int rotary
     data[base] = x0 * c - x1 * s;
     data[base + 1] = x0 * s + x1 * c;
 }
-"#,
-        )
-        .map_err(|e| CudaError::Compile(e.to_string()))?;
-        let module = self
-            .ctx
-            .load_module(ptx)
-            .map_err(|e| CudaError::Driver(e.to_string()))?;
+"#)?;
         let f = module
             .load_function("rope")
             .map_err(|e| CudaError::Driver(e.to_string()))?;
@@ -897,7 +886,8 @@ extern "C" __global__ void rope(float* data, int heads, int head_dim, int rotary
     /// SiLU activation in place: x = x * sigmoid(x).
     pub fn silu(&self, x: &mut [f32]) -> Result<(), CudaError> {
         let n = x.len();
-        let ptx = compile_ptx(
+        let module = self.load_ptx_cached(
+            "silu",
             r#"
 extern "C" __global__ void silu(float* x, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -907,12 +897,7 @@ extern "C" __global__ void silu(float* x, int n) {
     }
 }
 "#,
-        )
-        .map_err(|e| CudaError::Compile(e.to_string()))?;
-        let module = self
-            .ctx
-            .load_module(ptx)
-            .map_err(|e| CudaError::Driver(e.to_string()))?;
+        )?;
         let f = module
             .load_function("silu")
             .map_err(|e| CudaError::Driver(e.to_string()))?;
@@ -930,6 +915,8 @@ extern "C" __global__ void silu(float* x, int n) {
     }
 
     /// Multi-head attention over a cached KV store.
+    // Host reference kernel takes the same explicit geometry as its device twin.
+    #[allow(clippy::too_many_arguments)]
     pub fn attention(
         &self,
         q: &[f32],
@@ -942,7 +929,8 @@ extern "C" __global__ void silu(float* x, int n) {
         scale: f32,
     ) -> Result<Vec<f32>, CudaError> {
         let out_size = num_heads * head_dim;
-        let ptx = compile_ptx(
+        let module = self.load_ptx_cached(
+            "attn",
             r#"
 extern "C" __global__ void attn(
     const float* q, const float* K, const float* V, float* out,
@@ -979,12 +967,7 @@ extern "C" __global__ void attn(
     free(scores);
 }
 "#,
-        )
-        .map_err(|e| CudaError::Compile(e.to_string()))?;
-        let module = self
-            .ctx
-            .load_module(ptx)
-            .map_err(|e| CudaError::Driver(e.to_string()))?;
+        )?;
         let f = module
             .load_function("attn")
             .map_err(|e| CudaError::Driver(e.to_string()))?;
@@ -1039,6 +1022,40 @@ mod tests {
         let expected: Vec<f32> = a.iter().zip(&b).map(|(x, y)| x + y).collect();
         let got = handle.vector_add(&a, &b).unwrap();
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn module_cache_compiles_each_kernel_once() {
+        let Ok(handle) = CudaDeviceHandle::new() else {
+            eprintln!("skipping CUDA test: no device");
+            return;
+        };
+        let a: Vec<f32> = (0..64).map(|i| i as f32).collect();
+        let b: Vec<f32> = (0..64).map(|i| i as f32 * 2.0).collect();
+
+        // First call compiles the kernel...
+        let before = handle.compile_count();
+        let first = handle.vector_add(&a, &b).unwrap();
+        let after_first = handle.compile_count();
+        assert!(after_first > before, "first call should compile the kernel");
+
+        // ...repeated calls must hit the module cache instead of recompiling.
+        let second = handle.vector_add(&a, &b).unwrap();
+        assert_eq!(
+            handle.compile_count(),
+            after_first,
+            "second call recompiled"
+        );
+
+        // A clone shares the same module cache.
+        let clone = handle.clone();
+        let _ = clone.vector_add(&a, &b).unwrap();
+        assert_eq!(
+            handle.compile_count(),
+            after_first,
+            "cloned handle must share the cache"
+        );
+        assert_eq!(first, second);
     }
 
     #[test]
@@ -1246,12 +1263,12 @@ mod tests {
                 }
             }
             let mut sum = 0.0f32;
-            for t in 0..seq_len {
-                scores[t] = (scores[t] - maxs).exp();
-                sum += scores[t];
+            for score in scores.iter_mut() {
+                *score = (*score - maxs).exp();
+                sum += *score;
             }
-            for t in 0..seq_len {
-                scores[t] /= sum;
+            for score in scores.iter_mut() {
+                *score /= sum;
             }
             for d in 0..head_dim {
                 let mut acc = 0.0f32;

@@ -41,6 +41,8 @@
 - GPTQ, AWQ, Vulkan, ROCm, WebGPU and TPU backends — tracked in Phase 9 only.
 - A Python engine rewrite. `pythonsdk/` is reserved for a thin Arrow/HTTP client, not inference.
 - Replacing llama.cpp kernels wholesale; we port the *algorithms* and benchmark against the Go oracle.
+- Multimodal (vision/audio) generation and standalone embedding models are **post-v1.0** — Phase 11,
+  outside the v1.0.0 definition of done in §1.3. Longbow zero-copy integration is Phase 12.
 
 ### 1.3 Definition of done for v1.0.0
 
@@ -437,6 +439,63 @@ the commands that produced them.
        tolerance) logits to the CPU path for Gemma 3 on real weights; covered by `real_models`
        integration tests with `QUARREL_MODEL_DIR`.
 
+### Phase 11 — Multimodal inputs and real embedding dimensions
+
+- [ ] **P11-01** Multimodal chat: `image_url` and `input_audio` content parts on
+       `/v1/chat/completions` and `/api/chat`, matching OpenAI's `content: [{type: ...}]` shape.
+       A vision tower (CLIP/SigLIP-style patch encoder) projects image patches into the existing
+       `hidden_size` embedding space so the transformer, sampler and KV cache are unchanged;
+       audio follows the same adapter-into-hidden-space pattern. Text-only requests must stay
+       byte-identical to today's output (golden test).
+- [ ] **P11-02** Dedicated embedding models producing **128, 384, 768**-dimension text embeddings
+       (extending to 1024/1536/3072), replacing the current `DEFAULT_EMBEDDING_DIM = 4` logit-prefix
+       stub in `quarrel-flight`. Covers the three canonical retrieval widths and the widths Longbow
+       ships dimension-specific SIMD kernels for.
+- [ ] **P11-03** Pooling and normalisation: mean pooling + L2 normalisation over token embeddings,
+       a `dimensions` request field on `/v1/embeddings` that truncates/projects to the caller's
+       requested width, and a deterministic embedding for the same input across runs (hash-stability
+       test).
+- [ ] **P11-04** Parametrised Arrow embedding schema: `FixedSizeList<Float32, D>` with `D` chosen
+       per request instead of a compile-time constant, plus per-dimension golden IPC fixtures so
+       schema drift for **every** supported width is asserted, not just the default.
+- [ ] **P11-05** Multimodal media handling: bounded upload size, MIME sniffing, downscaling to the
+       vision tower's native resolution, and `data:`-URL / multipart input on the HTTP plane, with
+       fuzz coverage on the decoders.
+
+### Phase 12 — Longbow zero-copy streaming and integration
+
+- [ ] **P12-01** Arrow Flight `DoPut` export of P11 embeddings straight into
+       [Longbow](https://github.com/23skdu/longbow): `quarrel-flight` streams
+       `FixedSizeList<Float32, D>` batches with zero payload copies into Longbow's **data server
+       (:3000)**, while flight discovery (`ListFlights` / `GetFlightInfo` / `DoAction`) targets its
+       **meta server (:3001)** — Longbow's split-port model, which keeps metadata calls off the
+       heavy I/O path. Row-group metadata carries model id, dimension, dtype and corpus tag.
+- [ ] **P12-02** Dimension contract: quarrel-rs embeds at 128/384/768 and Longbow indexes the same
+       widths; a rejected `DoPut` (dimension or dtype mismatch) surfaces as a typed
+       `FlightError::InvalidArgument` rather than a dropped batch. `turboquant`-encoded vectors
+       round-trip through Longbow's `turboquant` dtype using the existing `quarrel-simd::turboquant`
+       codec (P2-06), with a codec-level parity fixture shared across both projects.
+- [ ] **P12-03** Integration test suite (the Longbow plan): a `make longbow-integration` target that
+       (a) starts a local Longbow cluster via its `scripts/start_local_cluster.sh`, (b) boots
+       `quarrel-server` with `QUARREL_LONGBOW_ENDPOINT`, (c) embeds the golden prompt corpus at
+       128/384/768, (d) `DoPut`s the batches zero-copy, (e) queries them back through Longbow's
+       k-NN/ANN search and asserts recall@10 against an in-repo brute-force baseline, and (f) checks
+       the allocation gate still reports zero payload copies on the export path. Skips cleanly when
+       Longbow or `QUARREL_LONGBOW_ENDPOINT` is absent, so local `make ci` stays hermetic.
+- [ ] **P12-04** Cross-repo parity harness: a `scripts/longbow_parity.py` that runs the same vector
+       set through Longbow's Go SDK and through `quarrel-flight`, diffs the distance/ranking results
+       within tolerance, and publishes the numbers next to `docs/performance.md`; CI runs it on a
+       schedule with Longbow checked out as a submodule-like pinned ref.
+- [ ] **P12-05** Round-trip throughput gate: sustained embedding → `DoPut` → search → `DoGet` rate on
+       a 250k × 768 corpus stays within the budget recorded in `docs/performance.md`, mirroring the
+       existing P4-08 250k × 384 smoke benchmark.
+
+**Acceptance:** a text query embedded by quarrel-rs at 128, 384 and 768 dims is ingested by Longbow
+with no payload copy and returned with recall@10 ≥ 0.95 against the brute-force baseline; the same
+prompt through the multimodal chat path returns text identical to the text-only path when no media
+is attached; `make longbow-integration` is green on a machine with Longbow available and skips
+gracefully otherwise.
+
 ---
 
 ## 5. Go → Rust parity matrix
@@ -457,7 +516,8 @@ the commands that produced them.
 | `internal/sampler` | `quarrel-engine::sampler` | grammar PDA port + oracle tests |
 | `internal/tokenizer` | `quarrel-engine::tokenizer` | BPE + SentencePiece; keep token IDs stable |
 | `internal/vector` | `quarrel-engine::vector` | Arrow-native, mmap store, flat/IVF/HNSW |
-| `internal/vlm` | Phase 9 | defer until text parity is green |
+| `internal/vlm` | Phase 11 | multimodal inputs (P11-01); deferred until text parity is green |
+| Longbow streaming/integration | Phase 12 | Arrow Flight `DoPut` export to [23skdu/longbow](https://github.com/23skdu/longbow) + integration suite (P12-01…P12-05) |
 | `scripts/*` gates | `make` targets + CI | shellcheck every script |
 | Helm, Grafana, Docker | this repository | port and validate with `helm lint`/`compose config` |
 

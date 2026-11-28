@@ -213,20 +213,6 @@ impl<'a> InferenceSession<'a> {
         #[cfg(feature = "cuda")]
         if self.cuda.is_some() {
             let cuda = self.cuda.clone().unwrap();
-            // Cache dequantized F32 weights to avoid re-dequantizing every token.
-            let weights = self
-                .cuda_weight_cache
-                .entry(name.to_owned())
-                .or_insert_with(|| {
-                    let mut buf = vec![0.0f32; rows * input.len()];
-                    let _ = quarrel_gguf::quant::dequantize(
-                        tensor.as_bytes(),
-                        tensor.dtype(),
-                        &mut buf,
-                    );
-                    buf
-                })
-                .clone();
             let gpu = match tensor.dtype() {
                 quarrel_gguf::DType::Q4_K => {
                     cuda.matvec_q4_k(tensor.as_bytes(), input, rows, input.len())
@@ -240,9 +226,26 @@ impl<'a> InferenceSession<'a> {
                 quarrel_gguf::DType::Q6_K => {
                     cuda.matvec_q6_k(tensor.as_bytes(), input, rows, input.len())
                 }
-                _ => cuda.matvec_f32(&weights, input, rows, input.len()),
+                _ => {
+                    // F32/F16 fallback: dequantize once and keep the host copy so
+                    // later tokens reuse it. Quantized dtypes above never touch this
+                    // entry — dequantizing them eagerly would waste 4x the tensor.
+                    let weights = self
+                        .cuda_weight_cache
+                        .entry(name.to_owned())
+                        .or_insert_with(|| {
+                            let mut buf = vec![0.0f32; rows * input.len()];
+                            let _ = quarrel_gguf::quant::dequantize(
+                                tensor.as_bytes(),
+                                tensor.dtype(),
+                                &mut buf,
+                            );
+                            buf
+                        });
+                    cuda.matvec_f32(weights, input, rows, input.len())
+                }
             };
-            return Ok(gpu.map_err(|err| RuntimeError::Generation(err.to_string()))?);
+            return gpu.map_err(|err| RuntimeError::Generation(err.to_string()));
         }
 
         matvec(tensor.dtype(), tensor.as_bytes(), input, &mut out)?;

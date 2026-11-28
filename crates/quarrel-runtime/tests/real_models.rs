@@ -89,9 +89,9 @@ fn gpu_forward_pass_matches_cpu_logits() -> Result<(), Box<dyn Error>> {
         .encode_chat(&[ChatMessage::new("user", "What is the capital of France?")])
         .expect("encode");
 
-    // CPU
+    // CPU reference logits
     let mut cpu_session = InferenceSession::new(&model);
-    cpu_session.forward(prompt[0], 0).expect("cpu fwd");
+    let cpu_logits = cpu_session.forward(prompt[0], 0).expect("cpu fwd");
 
     // GPU
     let mut gpu = GpuForwardPass::new(&model).expect("gpu fwd");
@@ -99,10 +99,7 @@ fn gpu_forward_pass_matches_cpu_logits() -> Result<(), Box<dyn Error>> {
 
     // Compare lengths
     assert_eq!(gpu_logits.len(), model.config().vocab_size);
-
-    // CPU logits
-    let mut cpu_session = InferenceSession::new(&model);
-    let cpu_logits = cpu_session.forward(prompt[0], 0).expect("cpu fwd");
+    assert_eq!(cpu_logits.len(), gpu_logits.len());
 
     // argmax should match
     let gpu_argmax = gpu_logits
