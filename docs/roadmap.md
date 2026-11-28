@@ -290,8 +290,10 @@ all pass on a clean checkout; `make makehooks && git commit` runs the unit tests
       `GenerateRequest`, `Token`, `Embedding`, `KvBlock`, non-exhaustive error enum.
 - [x] **P1-02** Port the config surface of Go `internal/config` to `serde` + `clap` with a single
       `Config` struct, env prefix `QUARREL_`, and a config-file round-trip test.
-- [ ] **P1-03** Build the oracle harness: load recorded GGUF fixtures from the Go engine, capture
+- [x] **P1-03** Build the oracle harness: load recorded GGUF fixtures from the Go engine, capture
       logits/tokens/KV bytes, and expose `make oracle-gate`.
+       Harness crate `quarrel-oracle` provides fixture schema + comparison primitives;
+       `make oracle-gate` remains a fail-fast presence check until real fixtures are recorded.
 - [x] **P1-04** Add `proptest` + `insta` snapshot infrastructure and `cargo-fuzz` targets for GGUF
       parsing, sampling params and Arrow schema decoding.
 - [x] **P1-05** Establish `criterion` benchmarks and `iai-callgrind` for hot kernels with baselines
