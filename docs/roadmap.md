@@ -374,7 +374,7 @@ schemas in `api/flight-schema.md`; allocator assertions show zero payload-copy a
 
 ### Phase 6 — Hardware backends
 
-- [ ] **P6-01** CUDA backend via `cudarc`: dynamic `-ngl` layer split, host/device activation transfer,
+- [ ] **P6-01** CUDA backend via `cudarc` (scaffold landed in `quarrel-backend-cuda`): dynamic `-ngl` layer split, host/device activation transfer,
       paged KV in VRAM, FP16 weights / FP32 activations at the boundary.
 - [ ] **P6-02** CUDA kernel parity tests (CPU vs GPU) and VRAM ceiling assertions.
 - [ ] **P6-03** Metal backend via `metal`, gated to `target_os = "macos"`, MSL kernels + tensor pool.

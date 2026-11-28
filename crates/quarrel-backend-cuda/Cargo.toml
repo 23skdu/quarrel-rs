@@ -1,0 +1,16 @@
+[package]
+name = "quarrel-backend-cuda"
+description = "CUDA backend for quarrel-rs (P6-01, in progress)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+cudarc = { version = "0.19", features = ["cuda-version-from-build-system", "nvrtc"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+quarrel-simd.workspace = true
