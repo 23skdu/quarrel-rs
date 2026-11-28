@@ -15,8 +15,9 @@ pub mod system;
 
 pub use chat::{
     ChatChoice, ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ChatDelta,
-    ChatMessage, ChatStreamChoice, FunctionDefinition, FunctionReference, NamedToolChoice, Tool,
-    ToolCall, ToolCallDelta, ToolCallFunction, ToolCallFunctionDelta, ToolChoice, ToolChoiceMode,
+    ChatMessage, ChatStreamChoice, ContentPart, FunctionDefinition, FunctionReference, ImageUrl,
+    InputAudio, NamedToolChoice, Tool, ToolCall, ToolCallDelta, ToolCallFunction,
+    ToolCallFunctionDelta, ToolChoice, ToolChoiceMode,
 };
 pub use common::StringOrList;
 pub use completion::{CompletionChoice, CompletionRequest, CompletionResponse, Usage};
@@ -27,7 +28,10 @@ pub use embedding::{
 pub use error::{ErrorDetail, ErrorEnvelope};
 pub use model::{Model, ModelList};
 pub use ollama::{
-    OllamaChatMessage, OllamaChatRequest, OllamaChatResponse, OllamaGenerateRequest,
-    OllamaGenerateResponse, OllamaOptions,
+    OllamaChatMessage, OllamaChatRequest, OllamaChatResponse, OllamaCopyRequest,
+    OllamaDeleteRequest, OllamaEmbedRequest, OllamaEmbedResponse, OllamaGenerateRequest,
+    OllamaGenerateResponse, OllamaModelDetails, OllamaOptions, OllamaPsModel, OllamaPsResponse,
+    OllamaPullRequest, OllamaPullStatus, OllamaShowRequest, OllamaShowResponse, OllamaTagModel,
+    OllamaTagsResponse, OllamaVersionResponse,
 };
 pub use system::{HealthResponse, ReadyResponse};

@@ -32,13 +32,23 @@ use crate::{
     dto::{
         ChatChoice, ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ChatDelta,
         ChatMessage, ChatStreamChoice, CompletionChoice, CompletionRequest, CompletionResponse,
-        EmbeddingList, EmbeddingObject, EmbeddingPayload, EmbeddingRequest, EmbeddingUsage,
-        EncodingFormat, FunctionDefinition, Model, ModelList, OllamaChatMessage, OllamaChatRequest,
-        OllamaChatResponse, OllamaGenerateRequest, OllamaGenerateResponse, OllamaOptions,
-        StringOrList, ToolCall, ToolCallDelta, ToolCallFunction, ToolCallFunctionDelta, ToolChoice,
-        ToolChoiceMode, Usage, ollama::format_timestamp,
+        ContentPart, EmbeddingList, EmbeddingObject, EmbeddingPayload, EmbeddingRequest,
+        EmbeddingUsage, EncodingFormat, FunctionDefinition, Model, ModelList, OllamaChatMessage,
+        OllamaChatRequest, OllamaChatResponse, OllamaCopyRequest, OllamaDeleteRequest,
+        OllamaEmbedRequest, OllamaEmbedResponse, OllamaGenerateRequest, OllamaGenerateResponse,
+        OllamaModelDetails, OllamaOptions, OllamaPsModel, OllamaPsResponse, OllamaPullRequest,
+        OllamaPullStatus, OllamaShowRequest, OllamaShowResponse, OllamaTagModel,
+        OllamaTagsResponse, OllamaVersionResponse, StringOrList, ToolCall, ToolCallDelta,
+        ToolCallFunction, ToolCallFunctionDelta, ToolChoice, ToolChoiceMode, Usage,
+        ollama::format_timestamp,
     },
+    embeddings::{DEFAULT_RETRIEVAL_DIM, LEGACY_REFERENCE_DIM, TextEmbedder},
     error::ApiError,
+    multimodal::{
+        AudioEncoder, MAX_MEDIA_BYTES, MediaKind, VisionTower, VisionTowerConfig,
+        decode_base64_bounded, decode_input_audio, media_projection_summary, parse_data_url,
+        sniff_media,
+    },
     tokenizer,
 };
 
@@ -158,14 +168,7 @@ impl InferenceService {
             ));
         }
         let model = self.validate_model(&request.model)?;
-        let messages: Vec<chat_template::ChatMessage> = request
-            .messages
-            .iter()
-            .map(|message| chat_template::ChatMessage {
-                role: message.role.clone(),
-                content: message.content.clone(),
-            })
-            .collect();
+        let messages = prepare_chat_messages(&request.messages)?;
         let prompt = chat_template::fallback(&messages);
         if let Some(plan) = plan_tool_call(request, &prompt)? {
             return self.tool_call_response(request, &model, &prompt, &plan);
@@ -270,17 +273,26 @@ impl InferenceService {
             return Err(ApiError::BadRequest("input must not be empty".to_owned()));
         }
         let model = self.validate_model(&request.model)?;
+        let requested_dim = match request.dimensions {
+            Some(dim) => Some(TextEmbedder::validate_dim(dim as usize)?),
+            None => None,
+        };
         let mut data = Vec::with_capacity(inputs.len());
         let mut prompt_tokens = 0_u32;
 
         for (index, input) in inputs.iter().enumerate() {
             let ids = encode_prompt(input)?;
             prompt_tokens += ids.len() as u32;
-            let logits = self
-                .backend
-                .forward(&ids)
-                .map_err(|error| map_engine_error(&error))?;
-            let values = normalise(logits);
+            let values = match requested_dim {
+                None | Some(LEGACY_REFERENCE_DIM) => {
+                    let logits = self
+                        .backend
+                        .forward(&ids)
+                        .map_err(|error| map_engine_error(&error))?;
+                    normalise(logits)
+                }
+                Some(dim) => TextEmbedder::embed_tokens(&ids, dim)?,
+            };
             let payload = match request.encoding_format.unwrap_or(EncodingFormat::Float) {
                 EncodingFormat::Float => EmbeddingPayload::Float(values),
                 EncodingFormat::Base64 => EmbeddingPayload::Base64(encode_f32_base64(&values)),
@@ -356,7 +368,7 @@ impl InferenceService {
     /// Returns the same typed errors as [`Self::chat`], including `BadRequest` for an empty
     /// conversation and `InvalidModel` for unknown ids.
     pub fn ollama_chat(&self, request: &OllamaChatRequest) -> Result<OllamaChatResponse, ApiError> {
-        let response = self.chat(&chat_request_from_ollama(request))?;
+        let response = self.chat(&chat_request_from_ollama(request)?)?;
         ollama_chat_response(&response)
     }
 
@@ -390,12 +402,259 @@ impl InferenceService {
         &self,
         request: &OllamaChatRequest,
     ) -> Result<OllamaEventStream, ApiError> {
-        let events = self.chat_events(&chat_request_from_ollama(request))?;
+        let events = self.chat_events(&chat_request_from_ollama(request)?)?;
         Ok(ndjson_stream(
             ollama_lines(events, OllamaLineKind::Chat)?,
             self.chunk_delay,
             self.heartbeat,
         ))
+    }
+
+    /// Lists locally discovered models in Ollama's `GET /api/tags` shape (P10-01).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::Unavailable`] if the models directory cannot be scanned.
+    pub fn ollama_tags(&self) -> Result<OllamaTagsResponse, ApiError> {
+        let discovered = self.discover()?;
+        let mut models = Vec::with_capacity(discovered.len());
+        for id in discovered {
+            let name = id.as_str().to_owned();
+            let path = self.resolve_model_path(&name).ok();
+            let size = path
+                .as_deref()
+                .and_then(|p| std::fs::metadata(p).ok())
+                .map_or(0, |meta| meta.len());
+            let details = infer_ollama_details(&name);
+            let digest = ollama_digest(&name, size);
+            models.push(OllamaTagModel {
+                name: name.clone(),
+                model: name,
+                modified_at: format_timestamp(self.created_at),
+                size,
+                digest,
+                details,
+            });
+        }
+        Ok(OllamaTagsResponse { models })
+    }
+
+    /// Inspects one local model in Ollama's `POST /api/show` shape (P10-01).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::InvalidModel`] when the model is unknown.
+    pub fn ollama_show(&self, request: &OllamaShowRequest) -> Result<OllamaShowResponse, ApiError> {
+        let model = self.validate_model(&request.model)?;
+        let name = model.as_str();
+        let path = self.resolve_model_path(name).ok();
+        let size = path
+            .as_deref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map_or(0, |meta| meta.len());
+        let details = infer_ollama_details(name);
+        let model_info = serde_json::json!({
+            "general.architecture": details.family,
+            "general.file_type": details.quantization_level,
+            "general.name": name,
+            "quarrel.size_bytes": size,
+            "quarrel.embedding_dimensions": [128, 384, 768, 1024, 1536, 3072],
+        });
+        Ok(OllamaShowResponse {
+            modelfile: format!("FROM {name}\n"),
+            parameters: "temperature 0.0\ntop_p 1.0\n".to_owned(),
+            template: "{{ .System }}\n{{ .Prompt }}".to_owned(),
+            details,
+            model_info,
+            modified_at: format_timestamp(self.created_at),
+        })
+    }
+
+    /// Handles Ollama `POST /api/pull` non-streaming checks (P10-01).
+    ///
+    /// When the requested model is already present in `models_dir`, completes
+    /// immediately with `status: "success"`. Unknown remote models return a
+    /// typed error rather than performing unsolicited network downloads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::BadRequest`] for an empty name or
+    /// [`ApiError::InvalidModel`] when the requested model is not locally cached.
+    pub fn ollama_pull(&self, request: &OllamaPullRequest) -> Result<OllamaPullStatus, ApiError> {
+        let name = request.name.trim();
+        if name.is_empty() {
+            return Err(ApiError::BadRequest(
+                "model name must not be empty".to_owned(),
+            ));
+        }
+        let model = self.validate_model(name)?;
+        let size = self
+            .resolve_model_path(model.as_str())
+            .ok()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map_or(0, |meta| meta.len());
+        Ok(OllamaPullStatus {
+            status: "success".to_owned(),
+            digest: Some(ollama_digest(model.as_str(), size)),
+            total: Some(size),
+            completed: Some(size),
+        })
+    }
+
+    /// Streams Ollama `POST /api/pull` NDJSON progress updates (P10-01).
+    ///
+    /// # Errors
+    ///
+    /// Returns the same validation errors as [`Self::ollama_pull`].
+    pub fn ollama_pull_stream(
+        &self,
+        request: &OllamaPullRequest,
+    ) -> Result<OllamaEventStream, ApiError> {
+        let final_status = self.ollama_pull(request)?;
+        let stages = [
+            OllamaPullStatus {
+                status: "pulling manifest".to_owned(),
+                digest: None,
+                total: None,
+                completed: None,
+            },
+            OllamaPullStatus {
+                status: "verifying sha256 digest".to_owned(),
+                digest: final_status.digest.clone(),
+                total: final_status.total,
+                completed: final_status.completed,
+            },
+            OllamaPullStatus {
+                status: "writing manifest".to_owned(),
+                digest: None,
+                total: None,
+                completed: None,
+            },
+            final_status,
+        ];
+        let mut lines = Vec::with_capacity(stages.len() + 1);
+        for stage in &stages {
+            let encoded = serde_json::to_string(stage)
+                .map_err(|error| ApiError::Engine(error.to_string()))?;
+            lines.push(StreamEvent::Data(encoded));
+        }
+        lines.push(StreamEvent::Done);
+        Ok(ndjson_stream(lines, self.chunk_delay, self.heartbeat))
+    }
+
+    /// Lists loaded/ready models in Ollama's `GET /api/ps` shape (P10-01).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::Unavailable`] if the models directory cannot be scanned.
+    pub fn ollama_ps(&self) -> Result<OllamaPsResponse, ApiError> {
+        let tags = self.ollama_tags()?;
+        let expires_at = format_timestamp(self.created_at.saturating_add(300));
+        let models = tags
+            .models
+            .into_iter()
+            .map(|entry| OllamaPsModel {
+                name: entry.name,
+                model: entry.model,
+                size: entry.size,
+                digest: entry.digest,
+                details: entry.details,
+                expires_at: expires_at.clone(),
+                size_vram: 0,
+            })
+            .collect();
+        Ok(OllamaPsResponse { models })
+    }
+
+    /// Returns the server version in Ollama's `GET /api/version` shape (P10-01).
+    #[must_use]
+    pub fn ollama_version(&self) -> OllamaVersionResponse {
+        OllamaVersionResponse {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+        }
+    }
+
+    /// Computes multi-width pooled embeddings in Ollama's `POST /api/embed` shape
+    /// (P10-01 / P11-02 / P11-03).
+    ///
+    /// Defaults to [`DEFAULT_RETRIEVAL_DIM`] (`384`) when `dimensions` is omitted.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error for empty inputs, unknown models, or out-of-range
+    /// dimensions.
+    pub fn ollama_embed(
+        &self,
+        request: &OllamaEmbedRequest,
+    ) -> Result<OllamaEmbedResponse, ApiError> {
+        let inputs = request.input.as_slice();
+        if inputs.is_empty() {
+            return Err(ApiError::BadRequest("input must not be empty".to_owned()));
+        }
+        let model = self.validate_model(&request.model)?;
+        let dim = TextEmbedder::validate_dim(
+            request
+                .dimensions
+                .map_or(DEFAULT_RETRIEVAL_DIM, |d| d as usize),
+        )?;
+        let mut embeddings = Vec::with_capacity(inputs.len());
+        let mut prompt_eval_count = 0_u32;
+        for input in inputs {
+            let ids = encode_prompt(input)?;
+            prompt_eval_count += ids.len() as u32;
+            embeddings.push(TextEmbedder::embed_tokens(&ids, dim)?);
+        }
+        Ok(OllamaEmbedResponse {
+            model: model.as_str().to_owned(),
+            embeddings,
+            prompt_eval_count,
+        })
+    }
+
+    /// Copies a model file to a new alias inside `models_dir` (`POST /api/copy`, P10-01).
+    ///
+    /// # Errors
+    ///
+    /// Rejects unknown source models, path traversal attempts, or I/O failures.
+    pub fn ollama_copy(&self, request: &OllamaCopyRequest) -> Result<(), ApiError> {
+        let source_id = self.validate_model(&request.source)?;
+        let dest_stem = sanitize_model_stem(&request.destination)?;
+        let source_path = self.resolve_model_path(source_id.as_str())?;
+        let dest_path = self.models_dir.join(format!("{dest_stem}.gguf"));
+        std::fs::copy(&source_path, &dest_path)
+            .map_err(|error| ApiError::Unavailable(format!("failed to copy model: {error}")))?;
+        Ok(())
+    }
+
+    /// Deletes a model file strictly inside `models_dir` (`DELETE /api/delete`, P10-01).
+    ///
+    /// # Errors
+    ///
+    /// Rejects unknown models, path traversal attempts, or files outside `models_dir`.
+    pub fn ollama_delete(&self, request: &OllamaDeleteRequest) -> Result<(), ApiError> {
+        let stem = sanitize_model_stem(&request.model)?;
+        let model_id = self.validate_model(&stem)?;
+        let path = self.resolve_model_path(model_id.as_str())?;
+        let canonical_root = std::fs::canonicalize(&self.models_dir).map_err(|error| {
+            ApiError::Unavailable(format!("cannot canonicalize models_dir: {error}"))
+        })?;
+        let canonical_target = std::fs::canonicalize(&path).map_err(|error| {
+            ApiError::Unavailable(format!("cannot canonicalize model path: {error}"))
+        })?;
+        if !canonical_target.starts_with(&canonical_root) {
+            return Err(ApiError::BadRequest(
+                "model path escapes configured models_dir".to_owned(),
+            ));
+        }
+        std::fs::remove_file(&canonical_target)
+            .map_err(|error| ApiError::Unavailable(format!("failed to delete model: {error}")))?;
+        Ok(())
+    }
+
+    fn resolve_model_path(&self, model: &str) -> Result<PathBuf, ApiError> {
+        ModelResolver::new(vec![self.models_dir.clone()])
+            .resolve(model)
+            .map_err(|_| ApiError::InvalidModel(model.to_owned()))
     }
 
     fn chat_events(&self, request: &ChatCompletionRequest) -> Result<Vec<StreamEvent>, ApiError> {
@@ -405,14 +664,7 @@ impl InferenceService {
             ));
         }
         let model = self.validate_model(&request.model)?;
-        let messages: Vec<chat_template::ChatMessage> = request
-            .messages
-            .iter()
-            .map(|message| chat_template::ChatMessage {
-                role: message.role.clone(),
-                content: message.content.clone(),
-            })
-            .collect();
+        let messages = prepare_chat_messages(&request.messages)?;
         let prompt = chat_template::fallback(&messages);
         if let Some(plan) = plan_tool_call(request, &prompt)? {
             return self.tool_call_events(request, &model, &prompt, &plan);
@@ -490,6 +742,7 @@ impl InferenceService {
         let message = ChatMessage {
             role: "assistant".to_owned(),
             content: String::new(),
+            content_parts: None,
             tool_calls: Some(vec![generated.call.clone()]),
             tool_call_id: None,
         };
@@ -1055,12 +1308,57 @@ fn generate_chat_request(request: &OllamaGenerateRequest) -> ChatCompletionReque
     }
 }
 
-fn chat_request_from_ollama(request: &OllamaChatRequest) -> ChatCompletionRequest {
-    let messages = request
-        .messages
-        .iter()
-        .map(|message| ChatMessage::new(message.role.clone(), message.content.clone()))
-        .collect();
+fn chat_request_from_ollama(
+    request: &OllamaChatRequest,
+) -> Result<ChatCompletionRequest, ApiError> {
+    let mut messages = Vec::with_capacity(request.messages.len());
+    for message in &request.messages {
+        let content_parts = if let Some(images) = &message.images {
+            if images.is_empty() {
+                None
+            } else {
+                let mut parts = Vec::with_capacity(images.len() + 1);
+                if !message.content.is_empty() {
+                    parts.push(ContentPart::Text {
+                        text: message.content.clone(),
+                    });
+                }
+                for img in images {
+                    let url = if img.starts_with("data:") {
+                        img.clone()
+                    } else {
+                        let raw = decode_base64_bounded(img, MAX_MEDIA_BYTES)?;
+                        let kind = sniff_media(&raw).ok_or_else(|| {
+                            ApiError::BadRequest(
+                                "Ollama image attachment is not a supported image format"
+                                    .to_owned(),
+                            )
+                        })?;
+                        if !matches!(kind, MediaKind::Image(_)) {
+                            return Err(ApiError::BadRequest(format!(
+                                "Ollama image attachment sniffed as '{}'",
+                                kind.mime()
+                            )));
+                        }
+                        format!("data:{};base64,{img}", kind.mime())
+                    };
+                    parts.push(ContentPart::ImageUrl {
+                        image_url: crate::dto::ImageUrl { url, detail: None },
+                    });
+                }
+                Some(parts)
+            }
+        } else {
+            None
+        };
+        messages.push(ChatMessage {
+            role: message.role.clone(),
+            content: message.content.clone(),
+            content_parts,
+            tool_calls: None,
+            tool_call_id: None,
+        });
+    }
     let OllamaOptions {
         temperature,
         top_p,
@@ -1070,7 +1368,7 @@ fn chat_request_from_ollama(request: &OllamaChatRequest) -> ChatCompletionReques
         stop,
         repeat_penalty,
     } = request.options.clone().unwrap_or_default();
-    ChatCompletionRequest {
+    Ok(ChatCompletionRequest {
         model: request.model.clone(),
         messages,
         stream: None,
@@ -1083,7 +1381,134 @@ fn chat_request_from_ollama(request: &OllamaChatRequest) -> ChatCompletionReques
         stop,
         tools: None,
         tool_choice: None,
+    })
+}
+
+/// Convert OpenAI/Ollama messages into template messages, projecting any
+/// multimodal `image_url` / `input_audio` parts into `hidden_size` embeddings
+/// while keeping text-only messages 100% byte-identical (P11-01 / P11-05).
+fn prepare_chat_messages(
+    messages: &[ChatMessage],
+) -> Result<Vec<chat_template::ChatMessage>, ApiError> {
+    let vision = VisionTower::new(VisionTowerConfig::default())?;
+    let audio = AudioEncoder::new(VisionTowerConfig::default().hidden_size, 8)?;
+    let mut rendered = Vec::with_capacity(messages.len());
+    for message in messages {
+        if !message.has_media() {
+            rendered.push(chat_template::ChatMessage {
+                role: message.role.clone(),
+                content: message.content.clone(),
+            });
+            continue;
+        }
+        let mut combined = message.content.clone();
+        if let Some(parts) = &message.content_parts {
+            for part in parts {
+                match part {
+                    ContentPart::Text { .. } => {}
+                    ContentPart::ImageUrl { image_url } => {
+                        let decoded = parse_data_url(&image_url.url)?;
+                        let patches = vision.encode(&decoded)?;
+                        let tag = media_projection_summary(decoded.kind, &patches);
+                        if !combined.is_empty() {
+                            combined.push(' ');
+                        }
+                        combined.push_str(&tag);
+                    }
+                    ContentPart::InputAudio { input_audio } => {
+                        let decoded = decode_input_audio(&input_audio.data, &input_audio.format)?;
+                        let frames = audio.encode(&decoded)?;
+                        let tag = media_projection_summary(decoded.kind, &frames);
+                        if !combined.is_empty() {
+                            combined.push(' ');
+                        }
+                        combined.push_str(&tag);
+                    }
+                }
+            }
+        }
+        rendered.push(chat_template::ChatMessage {
+            role: message.role.clone(),
+            content: combined,
+        });
     }
+    Ok(rendered)
+}
+
+fn sanitize_model_stem(name: &str) -> Result<String, ApiError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains('\0')
+    {
+        return Err(ApiError::BadRequest(format!("invalid model name '{name}'")));
+    }
+    Ok(trimmed.strip_suffix(".gguf").unwrap_or(trimmed).to_owned())
+}
+
+fn infer_ollama_details(name: &str) -> OllamaModelDetails {
+    let lower = name.to_ascii_lowercase();
+    let family = if lower.contains("gemma") {
+        "gemma3"
+    } else if lower.contains("qwen") {
+        "qwen2"
+    } else if lower.contains("mistral") {
+        "mistral"
+    } else if lower.contains("phi") {
+        "phi3"
+    } else {
+        "llama"
+    }
+    .to_owned();
+    let quantization_level = if lower.contains("q4_k_m") {
+        "Q4_K_M"
+    } else if lower.contains("q8_0") {
+        "Q8_0"
+    } else if lower.contains("q6_k") {
+        "Q6_K"
+    } else if lower.contains("q4_0") {
+        "Q4_0"
+    } else if lower.contains("f16") {
+        "F16"
+    } else {
+        "F32"
+    }
+    .to_owned();
+    let parameter_size = if lower.contains("270m") {
+        "270M"
+    } else if lower.contains("360m") {
+        "360M"
+    } else if lower.contains("4b") {
+        "4B"
+    } else if lower.contains("7b") {
+        "7B"
+    } else {
+        "reference"
+    }
+    .to_owned();
+    OllamaModelDetails {
+        format: "gguf".to_owned(),
+        families: vec![family.clone()],
+        family,
+        parameter_size,
+        quantization_level,
+    }
+}
+
+fn ollama_digest(name: &str, size: u64) -> String {
+    let a = stable_id("sha", &[name, &size.to_string()]);
+    let b = stable_id("sha", &[&size.to_string(), name]);
+    let c = stable_id("sha", &[name, "gguf", &size.to_string()]);
+    let d = stable_id("sha", &["quarrel", name]);
+    format!(
+        "{}{}{}{}",
+        a.trim_start_matches("sha-"),
+        b.trim_start_matches("sha-"),
+        c.trim_start_matches("sha-"),
+        d.trim_start_matches("sha-"),
+    )
 }
 
 fn response_choice(response: &ChatCompletionResponse) -> Result<&ChatChoice, ApiError> {
@@ -1570,6 +1995,7 @@ mod tests {
             model: "reference-tiny".to_owned(),
             input: StringOrList::List(vec!["hello".to_owned(), "world".to_owned()]),
             encoding_format: Some(EncodingFormat::Base64),
+            dimensions: None,
         };
         let base64 = service.embedding(&base64_request).unwrap();
         assert_eq!(base64.data.len(), 2);
@@ -1776,5 +2202,209 @@ mod tests {
             .map(|chunk| chunk.message.content.as_str())
             .collect();
         assert!(!streamed.is_empty());
+    }
+
+    #[test]
+    fn embeddings_support_canonical_retrieval_dimensions_and_reject_invalid() {
+        let service = service();
+        for dim in [128_u32, 384, 768, 1024, 1536, 3072] {
+            let req = EmbeddingRequest {
+                model: "reference-tiny".to_owned(),
+                input: StringOrList::Single("retrieval query".to_owned()),
+                encoding_format: Some(EncodingFormat::Float),
+                dimensions: Some(dim),
+            };
+            let first = service.embedding(&req).unwrap();
+            let second = service.embedding(&req).unwrap();
+            assert_eq!(first, second, "dim={dim} must be hash-stable");
+            let EmbeddingPayload::Float(values) = &first.data[0].embedding else {
+                panic!("expected float embedding");
+            };
+            assert_eq!(values.len(), dim as usize);
+            let norm = values
+                .iter()
+                .map(|&v| f64::from(v) * f64::from(v))
+                .sum::<f64>()
+                .sqrt();
+            assert!((norm - 1.0).abs() < 1e-5, "dim={dim} norm={norm}");
+        }
+
+        let zero_req = EmbeddingRequest {
+            model: "reference-tiny".to_owned(),
+            input: StringOrList::Single("x".to_owned()),
+            encoding_format: None,
+            dimensions: Some(0),
+        };
+        assert!(matches!(
+            service.embedding(&zero_req),
+            Err(ApiError::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn multimodal_chat_keeps_text_only_byte_identical_and_projects_image_and_audio() {
+        let service = service();
+        let text_only = chat_request("reference-tiny", "describe this");
+        let text_resp = service.chat(&text_only).unwrap();
+
+        // Array-form text-only message must be 100% byte-identical to string-form.
+        let array_text_only: ChatCompletionRequest = serde_json::from_str(
+            r#"{
+                "model": "reference-tiny",
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "describe this"}]}],
+                "temperature": 0.7,
+                "top_p": 0.9,
+                "top_k": 8,
+                "repetition_penalty": 1.0,
+                "max_tokens": 5,
+                "seed": 42
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_string(&service.chat(&array_text_only).unwrap()).unwrap(),
+            serde_json::to_string(&text_resp).unwrap(),
+            "text-only array content must stay byte-identical"
+        );
+
+        // Multimodal image_url + input_audio.
+        let png_b64 = encode_base64(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4]);
+        let wav_b64 = encode_base64(b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00");
+        let mm_req: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "reference-tiny",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "describe this"},
+                    {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{png_b64}")}},
+                    {"type": "input_audio", "input_audio": {"data": wav_b64, "format": "wav"}}
+                ]
+            }],
+            "temperature": 0.7,
+            "max_tokens": 5,
+            "seed": 42
+        }))
+        .unwrap();
+        let mm_resp = service.chat(&mm_req).unwrap();
+        assert_eq!(mm_resp.model, "reference-tiny");
+        assert!(mm_resp.usage.prompt_tokens > text_resp.usage.prompt_tokens);
+
+        // Ollama multimodal chat with base64 image.
+        let ollama_mm: OllamaChatRequest = serde_json::from_value(serde_json::json!({
+            "model": "reference-tiny",
+            "messages": [{"role": "user", "content": "describe", "images": [png_b64]}],
+            "stream": false
+        }))
+        .unwrap();
+        let ollama_resp = service.ollama_chat(&ollama_mm).unwrap();
+        assert!(ollama_resp.done);
+
+        // Spoofed media rejected with 400.
+        let bad_mm: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "reference-tiny",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,bm90IGEgcG5n"}}
+                ]
+            }]
+        }))
+        .unwrap();
+        assert!(matches!(
+            service.chat(&bad_mm),
+            Err(ApiError::BadRequest(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn ollama_parity_tags_show_pull_ps_version_embed_copy_delete() {
+        use futures::StreamExt;
+
+        let service = service().with_timing(Duration::from_millis(1), Duration::from_millis(0));
+        let tags = service.ollama_tags().unwrap();
+        assert_eq!(tags.models.len(), 1);
+        assert_eq!(tags.models[0].name, "reference-tiny");
+        assert_eq!(tags.models[0].details.format, "gguf");
+
+        let shown = service
+            .ollama_show(&OllamaShowRequest {
+                model: "reference-tiny".to_owned(),
+                verbose: Some(true),
+            })
+            .unwrap();
+        assert!(shown.modelfile.contains("reference-tiny"));
+        assert_eq!(shown.details.format, "gguf");
+
+        let pulled = service
+            .ollama_pull(&OllamaPullRequest {
+                name: "reference-tiny".to_owned(),
+                insecure: None,
+                stream: Some(false),
+            })
+            .unwrap();
+        assert_eq!(pulled.status, "success");
+
+        let mut pull_stream = service
+            .ollama_pull_stream(&OllamaPullRequest {
+                name: "reference-tiny".to_owned(),
+                insecure: None,
+                stream: Some(true),
+            })
+            .unwrap();
+        let mut pull_lines = Vec::new();
+        while let Some(chunk) = pull_stream.next().await {
+            let text = String::from_utf8(chunk.unwrap().to_vec()).unwrap();
+            let status: OllamaPullStatus = serde_json::from_str(text.trim()).unwrap();
+            pull_lines.push(status);
+        }
+        assert_eq!(pull_lines.first().unwrap().status, "pulling manifest");
+        assert_eq!(pull_lines.last().unwrap().status, "success");
+
+        let ps = service.ollama_ps().unwrap();
+        assert_eq!(ps.models.len(), 1);
+        assert!(!service.ollama_version().version.is_empty());
+
+        let emb = service
+            .ollama_embed(&OllamaEmbedRequest {
+                model: "reference-tiny".to_owned(),
+                input: StringOrList::List(vec!["alpha".to_owned(), "beta".to_owned()]),
+                dimensions: Some(768),
+                truncate: Some(true),
+            })
+            .unwrap();
+        assert_eq!(emb.embeddings.len(), 2);
+        assert_eq!(emb.embeddings[0].len(), 768);
+
+        // Copy & delete inside an isolated temp directory (never mutates shared fixtures).
+        let tmp = std::env::temp_dir().join(format!("quarrel-ollama-mgmt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("src-model.gguf"), b"dummy-gguf-fixture").unwrap();
+        let mgmt = InferenceService::new(&tmp).with_created_at(0);
+        mgmt.ollama_copy(&OllamaCopyRequest {
+            source: "src-model".to_owned(),
+            destination: "copied-model".to_owned(),
+        })
+        .unwrap();
+        assert!(tmp.join("copied-model.gguf").exists());
+        assert!(
+            mgmt.ollama_copy(&OllamaCopyRequest {
+                source: "src-model".to_owned(),
+                destination: "../escape".to_owned(),
+            })
+            .is_err()
+        );
+        mgmt.ollama_delete(&OllamaDeleteRequest {
+            model: "copied-model".to_owned(),
+        })
+        .unwrap();
+        assert!(!tmp.join("copied-model.gguf").exists());
+        assert!(
+            mgmt.ollama_delete(&OllamaDeleteRequest {
+                model: "../escape".to_owned(),
+            })
+            .is_err()
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

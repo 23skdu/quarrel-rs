@@ -25,6 +25,10 @@ pub struct EmbeddingRequest {
     /// Output encoding; defaults to [`EncodingFormat::Float`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoding_format: Option<EncodingFormat>,
+    /// Optional target embedding dimension (for example `128`, `384`, `768`,
+    /// `1024`, `1536`, `3072`). When omitted, uses the backend's default width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<u32>,
 }
 
 impl EmbeddingRequest {
@@ -35,6 +39,7 @@ impl EmbeddingRequest {
             model: model.into(),
             input: StringOrList::Single(input.into()),
             encoding_format: None,
+            dimensions: None,
         }
     }
 }

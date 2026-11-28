@@ -13,13 +13,16 @@ use axum::{
     http::header::{AUTHORIZATION, CONTENT_TYPE},
     middleware::{Next, from_fn_with_state},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use quarrel_api::{
     ChatCompletionRequest, ChatCompletionResponse, ChatEventSse, ChatMessage, CompletionRequest,
     CompletionResponse, EmbeddingList, EmbeddingRequest, ErrorEnvelope, HealthResponse,
-    InferenceService, ModelList, OllamaChatRequest, OllamaChatResponse, OllamaGenerateRequest,
-    OllamaGenerateResponse, RateLimiter, ReadyResponse, WEBUI_HTML,
+    InferenceService, ModelList, OllamaChatRequest, OllamaChatResponse, OllamaCopyRequest,
+    OllamaDeleteRequest, OllamaEmbedRequest, OllamaEmbedResponse, OllamaGenerateRequest,
+    OllamaGenerateResponse, OllamaPsResponse, OllamaPullRequest, OllamaPullStatus,
+    OllamaShowRequest, OllamaShowResponse, OllamaTagsResponse, OllamaVersionResponse, RateLimiter,
+    ReadyResponse, WEBUI_HTML,
 };
 use tower_http::{cors::CorsLayer, limit::RequestBodyLimitLayer, trace::TraceLayer};
 use tracing::warn;
@@ -73,6 +76,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/embeddings", post(embeddings))
         .route("/api/generate", post(ollama_generate))
         .route("/api/chat", post(ollama_chat))
+        .route("/api/tags", get(ollama_tags))
+        .route("/api/show", post(ollama_show))
+        .route("/api/pull", post(ollama_pull))
+        .route("/api/ps", get(ollama_ps))
+        .route("/api/version", get(ollama_version))
+        .route("/api/embed", post(ollama_embed))
+        .route("/api/copy", post(ollama_copy))
+        .route("/api/delete", delete(ollama_delete))
         .fallback(fallback)
         .layer(from_fn_with_state(state.clone(), observe_requests))
         .layer(TraceLayer::new_for_http())
@@ -135,9 +146,21 @@ async fn observe_requests(State(state): State<AppState>, request: Request, next:
     response
 }
 
-/// Ollama shims carry inference traffic, so they share the `/v1/*` auth and rate-limit policy.
+/// Ollama shims carry inference/management traffic, so they share the `/v1/*` auth and rate-limit policy.
 fn is_ollama_inference_path(path: &str) -> bool {
-    matches!(path, "/api/generate" | "/api/chat")
+    matches!(
+        path,
+        "/api/generate"
+            | "/api/chat"
+            | "/api/tags"
+            | "/api/show"
+            | "/api/pull"
+            | "/api/ps"
+            | "/api/version"
+            | "/api/embed"
+            | "/api/copy"
+            | "/api/delete"
+    )
 }
 
 fn is_authorized(request: &Request, expected: Option<&str>) -> bool {
@@ -182,6 +205,14 @@ pub(crate) fn endpoint_label(path: &str) -> &'static str {
         "/v1/embeddings" => "v1_embeddings",
         "/api/generate" => "api_generate",
         "/api/chat" => "api_chat",
+        "/api/tags" => "api_tags",
+        "/api/show" => "api_show",
+        "/api/pull" => "api_pull",
+        "/api/ps" => "api_ps",
+        "/api/version" => "api_version",
+        "/api/embed" => "api_embed",
+        "/api/copy" => "api_copy",
+        "/api/delete" => "api_delete",
         _ if path.starts_with("/docs") || path == "/openapi.json" => "docs",
         _ => "other",
     }
@@ -460,6 +491,167 @@ async fn ollama_chat(
     } else {
         Ok(Json(state.service.ollama_chat(&request)?).into_response())
     }
+}
+
+/// Ollama-compatible local model list (`GET /api/tags`, P10-01).
+#[utoipa::path(
+    get,
+    path = "/api/tags",
+    tag = "ollama",
+    responses(
+        (status = 200, description = "Available local models", body = OllamaTagsResponse),
+        (status = 401, description = "Missing or invalid API key", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
+    )
+)]
+async fn ollama_tags(State(state): State<AppState>) -> Result<Json<OllamaTagsResponse>, ApiError> {
+    Ok(Json(state.service.ollama_tags()?))
+}
+
+/// Ollama-compatible model inspection (`POST /api/show`, P10-01).
+#[utoipa::path(
+    post,
+    path = "/api/show",
+    tag = "ollama",
+    request_body = OllamaShowRequest,
+    responses(
+        (status = 200, description = "Model metadata and details", body = OllamaShowResponse),
+        (status = 400, description = "Invalid request or unknown model", body = ErrorEnvelope),
+        (status = 401, description = "Missing or invalid API key", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
+    )
+)]
+async fn ollama_show(
+    State(state): State<AppState>,
+    payload: Result<Json<OllamaShowRequest>, JsonRejection>,
+) -> Result<Json<OllamaShowResponse>, ApiError> {
+    let Json(request) = payload.map_err(rejection_error)?;
+    Ok(Json(state.service.ollama_show(&request)?))
+}
+
+/// Ollama-compatible model pull check (`POST /api/pull`, P10-01).
+#[utoipa::path(
+    post,
+    path = "/api/pull",
+    tag = "ollama",
+    request_body = OllamaPullRequest,
+    responses(
+        (status = 200, description = "Pull status JSON or NDJSON progress stream", body = OllamaPullStatus),
+        (status = 400, description = "Invalid request or unknown model", body = ErrorEnvelope),
+        (status = 401, description = "Missing or invalid API key", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
+    )
+)]
+async fn ollama_pull(
+    State(state): State<AppState>,
+    payload: Result<Json<OllamaPullRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Json(request) = payload.map_err(rejection_error)?;
+    if request.stream.unwrap_or(false) {
+        let stream = state.service.ollama_pull_stream(&request)?;
+        Ok((
+            [(CONTENT_TYPE, "application/x-ndjson")],
+            Body::from_stream(stream),
+        )
+            .into_response())
+    } else {
+        Ok(Json(state.service.ollama_pull(&request)?).into_response())
+    }
+}
+
+/// Ollama-compatible loaded model status (`GET /api/ps`, P10-01).
+#[utoipa::path(
+    get,
+    path = "/api/ps",
+    tag = "ollama",
+    responses(
+        (status = 200, description = "Loaded models", body = OllamaPsResponse),
+        (status = 401, description = "Missing or invalid API key", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
+    )
+)]
+async fn ollama_ps(State(state): State<AppState>) -> Result<Json<OllamaPsResponse>, ApiError> {
+    Ok(Json(state.service.ollama_ps()?))
+}
+
+/// Ollama-compatible server version probe (`GET /api/version`, P10-01).
+#[utoipa::path(
+    get,
+    path = "/api/version",
+    tag = "ollama",
+    responses(
+        (status = 200, description = "Server version", body = OllamaVersionResponse),
+        (status = 401, description = "Missing or invalid API key", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
+    )
+)]
+async fn ollama_version(State(state): State<AppState>) -> Json<OllamaVersionResponse> {
+    Json(state.service.ollama_version())
+}
+
+/// Ollama-compatible multi-width embeddings (`POST /api/embed`, P10-01 / P11-02 / P11-03).
+#[utoipa::path(
+    post,
+    path = "/api/embed",
+    tag = "ollama",
+    request_body = OllamaEmbedRequest,
+    responses(
+        (status = 200, description = "Pooled, L2-normalised embeddings", body = OllamaEmbedResponse),
+        (status = 400, description = "Invalid request or unknown model", body = ErrorEnvelope),
+        (status = 401, description = "Missing or invalid API key", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
+    )
+)]
+async fn ollama_embed(
+    State(state): State<AppState>,
+    payload: Result<Json<OllamaEmbedRequest>, JsonRejection>,
+) -> Result<Json<OllamaEmbedResponse>, ApiError> {
+    let Json(request) = payload.map_err(rejection_error)?;
+    Ok(Json(state.service.ollama_embed(&request)?))
+}
+
+/// Ollama-compatible model copy (`POST /api/copy`, P10-01).
+#[utoipa::path(
+    post,
+    path = "/api/copy",
+    tag = "ollama",
+    request_body = OllamaCopyRequest,
+    responses(
+        (status = 200, description = "Model copied"),
+        (status = 400, description = "Invalid request or unknown source model", body = ErrorEnvelope),
+        (status = 401, description = "Missing or invalid API key", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
+    )
+)]
+async fn ollama_copy(
+    State(state): State<AppState>,
+    payload: Result<Json<OllamaCopyRequest>, JsonRejection>,
+) -> Result<axum::http::StatusCode, ApiError> {
+    let Json(request) = payload.map_err(rejection_error)?;
+    state.service.ollama_copy(&request)?;
+    Ok(axum::http::StatusCode::OK)
+}
+
+/// Ollama-compatible model deletion (`DELETE /api/delete`, P10-01).
+#[utoipa::path(
+    delete,
+    path = "/api/delete",
+    tag = "ollama",
+    request_body = OllamaDeleteRequest,
+    responses(
+        (status = 200, description = "Model deleted"),
+        (status = 400, description = "Invalid request or unknown model", body = ErrorEnvelope),
+        (status = 401, description = "Missing or invalid API key", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
+    )
+)]
+async fn ollama_delete(
+    State(state): State<AppState>,
+    payload: Result<Json<OllamaDeleteRequest>, JsonRejection>,
+) -> Result<axum::http::StatusCode, ApiError> {
+    let Json(request) = payload.map_err(rejection_error)?;
+    state.service.ollama_delete(&request)?;
+    Ok(axum::http::StatusCode::OK)
 }
 
 fn rejection_error(rejection: JsonRejection) -> ApiError {
@@ -1115,6 +1307,88 @@ mod tests {
             }
             .messages[0]
                 .content
+        );
+    }
+
+    #[tokio::test]
+    async fn ollama_parity_http_endpoints_and_multimodal_embeddings_work() {
+        // GET /api/tags, /api/ps, /api/version
+        for (uri, expected_key) in [
+            ("/api/tags", "models"),
+            ("/api/ps", "models"),
+            ("/api/version", "version"),
+        ] {
+            let resp = build_router(test_state(None))
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+            let body = json_body(resp).await;
+            assert!(body.get(expected_key).is_some(), "{uri}: {body}");
+        }
+
+        // POST /api/show
+        let resp = post_json(
+            test_state(None),
+            "/api/show",
+            serde_json::json!({"model": "reference-tiny"}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let show = json_body(resp).await;
+        assert_eq!(show["details"]["format"], "gguf");
+
+        // POST /api/pull (non-streaming and NDJSON streaming)
+        let resp = post_json(
+            test_state(None),
+            "/api/pull",
+            serde_json::json!({"name": "reference-tiny", "stream": false}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(json_body(resp).await["status"], "success");
+
+        let mut state = test_state(None);
+        state.service = Arc::new(
+            InferenceService::new(fixture_models_dir())
+                .with_created_at(0)
+                .with_timing(Duration::from_millis(2), Duration::from_millis(1)),
+        );
+        let resp = post_json(
+            state,
+            "/api/pull",
+            serde_json::json!({"name": "reference-tiny", "stream": true}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(CONTENT_TYPE).unwrap(),
+            "application/x-ndjson"
+        );
+
+        // POST /api/embed (default 384 and explicit 768)
+        let resp = post_json(
+            test_state(None),
+            "/api/embed",
+            serde_json::json!({"model": "reference-tiny", "input": "hello", "dimensions": 768}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let emb = json_body(resp).await;
+        assert_eq!(emb["embeddings"][0].as_array().unwrap().len(), 768);
+
+        // POST /v1/embeddings with dimensions=384
+        let resp = post_json(
+            test_state(None),
+            "/v1/embeddings",
+            serde_json::json!({"model": "reference-tiny", "input": "hello", "dimensions": 384}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v1_emb = json_body(resp).await;
+        assert_eq!(
+            v1_emb["data"][0]["embedding"].as_array().unwrap().len(),
+            384
         );
     }
 }

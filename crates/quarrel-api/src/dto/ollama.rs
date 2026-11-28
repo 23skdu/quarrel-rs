@@ -64,6 +64,21 @@ pub struct OllamaChatMessage {
     pub role: String,
     /// Message content.
     pub content: String,
+    /// Optional base64-encoded image attachments for multimodal `/api/chat` (P11-01).
+    #[serde(
+        default,
+        deserialize_with = "non_empty_images",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub images: Option<Vec<String>>,
+}
+
+fn non_empty_images<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<Vec<String>>::deserialize(deserializer)?;
+    Ok(opt.filter(|imgs| !imgs.is_empty()))
 }
 
 impl OllamaChatMessage {
@@ -73,6 +88,7 @@ impl OllamaChatMessage {
         Self {
             role: role.into(),
             content: content.into(),
+            images: None,
         }
     }
 }
@@ -134,6 +150,180 @@ pub struct OllamaChatResponse {
     /// Number of generated tokens, present on non-streaming responses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval_count: Option<u32>,
+}
+
+/// Model format and quantization details returned by `/api/tags`, `/api/show` and `/api/ps`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct OllamaModelDetails {
+    /// Weight container format (always `gguf`).
+    pub format: String,
+    /// Primary architecture family.
+    pub family: String,
+    /// All families associated with the model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub families: Vec<String>,
+    /// Human-readable parameter count estimate.
+    pub parameter_size: String,
+    /// Quantization scheme (for example `Q4_K_M`, `Q8_0`, `F32`).
+    pub quantization_level: String,
+}
+
+/// One model entry returned by `GET /api/tags` (P10-01).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct OllamaTagModel {
+    /// Display name matching Ollama tag format.
+    pub name: String,
+    /// Canonical model identifier.
+    pub model: String,
+    /// RFC 3339 UTC modification timestamp.
+    pub modified_at: String,
+    /// Model file size in bytes.
+    pub size: u64,
+    /// Deterministic SHA-256-shaped hex digest.
+    pub digest: String,
+    /// Format, family and quantization details.
+    pub details: OllamaModelDetails,
+}
+
+/// Response for `GET /api/tags` (P10-01).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct OllamaTagsResponse {
+    /// Locally available models.
+    pub models: Vec<OllamaTagModel>,
+}
+
+/// Request for `POST /api/show` (P10-01).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct OllamaShowRequest {
+    /// Model identifier (`name` accepted as an alias for older Ollama clients).
+    #[serde(alias = "name")]
+    pub model: String,
+    /// Include extended model metadata when `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verbose: Option<bool>,
+}
+
+/// Response for `POST /api/show` (P10-01).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq)]
+pub struct OllamaShowResponse {
+    /// Synthesized Modelfile summary.
+    pub modelfile: String,
+    /// Model parameter summary.
+    pub parameters: String,
+    /// Chat template description.
+    pub template: String,
+    /// Architecture and quantization details.
+    pub details: OllamaModelDetails,
+    /// Key-value model metadata map.
+    pub model_info: serde_json::Value,
+    /// RFC 3339 UTC modification timestamp.
+    pub modified_at: String,
+}
+
+/// Request for `POST /api/pull` (P10-01).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct OllamaPullRequest {
+    /// Model name or tag to pull (`model` accepted as an alias).
+    #[serde(alias = "model")]
+    pub name: String,
+    /// Allow insecure registry connections (accepted for Ollama client parity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insecure: Option<bool>,
+    /// Stream NDJSON progress lines when `true`; defaults to `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<bool>,
+}
+
+/// One status update emitted by `POST /api/pull` (P10-01).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct OllamaPullStatus {
+    /// Current pull phase (for example `pulling manifest`, `verifying sha256 digest`, `success`).
+    pub status: String,
+    /// Optional layer digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    /// Optional total byte count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+    /// Optional completed byte count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed: Option<u64>,
+}
+
+/// One loaded model entry returned by `GET /api/ps` (P10-01).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct OllamaPsModel {
+    /// Display name.
+    pub name: String,
+    /// Canonical model identifier.
+    pub model: String,
+    /// Model footprint in bytes.
+    pub size: u64,
+    /// Model digest.
+    pub digest: String,
+    /// Model details.
+    pub details: OllamaModelDetails,
+    /// RFC 3339 UTC expiration timestamp.
+    pub expires_at: String,
+    /// Resident VRAM footprint in bytes (`0` on CPU-only mode).
+    pub size_vram: u64,
+}
+
+/// Response for `GET /api/ps` (P10-01).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct OllamaPsResponse {
+    /// Currently loaded/available models.
+    pub models: Vec<OllamaPsModel>,
+}
+
+/// Response for `GET /api/version` (P10-01).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct OllamaVersionResponse {
+    /// Server semantic version string.
+    pub version: String,
+}
+
+/// Request for `POST /api/copy` (P10-01).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct OllamaCopyRequest {
+    /// Existing source model name.
+    pub source: String,
+    /// New destination alias name inside the models directory.
+    pub destination: String,
+}
+
+/// Request for `DELETE /api/delete` (P10-01).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct OllamaDeleteRequest {
+    /// Model name to delete (`name` accepted as an alias).
+    #[serde(alias = "name")]
+    pub model: String,
+}
+
+/// Request for `POST /api/embed` (P10-01 / P11-02 / P11-03).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq)]
+pub struct OllamaEmbedRequest {
+    /// Model id to embed with.
+    pub model: String,
+    /// Input string or list of strings.
+    pub input: StringOrList,
+    /// Optional target embedding dimension (`128`, `384`, `768`, `1024`, `1536`, `3072`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<u32>,
+    /// Truncate oversized inputs (accepted for Ollama client parity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncate: Option<bool>,
+}
+
+/// Response for `POST /api/embed` (P10-01 / P11-02 / P11-03).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq)]
+pub struct OllamaEmbedResponse {
+    /// Model used for embedding.
+    pub model: String,
+    /// L2-normalised embedding vectors in input order.
+    pub embeddings: Vec<Vec<f32>>,
+    /// Number of prompt tokens evaluated.
+    pub prompt_eval_count: u32,
 }
 
 /// Formats a Unix timestamp as an RFC 3339 UTC string without another date-time dependency.

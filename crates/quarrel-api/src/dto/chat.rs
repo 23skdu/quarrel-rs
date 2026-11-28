@@ -6,14 +6,81 @@ use utoipa::ToSchema;
 use super::common::StringOrList;
 use super::completion::Usage;
 
-/// A chat message in OpenAI role/content form.
+/// Image attachment payload inside an OpenAI multimodal `image_url` content part (P11-01).
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct ImageUrl {
+    /// Inline `data:<mime>;base64,...` image payload.
+    pub url: String,
+    /// Optional detail hint (`auto`, `low`, `high`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Audio attachment payload inside an OpenAI multimodal `input_audio` content part (P11-01).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct InputAudio {
+    /// Base64-encoded audio payload.
+    pub data: String,
+    /// Audio format hint (`wav`, `mp3`, `ogg`, `flac`).
+    pub format: String,
+}
+
+/// One element of an OpenAI multimodal `content: [{type: ...}]` array (P11-01).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContentPart {
+    /// Plain text fragment.
+    Text {
+        /// Text content.
+        text: String,
+    },
+    /// Image attachment (`type: "image_url"`).
+    ImageUrl {
+        /// Image URL payload.
+        image_url: ImageUrl,
+    },
+    /// Audio attachment (`type: "input_audio"`).
+    InputAudio {
+        /// Audio payload.
+        input_audio: InputAudio,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawContent {
+    Text(String),
+    Parts(Vec<ContentPart>),
+}
+
+#[derive(Deserialize)]
+struct RawChatMessage {
+    role: String,
+    #[serde(default)]
+    content: Option<RawContent>,
+    #[serde(default)]
+    content_parts: Option<Vec<ContentPart>>,
+    #[serde(default)]
+    tool_calls: Option<Vec<ToolCall>>,
+    #[serde(default)]
+    tool_call_id: Option<String>,
+}
+
+/// A chat message in OpenAI role/content form.
+///
+/// Accepts plain string content, JSON `null`, or OpenAI's multimodal
+/// `content: [{type: "text" | "image_url" | "input_audio", ...}]` array.
+/// Text-only messages keep `content_parts: None` and serialize identically to
+/// the legacy string wire shape.
+#[derive(Debug, Clone, Serialize, ToSchema, PartialEq, Eq)]
 pub struct ChatMessage {
     /// One of `system`, `user`, `assistant` or `tool`.
     pub role: String,
-    /// Message content. A JSON `null` from OpenAI SDKs is accepted as empty text.
-    #[serde(default, deserialize_with = "content_or_empty")]
+    /// Message text content (concatenation of text parts when multimodal parts are supplied).
     pub content: String,
+    /// Optional structured multimodal content parts when the request used array-form `content`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_parts: Option<Vec<ContentPart>>,
     /// Tool calls emitted by an assistant message, when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
@@ -22,24 +89,70 @@ pub struct ChatMessage {
     pub tool_call_id: Option<String>,
 }
 
+impl<'de> Deserialize<'de> for ChatMessage {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = RawChatMessage::deserialize(deserializer)?;
+        let (content, content_parts) = match raw.content {
+            None => (String::new(), raw.content_parts),
+            Some(RawContent::Text(text)) => (text, raw.content_parts),
+            Some(RawContent::Parts(parts)) => {
+                let mut text = String::new();
+                let mut has_media = false;
+                for part in &parts {
+                    match part {
+                        ContentPart::Text { text: fragment } => {
+                            if !text.is_empty() && !fragment.is_empty() {
+                                text.push(' ');
+                            }
+                            text.push_str(fragment);
+                        }
+                        ContentPart::ImageUrl { .. } | ContentPart::InputAudio { .. } => {
+                            has_media = true;
+                        }
+                    }
+                }
+                let stored_parts = has_media.then_some(parts);
+                (text, stored_parts)
+            }
+        };
+        Ok(Self {
+            role: raw.role,
+            content,
+            content_parts,
+            tool_calls: raw.tool_calls,
+            tool_call_id: raw.tool_call_id,
+        })
+    }
+}
+
 impl ChatMessage {
-    /// Creates a message from a role and its content.
+    /// Creates a text-only message from a role and its content.
     #[must_use]
     pub fn new(role: impl Into<String>, content: impl Into<String>) -> Self {
         Self {
             role: role.into(),
             content: content.into(),
+            content_parts: None,
             tool_calls: None,
             tool_call_id: None,
         }
     }
-}
 
-fn content_or_empty<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+    /// Whether this message attaches any image or audio media parts.
+    #[must_use]
+    pub fn has_media(&self) -> bool {
+        self.content_parts.as_ref().is_some_and(|parts| {
+            parts.iter().any(|p| {
+                matches!(
+                    p,
+                    ContentPart::ImageUrl { .. } | ContentPart::InputAudio { .. }
+                )
+            })
+        })
+    }
 }
 
 /// An OpenAI tool description. Only `type: "function"` is supported.
