@@ -925,6 +925,17 @@ mod tests {
     }
 
     #[test]
+    fn fuzzy_helper_describe_paths_exact() {
+        let paths = vec![PathBuf::from("/a/b.gguf"), PathBuf::from("/c/d.gguf")];
+        let text = describe_paths(&paths);
+        assert!(text.contains("/a/b.gguf"));
+        assert!(text.contains("/c/d.gguf"));
+        assert!(text.contains(", "));
+        assert!(!text.is_empty());
+        assert_ne!(text, "xyzzy");
+    }
+
+    #[test]
     fn fuzzy_helper_tokens_and_matches_are_exact() {
         assert_eq!(tokens("a-b--c-"), vec!["a", "b", "c"]);
         assert_eq!(tokens(""), Vec::<&str>::new());
