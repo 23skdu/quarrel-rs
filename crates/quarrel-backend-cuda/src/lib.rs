@@ -469,6 +469,56 @@ extern "C" __global__ void matvec_q6k(const unsigned char* w, const float* x, fl
         unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
         stream.clone_dtoh(&d_out).map_err(CudaError::from)
     }
+
+    /// RMSNorm on the device: out[i] = x[i] / sqrt(mean(x^2)+eps) * w[i].
+    pub fn rmsnorm(&self, x: &[f32], w: &[f32], eps: f32) -> Result<Vec<f32>, CudaError> {
+        let n = x.len();
+        if w.len() != n {
+            return Err(CudaError::Driver("length mismatch".to_owned()));
+        }
+        let ptx = compile_ptx(
+            r#"
+extern "C" __global__ void rmsnorm(const float* x, const float* w, float* out, int n, float eps) {
+    // single-block reduction
+    __shared__ float ssum;
+    if (threadIdx.x == 0) ssum = 0.0f;
+    __syncthreads();
+    float local = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) local += x[i] * x[i];
+    atomicAdd(&ssum, local);
+    __syncthreads();
+    float rms = sqrtf(ssum / (float)n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = x[i] / rms * w[i];
+}
+"#,
+        )
+        .map_err(|e| CudaError::Compile(e.to_string()))?;
+        let module = self
+            .ctx
+            .load_module(ptx)
+            .map_err(|e| CudaError::Driver(e.to_string()))?;
+        let f = module
+            .load_function("rmsnorm")
+            .map_err(|e| CudaError::Driver(e.to_string()))?;
+        let stream = self.ctx.default_stream();
+        let d_x = stream.clone_htod(x).map_err(CudaError::from)?;
+        let d_w = stream.clone_htod(w).map_err(CudaError::from)?;
+        let mut d_out = stream.alloc_zeros::<f32>(n).map_err(CudaError::from)?;
+        let cfg = LaunchConfig {
+            grid_dim: (1, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut launch = stream.launch_builder(&f);
+        launch.arg(&d_x);
+        launch.arg(&d_w);
+        launch.arg(&mut d_out);
+        let ni = n as i32;
+        launch.arg(&ni);
+        launch.arg(&eps);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        stream.clone_dtoh(&d_out).map_err(CudaError::from)
+    }
 }
 
 #[cfg(test)]
@@ -587,6 +637,28 @@ mod tests {
         let gpu_out = handle.matvec_q6_k(&bytes, &x, rows, cols).unwrap();
         for (a, b) in cpu_out.iter().zip(&gpu_out) {
             assert!((a - b).abs() < 1e-1, "diff {}", (a - b).abs());
+        }
+    }
+
+    #[test]
+    fn rmsnorm_matches_cpu() {
+        let Ok(handle) = CudaDeviceHandle::new() else {
+            eprintln!("skipping CUDA test: no device");
+            return;
+        };
+        let x: Vec<f32> = (0..64).map(|i| (i as f32) * 0.1 - 2.0).collect();
+        let w: Vec<f32> = (0..64).map(|i| 1.0 + (i as f32) * 0.01).collect();
+        // CPU reference
+        let eps = 1e-5f32;
+        let mut sq = 0.0f32;
+        for v in &x {
+            sq += v * v;
+        }
+        let rms = (sq / x.len() as f32 + eps).sqrt();
+        let expected: Vec<f32> = x.iter().zip(&w).map(|(a, b)| a / rms * b).collect();
+        let got = handle.rmsnorm(&x, &w, eps).unwrap();
+        for (a, b) in expected.iter().zip(&got) {
+            assert!((a - b).abs() < 1e-4, "diff {}", (a - b).abs());
         }
     }
 
