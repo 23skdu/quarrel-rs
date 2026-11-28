@@ -45,10 +45,14 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     && install -m 0555 /app/target/release/quarrel-generate /usr/local/bin/quarrel-generate
 
 # ---- runtime -----------------------------------------------------------------
-FROM nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu22.04 AS runtime
+# Minimal CUDA base runtime + NVRTC only (no unused cuBLAS/cuFFT/cuSPARSE/NPP
+# bloat): `quarrel-backend-cuda` dynamically loads host `libcuda.so.1` via
+# NVIDIA Container Toolkit and compiles its PTX kernels with `libnvrtc.so`.
+FROM nvidia/cuda:${CUDA_VERSION}-base-ubuntu22.04 AS runtime
 
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
+ARG CUDA_VERSION
 ARG VERSION=dev
 ARG REVISION=unknown
 ARG SOURCE_DATE_EPOCH=0
@@ -61,8 +65,10 @@ LABEL org.opencontainers.image.title="quarrel-rs" \
       org.opencontainers.image.revision="${REVISION}" \
       org.opencontainers.image.created="${SOURCE_DATE_EPOCH}"
 
-RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates curl \
+RUN CUDA_PKG_VER="$(echo "${CUDA_VERSION}" | awk -F. '{print $1"-"$2}')" \
+  && apt-get update \
+  && apt-get install -y --no-install-recommends \
+     ca-certificates curl "cuda-nvrtc-${CUDA_PKG_VER}" \
   && rm -rf /var/lib/apt/lists/* \
   && groupadd --system --gid 10001 quarrel \
   && useradd --system --uid 10001 --gid quarrel --shell /usr/sbin/nologin --no-create-home --home-dir /app quarrel \

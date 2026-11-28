@@ -5,7 +5,7 @@ Three Dockerfiles share one pinned Rust toolchain (`1.100.0`) and the committed 
 | Dockerfile | Base | Use |
 |------------|------|-----|
 | `Dockerfile` | `rust:1.100.0-bookworm` → `debian:bookworm-slim` | Default CPU image (`quarrel` server with native mmap GGUF CPU runtime) used by `docker compose` and `make docker-build` |
-| `Dockerfile.cuda` | `nvidia/cuda:12.8.1-devel-ubuntu22.04` → `nvidia/cuda:12.8.1-runtime-ubuntu22.04` | CUDA-enabled image (`quarrel` server and `quarrel-generate` both compiled with `--features cuda`) |
+| `Dockerfile.cuda` | `nvidia/cuda:12.8.1-devel-ubuntu22.04` → `nvidia/cuda:12.8.1-base-ubuntu22.04` (+ `cuda-nvrtc`) | Minimal CUDA-enabled image (`quarrel` server and `quarrel-generate` both compiled with `--features cuda`) |
 | `Dockerfile.distroless` | `rust:1.100.0-bookworm` → `gcr.io/distroless/cc-debian12:nonroot` | Minimal CPU runtime with no shell or package manager |
 
 ## Published release images
