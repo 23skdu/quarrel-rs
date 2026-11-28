@@ -11,8 +11,9 @@
 > performance, coherence, and Gemma 3 GPU parity gates verified, Phase 11 multimodal/embedding
 > planes landed, and Phase 12 Longbow zero-copy streaming landed. CPU and CUDA LoRA hot-swap, the
 > backend element-size audit, accuracy/fuzz-coverage gate wrappers and the platform CI matrix have
-> landed. Go oracle parity (P1-03), Metal backend/LoRA (P6-03/P3-09), mutation testing (P8-02), and
-> v1.0 release follow-ons stay open until their acceptance criteria pass.
+> landed. Go oracle parity (P1-03), Metal backend/LoRA (P6-03/P3-09), mutation testing (P8-02),
+> v1.0 release follow-ons (P9-01), and the **Phase 13** codebase gap-closure plan (`GAP-01`–`GAP-09`,
+> `P13-01`–`P13-08`) stay open until their acceptance criteria pass.
 > **Goal:** a clean-room Rust rewrite of [`23skdu/longbow-quarrel`](https://github.com/23skdu/longbow-quarrel)
 > that preserves its memory-efficient inference semantics while adding two first-class client planes:
 > an **Arrow Flight (gRPC) zero-copy vector plane for Agents**, and an **OpenAI-compatible HTTP API
@@ -511,6 +512,90 @@ with no payload copy and returned with recall@10 ≥ 0.95 against the brute-forc
 prompt through the multimodal chat path returns text identical to the text-only path when no media
 is attached; `make longbow-integration` is green on a machine with Longbow available and skips
 gracefully otherwise.
+
+### Phase 13 — Codebase gap analysis & production wiring
+
+Audit performed against §1.1 goals (`G1`–`G7`), §1.3 v1.0 DoD, §2 architecture, Phases 0–12
+acceptance criteria, §6 testing strategy, §7 metrics contract, and `docs/gates.md`.
+
+#### Gap analysis matrix
+
+| Gap | Priority | Area | Verified codebase finding | Remediation |
+|-----|----------|------|---------------------------|-------------|
+| **GAP-01** | P0 | Arrow Flight & Longbow server wiring | `quarrel-server` has no `quarrel-flight` dependency and never mounts a gRPC Flight listener (`QuarrelFlightService` only runs via library/example, defaults to `ReferenceBackend`, and handles `/quarrel/v1/generate` + `/quarrel/v1/embed` without `/quarrel/v1/kv/blocks`); `--longbow-endpoint` / `--longbow-meta-endpoint` are parsed in `crates/quarrel-server/src/config.rs` without wiring `quarrel-flight::longbow` auto-export; `quarrel_build_info{arrow_schema="pending"}` is hardcoded (`crates/quarrel-server/src/metrics.rs:118`). | `P13-02` |
+| **GAP-02** | P0 | Prometheus metrics & telemetry coverage (§7) | `crates/quarrel-server/src/metrics.rs` declares 27 `ALL_METRICS` constants, but only 5 (`quarrel_build_info`, `quarrel_requests_total`, `quarrel_request_duration_seconds`, `quarrel_process_resident_bytes`, `quarrel_engine_errors_total`) are emitted at runtime; the other 22 inference, TTFT, decode tok/s, model load, GPU/CPU layer offload, KV cache, speculative, sampling, Flight, SSE, and health metrics are never recorded; `quarrel_build_info` omits the `commit` label; `rss_bytes()` reads Linux `/proc/self/statm` only (`0.0` on macOS). | `P13-01` |
+| **GAP-03** | P0 | CUDA container build & docs/gate drift | `Dockerfile.cuda` builds `quarrel-server` without `--features cuda` (only `quarrel-generate` gets `--features cuda`); `openapi.rs`, `api/openapi.json`, `api.rs`, `docs/runtime.md`, `docs/containers.md`, `docs/architecture.md`, and `docs/gates.md` still describe `quarrel-server` as `ReferenceBackend`-only or `P6-01/P6-02` as open; `Makefile` lacks `allocation-gate` and `leak-gate` targets cited by `docs/gates.md` and `docs/performance.md`; `helm/quarrel/tests/` (`helm unittest` golden tests) does not exist. | `P13-03` |
+| **GAP-04** | P1 | Live runtime wiring for `quarrel-engine` primitives | `quarrel-engine` continuous batching (`scheduler.rs`, `batch.rs`), paged KV (`kv.rs`), speculative decoding (`speculative.rs`), grammar PDA (`grammar.rs`), and NaN/flat-logit audit (`health.rs`) are exercised against `ReferenceBackend`; live GGUF serving in `crates/quarrel-api/src/native.rs` runs one request at a time per model worker with flat KV buffers, and tool-call grammar constraints do not mask real GGUF logits. | `P13-04` |
+| **GAP-05** | P1 | `quarrel-runtime` architectures, chat templates, quants & long-context KV | `crates/quarrel-runtime/src/model.rs` `Architecture` executes only `Llama` (Llama/SmolLM2) and `Gemma3` (`qwen2`, `qwen35` hybrid SSM, `mistral`, `gemma4`, `phi3`, `granite` are metadata-only in `quarrel-engine::architecture`); `Tokenizer::encode_chat` hardcodes ChatML/Gemma 3 instead of running GGUF `tokenizer.chat_template` via `quarrel-core::chat_template`; CUDA native kernels cover `F32/F16/Q4_K/Q5_0/Q8_0/Q4_0/Q6_K` while `Q5_K`/`Q3_K`/`Q2_K`/`BF16` dequantize on CPU to FP16; `GpuForwardPass` caps `DEFAULT_GPU_MAX_SEQ = 4096` with flat buffers instead of ring-buffer sliding-window KV (100k-token constant-VRAM target); `quarrel-simd::turboquant` is scalar-only and not wired into live KV compression. | `P13-05` |
+| **GAP-06** | P1 | Real GGUF embeddings, multimodal weights & `/v1/rerank` | `/v1/embeddings` and `/api/embed` run `quarrel-api::embeddings::TextEmbedder` (deterministic token-hash projection) rather than GGUF hidden-state pooling; `VisionTower` and `AudioEncoder` (`crates/quarrel-api/src/multimodal.rs`) emit deterministic linear projections as text summaries rather than executing real `mmproj` CLIP/SigLIP/audio weights; `/v1/rerank` (§2.3) and `quarrel-engine::vector` (§5) are absent. | `P13-06` |
+| **GAP-07** | P1 | Open v1.0 parity, hardware & verification gates | `P1-03` (`tests/oracle/{logits,tokens,kv_blocks}.json` unrecorded, `make oracle-gate` fails), `P6-03`/`P3-09` (no `crates/quarrel-backend-metal` crate or Metal LoRA), `P8-02` (`cargo mutants` not yet driven to zero surviving mutants), `P9-01` (no `docs/parity.md` required by `docs/gates.md`, no automated `cosign` image signing/SBOM release workflow), no automated G5 4B Q8_0 `< 20 MB` RSS gate, no `loom` concurrency tests for the scheduler, and `make coverage-floors` excludes `quarrel-runtime`, `quarrel-flight`, and `quarrel-backend-cuda`. | `P13-08` |
+| **GAP-08** | P2 | Workspace layout drift vs §2.1 | §2.1 / §5 specify a single `quarrel-cli` (`serve`, `generate`, `quantize`, `bench`) and a `quarrel-observability` crate; binaries are currently split across `quarrel-server`, `quarrel-quantize` (`quarrel-gguf`), and `quarrel-generate`/`quarrel-tokens` (`quarrel-runtime`), with observability in `quarrel-server`. | `P13-07` |
+| **GAP-09** | P2 | `unsafe` confinement audit (Goal G7) | Goal G7 limits `unsafe` to `quarrel-simd` and FFI shims; production `unsafe` also appears in `crates/quarrel-gguf/src/matvec.rs` (9 blocks), `crates/quarrel-gguf/src/file.rs` (1 mmap), `crates/quarrel-api/src/native.rs` (1), and `crates/quarrel-server/src/metrics.rs` (5), without a `make geiger` gate in `Makefile`. | `P13-08` |
+
+#### Remediation steps
+
+- [ ] **P13-01** Wire all 22 unemitted §7 Prometheus metrics and fix build/RSS telemetry (`GAP-02`):
+      emit `quarrel_inference_tokens_total`, `quarrel_inference_duration_seconds`,
+      `quarrel_time_to_first_token_seconds`, `quarrel_decode_tokens_per_second`,
+      `quarrel_model_load_duration_seconds`, `quarrel_model_weights_bytes`,
+      `quarrel_gpu_layers_active`, `quarrel_cpu_layers_active`, `quarrel_layer_offload_*`,
+      `quarrel_kv_cache_*`, `quarrel_speculative_tokens_total`, `quarrel_sampling_rejections_total`,
+      `quarrel_flight_*`, `quarrel_sse_streams_active`, and `quarrel_health_checks_total`; add the
+      `commit` label and real Flight `arrow_schema` hash to `quarrel_build_info`; add macOS
+      `mach_task_basic_info` RSS support; extend `make metrics-check` to assert every §7 metric is
+      recorded by live instrumentation, not only declared as a constant.
+- [ ] **P13-02** Mount Arrow Flight in `quarrel-server` and back it with `quarrel-runtime` (`GAP-01`):
+      add `--flight-listen` (`QUARREL_FLIGHT_LISTEN`, default `0.0.0.0:9090`) to `quarrel-server`,
+      serve `QuarrelFlightService` alongside axum sharing the native GGUF/CUDA runtime pool, add
+      `/quarrel/v1/kv/blocks` Flight support matching `kv_blocks_schema`, wire `--longbow-endpoint` /
+      `--longbow-meta-endpoint` into live embedding export via `quarrel-flight::longbow`, and expose
+      Flight port + probes in Docker/Compose/Helm.
+- [ ] **P13-03** Fix `Dockerfile.cuda`, reconcile stale docs/OpenAPI, and add missing gate targets
+      (`GAP-03`): build `quarrel-server --features cuda` in `Dockerfile.cuda` and verify NVRTC
+      runtime availability in the CUDA image; update `openapi.rs`, `api/openapi.json`, `api.rs`,
+      `docs/runtime.md`, `docs/containers.md`, `docs/architecture.md`, and `docs/gates.md` to
+      reflect native GGUF + CUDA serving; add `make allocation-gate` and `make leak-gate` targets to
+      `Makefile`; add `helm/quarrel/tests/` `helm unittest` golden template tests.
+- [ ] **P13-04** Wire `quarrel-engine` scheduling, grammar PDA, speculative decoding, and health
+      auditing into live `quarrel-runtime` serving (`GAP-04`): bridge `quarrel-engine` continuous
+      batching (`scheduler` + paged `kv`) onto `quarrel-runtime` so concurrent HTTP/Flight requests
+      batch prefill/decode steps; apply `quarrel-engine::grammar` PDA token masks directly to real
+      GGUF logits for tool calling and `response_format`; wire draft-model speculative decoding and
+      `quarrel-engine::health` NaN/flat-logit checks into live serving metrics.
+- [ ] **P13-05** Expand `quarrel-runtime` model architectures, GGUF Jinja2 chat templates, CUDA
+      quant kernels, and long-context KV (`GAP-05`): drive `Tokenizer::encode_chat` from GGUF
+      `tokenizer.chat_template` via `quarrel-core::chat_template` with fallback presets; add
+      executable forward passes for `qwen2`, `qwen35` (hybrid SSM + full attention), `mistral`,
+      `phi3`, `granite`, and `gemma4`; add native CUDA kernels for `Q5_K`, `Q3_K`, `Q2_K`, and
+      `BF16`; replace flat sliding-window KV buffers with ring-buffer eviction for constant VRAM at
+      100k+ tokens; accelerate `quarrel-simd::turboquant` with SIMD/CUDA and wire optional KV
+      compression.
+- [ ] **P13-06** Real GGUF embedding models, multimodal weight execution, and optional rerank
+      (`GAP-06`): route `/v1/embeddings`, `/api/embed`, and Flight `/quarrel/v1/embed` through real
+      GGUF transformer hidden-state pooling + L2 normalisation + Matryoshka truncation when a GGUF
+      embedding model is loaded; load real GGUF `mmproj` CLIP/SigLIP vision and audio adapter
+      weights to inject continuous embeddings into `quarrel-runtime`; add optional `/v1/rerank`
+      backed by `quarrel-engine::vector` or cross-encoder scoring.
+- [ ] **P13-07** Consolidate unified `quarrel-cli` and reconcile crate map (`GAP-08`): unify
+      `serve`, `generate`, `tokens`, `quantize`, and `bench` under a single `quarrel` CLI binary
+      (`crates/quarrel-cli`) and either extract `crates/quarrel-observability` or explicitly update
+      §2.1 / §5 to match the final workspace layout.
+- [ ] **P13-08** Close remaining v1.0 quality, platform, and release gates (`GAP-07`, `GAP-09`):
+      capture real Go oracle fixtures for `P1-03` (`make oracle-gate` green); implement
+      `crates/quarrel-backend-metal` + Metal LoRA (`P6-03`, `P3-09`); drive `cargo mutants` to zero
+      surviving mutants on `quarrel-core`, `quarrel-simd`, and `quarrel-engine::sampler` (`P8-02`);
+      extend `make coverage-floors` to `quarrel-runtime`, `quarrel-flight`, and
+      `quarrel-backend-cuda`; add automated G5 4B Q8_0 `< 20 MB` RSS benchmark gate, `loom`
+      scheduler concurrency tests, and `make geiger` unsafe-confinement audit (eliminating or
+      justifying non-SIMD/FFI `unsafe` in `quarrel-gguf`, `quarrel-api`, and `quarrel-server`);
+      author `docs/parity.md`, add automated release SBOM + `cosign` signing workflow, and complete
+      `P9-01`.
+
+**Acceptance:** `GAP-01`–`GAP-03` are closed before declaring HTTP/Flight/CUDA production-ready;
+all 27 §7 metrics populate live Grafana panels during inference and Flight load; `make ci`,
+`make allocation-gate`, `make leak-gate`, `make coverage-floors`, `make oracle-gate`, and
+`make mutants` are all green; and `docs/parity.md` matches verified multi-architecture real-GGUF
+and Go-oracle runs.
 
 ---
 
