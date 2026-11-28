@@ -8,7 +8,9 @@
 
 #![deny(missing_docs)]
 
-use cudarc::driver::{CudaContext, CudaFunction, DriverError, LaunchConfig, PushKernelArg};
+use cudarc::driver::{
+    CudaContext, CudaFunction, CudaStream, DriverError, LaunchConfig, PushKernelArg,
+};
 use cudarc::nvrtc::compile_ptx;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,6 +18,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use thiserror::Error;
 
 pub use cudarc::driver::CudaSlice;
+
+/// Maximum micro-batch size supported by the register-tiled prefill `matmul_*`
+/// kernels (8 scalar register accumulators with zero local-memory spilling).
+pub const MAX_PREFILL_BATCH: usize = 8;
 
 /// Errors reported by the CUDA backend.
 #[derive(Clone, Debug, PartialEq, Error)]
@@ -111,44 +117,26 @@ impl LayerOffloadPlan {
     }
 }
 
-/// Shared CUDA device helper for IEEE-754 binary16 → binary32 conversion.
+/// Shared CUDA device helper for IEEE-754 binary16 → binary32 conversion
+/// using the single-cycle hardware PTX `cvt.f32.f16` instruction.
 const F16_TO_F32_DEVICE_FN: &str = r#"
-__device__ float f16_to_f32(unsigned short h) {
-    unsigned int sign = (h & 0x8000) << 16;
-    int exp = (h >> 10) & 0x1f;
-    unsigned int mant = h & 0x3ff;
-    unsigned int f;
-    if (exp == 0) {
-        if (mant == 0) {
-            f = sign;
-        } else {
-            exp = 1;
-            while ((mant & 0x400) == 0) {
-                mant <<= 1;
-                exp--;
-            }
-            mant &= 0x3ff;
-            f = sign | ((exp + 127 - 15) << 23) | (mant << 13);
-        }
-    } else if (exp == 31) {
-        f = sign | 0x7f800000 | (mant << 13);
-    } else {
-        f = sign | ((exp + 127 - 15) << 23) | (mant << 13);
-    }
+__device__ __forceinline__ float f16_to_f32(unsigned short h) {
     float r;
-    memcpy(&r, &f, sizeof(r));
+    asm("cvt.f32.f16 %0, %1;" : "=f"(r) : "h"(h));
     return r;
 }
 "#;
 
 /// A handle to a single CUDA device.
 ///
-/// Cloning a handle shares the underlying context, PTX module/function cache,
-/// and VRAM accounting, so a `GpuForwardPass` and an `InferenceSession` can
-/// cheaply fork from one another without recompiling kernels.
+/// Cloning a handle shares the underlying context, default stream, PTX
+/// module/function cache, and VRAM accounting, so a `GpuForwardPass` and an
+/// `InferenceSession` can cheaply fork from one another without recompiling
+/// kernels.
 #[derive(Clone)]
 pub struct CudaDeviceHandle {
     ctx: Arc<CudaContext>,
+    stream: Arc<CudaStream>,
     modules: Arc<Mutex<HashMap<String, Arc<cudarc::driver::CudaModule>>>>,
     functions: Arc<Mutex<HashMap<&'static str, CudaFunction>>>,
     compiles: Arc<AtomicU64>,
@@ -160,8 +148,10 @@ impl CudaDeviceHandle {
     /// Initialise device 0 with no artificial VRAM ceiling.
     pub fn new() -> Result<Self, CudaError> {
         let ctx = CudaContext::new(0).map_err(CudaError::from)?;
+        let stream = ctx.default_stream();
         Ok(Self {
             ctx,
+            stream,
             modules: Arc::new(Mutex::new(HashMap::new())),
             functions: Arc::new(Mutex::new(HashMap::new())),
             compiles: Arc::new(AtomicU64::new(0)),
@@ -187,6 +177,7 @@ impl CudaDeviceHandle {
     pub fn with_budget(&self, budget_bytes: Option<u64>) -> Self {
         Self {
             ctx: self.ctx.clone(),
+            stream: self.stream.clone(),
             modules: self.modules.clone(),
             functions: self.functions.clone(),
             compiles: self.compiles.clone(),
@@ -347,6 +338,21 @@ impl CudaDeviceHandle {
         }
     }
 
+    /// Copy host `f32` data into the leading prefix `dst[..src.len()]` without allocating.
+    pub fn copy_htod_prefix(&self, src: &[f32], dst: &mut CudaSlice<f32>) -> Result<(), CudaError> {
+        if src.is_empty() || src.len() > dst.len() {
+            return Err(CudaError::InvalidInput(format!(
+                "copy_htod_prefix length mismatch: src={}, dst={}",
+                src.len(),
+                dst.len()
+            )));
+        }
+        let mut view = dst.slice_mut(0..src.len());
+        self.stream
+            .memcpy_htod(src, &mut view)
+            .map_err(CudaError::from)
+    }
+
     /// Copy host `f32` data into an existing device buffer without allocating.
     pub fn copy_htod_into(&self, src: &[f32], dst: &mut CudaSlice<f32>) -> Result<(), CudaError> {
         if src.len() != dst.len() {
@@ -356,10 +362,7 @@ impl CudaDeviceHandle {
                 dst.len()
             )));
         }
-        self.ctx
-            .default_stream()
-            .memcpy_htod(src, dst)
-            .map_err(CudaError::from)
+        self.stream.memcpy_htod(src, dst).map_err(CudaError::from)
     }
 
     /// Download device memory to a host vector.
@@ -630,29 +633,53 @@ extern "C" __global__ void matvec_q4k_w(const unsigned char* __restrict__ w, con
     float acc = 0.0f;
     for (long long b = b_start; b <= b_end; b++) {
         const unsigned char* block = w + b * 144;
-        unsigned short dh = (unsigned short)block[0] | ((unsigned short)block[1] << 8);
-        unsigned short dmh = (unsigned short)block[2] | ((unsigned short)block[3] << 8);
-        float d = f16_to_f32(dh);
-        float dmin = f16_to_f32(dmh);
+        float d = 0.0f, dmin = 0.0f;
+        if (lane == 0) {
+            unsigned short dh = (unsigned short)block[0] | ((unsigned short)block[1] << 8);
+            unsigned short dmh = (unsigned short)block[2] | ((unsigned short)block[3] << 8);
+            d = f16_to_f32(dh);
+            dmin = f16_to_f32(dmh);
+        }
+        d = __shfl_sync(0xffffffffu, d, 0);
+        dmin = __shfl_sync(0xffffffffu, dmin, 0);
         const unsigned char* packed = block + 4;
         const unsigned char* qs = block + 16;
         long long block_base = b << 8;
         int n_begin = (row_start > block_base) ? (int)(row_start - block_base) : 0;
         int n_end = (row_end < block_base + 256) ? (int)(row_end - block_base) : 256;
-        for (int n = n_begin + lane; n < n_end; n += 32) {
-            int gi = n >> 5;
-            unsigned char sc, m;
-            if (gi < 4) {
-                sc = packed[gi] & 0x3f;
-                m = packed[gi + 4] & 0x3f;
-            } else {
-                sc = (packed[gi + 4] & 0x0f) | ((packed[gi - 4] >> 6) << 4);
-                m = (packed[gi + 4] >> 4) | ((packed[gi] >> 6) << 4);
+        if (n_begin == 0 && n_end == 256) {
+            const float* xb = x + (int)(block_base - row_start);
+            #pragma unroll
+            for (int gi = 0; gi < 8; gi++) {
+                unsigned char sc, m;
+                if (gi < 4) {
+                    sc = packed[gi] & 0x3f;
+                    m = packed[gi + 4] & 0x3f;
+                } else {
+                    sc = (packed[gi + 4] & 0x0f) | ((packed[gi - 4] >> 6) << 4);
+                    m = (packed[gi + 4] >> 4) | ((packed[gi] >> 6) << 4);
+                }
+                unsigned char byte = qs[32 * (gi >> 1) + lane];
+                int q = ((gi & 1) == 0) ? (byte & 0x0f) : (byte >> 4);
+                float wval = d * (float)sc * (float)q - dmin * (float)m;
+                acc += wval * xb[(gi << 5) + lane];
             }
-            unsigned char byte = qs[32 * (n >> 6) + (n & 31)];
-            int q = ((n & 63) < 32) ? (byte & 0x0f) : (byte >> 4);
-            float wval = d * (float)sc * (float)q - dmin * (float)m;
-            acc += wval * x[(int)(block_base + n - row_start)];
+        } else {
+            for (int n = n_begin + lane; n < n_end; n += 32) {
+                int gi = n >> 5;
+                unsigned char sc, m;
+                if (gi < 4) {
+                    sc = packed[gi] & 0x3f;
+                    m = packed[gi + 4] & 0x3f;
+                } else {
+                    sc = (packed[gi + 4] & 0x0f) | ((packed[gi - 4] >> 6) << 4);
+                    m = (packed[gi + 4] >> 4) | ((packed[gi] >> 6) << 4);
+                }
+                unsigned char byte = qs[32 * (n >> 6) + (n & 31)];
+                int q = ((n & 63) < 32) ? (byte & 0x0f) : (byte >> 4);
+                float wval = d * (float)sc * (float)q - dmin * (float)m;
+                acc += wval * x[(int)(block_base + n - row_start)];
+            }
         }
     }
     for (int off = 16; off > 0; off >>= 1) {
@@ -663,7 +690,7 @@ extern "C" __global__ void matvec_q4k_w(const unsigned char* __restrict__ w, con
 "#
             )
         })?;
-        let stream = self.ctx.default_stream();
+        let stream = &self.stream;
         let cfg = warp4_launch_cfg(rows);
         let mut launch = stream.launch_builder(&f);
         launch.arg(w);
@@ -730,19 +757,34 @@ extern "C" __global__ void matvec_q5_0_w(const unsigned char* __restrict__ w, co
     if ((cols & 31) == 0) {
         long long b_base = row_start >> 5;
         int nb = cols >> 5;
-        for (int b = 0; b < nb; b++) {
+        int blk_lane = lane >> 2;
+        int sub = lane & 3;
+        int k = sub << 2;
+        for (int b = blk_lane; b < nb; b += 8) {
             const unsigned char* block = w + (b_base + b) * 22;
-            unsigned short dh = (unsigned short)block[0] | ((unsigned short)block[1] << 8);
-            float d = f16_to_f32(dh);
-            unsigned int qh = (unsigned int)block[2]
-                | ((unsigned int)block[3] << 8)
-                | ((unsigned int)block[4] << 16)
-                | ((unsigned int)block[5] << 24);
-            const unsigned char* qs = block + 6;
-            int low_nib = (lane < 16) ? (qs[lane] & 0x0f) : (qs[lane - 16] >> 4);
-            int hi_bit = (int)(((qh >> lane) & 1u) << 4);
-            int q = (low_nib | hi_bit) - 16;
-            acc += (d * (float)q) * x[(b << 5) + lane];
+            const unsigned short* h16 = (const unsigned short*)block;
+            float d = f16_to_f32(h16[0]);
+            unsigned int qh = (unsigned int)h16[1] | ((unsigned int)h16[2] << 16);
+            const unsigned char* qs = block + 6 + k;
+            unsigned char c0 = qs[0];
+            unsigned char c1 = qs[1];
+            unsigned char c2 = qs[2];
+            unsigned char c3 = qs[3];
+            const float* xb = x + (b << 5) + k;
+            float4 xlo = *(const float4*)xb;
+            float4 xhi = *(const float4*)(xb + 16);
+            unsigned int qh_lo = qh >> k;
+            unsigned int qh_hi = qh >> (16 + k);
+            float sum =
+                (float)(((int)(c0 & 0x0f) | (int)((qh_lo & 1u) << 4)) - 16) * xlo.x +
+                (float)(((int)(c1 & 0x0f) | (int)(((qh_lo >> 1) & 1u) << 4)) - 16) * xlo.y +
+                (float)(((int)(c2 & 0x0f) | (int)(((qh_lo >> 2) & 1u) << 4)) - 16) * xlo.z +
+                (float)(((int)(c3 & 0x0f) | (int)(((qh_lo >> 3) & 1u) << 4)) - 16) * xlo.w +
+                (float)(((int)(c0 >> 4) | (int)((qh_hi & 1u) << 4)) - 16) * xhi.x +
+                (float)(((int)(c1 >> 4) | (int)(((qh_hi >> 1) & 1u) << 4)) - 16) * xhi.y +
+                (float)(((int)(c2 >> 4) | (int)(((qh_hi >> 2) & 1u) << 4)) - 16) * xhi.z +
+                (float)(((int)(c3 >> 4) | (int)(((qh_hi >> 3) & 1u) << 4)) - 16) * xhi.w;
+            acc += d * sum;
         }
     } else {
         long long row_end = row_start + (long long)cols;
@@ -750,12 +792,9 @@ extern "C" __global__ void matvec_q5_0_w(const unsigned char* __restrict__ w, co
         long long b_end = (row_end - 1) >> 5;
         for (long long b = b_start; b <= b_end; b++) {
             const unsigned char* block = w + b * 22;
-            unsigned short dh = (unsigned short)block[0] | ((unsigned short)block[1] << 8);
-            float d = f16_to_f32(dh);
-            unsigned int qh = (unsigned int)block[2]
-                | ((unsigned int)block[3] << 8)
-                | ((unsigned int)block[4] << 16)
-                | ((unsigned int)block[5] << 24);
+            const unsigned short* h16 = (const unsigned short*)block;
+            float d = f16_to_f32(h16[0]);
+            unsigned int qh = (unsigned int)h16[1] | ((unsigned int)h16[2] << 16);
             const unsigned char* qs = block + 6;
             long long block_base = b << 5;
             int n_begin = (row_start > block_base) ? (int)(row_start - block_base) : 0;
@@ -777,7 +816,7 @@ extern "C" __global__ void matvec_q5_0_w(const unsigned char* __restrict__ w, co
 "#
             )
         })?;
-        let stream = self.ctx.default_stream();
+        let stream = &self.stream;
         let cfg = warp4_launch_cfg(rows);
         let mut launch = stream.launch_builder(&f);
         launch.arg(w);
@@ -839,12 +878,22 @@ extern "C" __global__ void matvec_q8_0_w(const unsigned char* __restrict__ w, co
     if ((cols & 31) == 0) {
         long long b_base = row_start >> 5;
         int nb = cols >> 5;
-        for (int b = 0; b < nb; b++) {
+        int blk_lane = lane >> 2;
+        int sub = lane & 3;
+        int k = sub << 3;
+        for (int b = blk_lane; b < nb; b += 8) {
             const unsigned char* block = w + (b_base + b) * 34;
-            unsigned short dh = (unsigned short)block[0] | ((unsigned short)block[1] << 8);
-            float d = f16_to_f32(dh);
-            signed char q = ((const signed char*)(block + 2))[lane];
-            acc += (d * (float)q) * x[(b << 5) + lane];
+            float d = f16_to_f32(*(const unsigned short*)block);
+            const signed char* qs = (const signed char*)(block + 2 + k);
+            const float* xb = x + (b << 5) + k;
+            float4 x0 = *(const float4*)xb;
+            float4 x1 = *(const float4*)(xb + 4);
+            float sum =
+                (float)qs[0] * x0.x + (float)qs[1] * x0.y +
+                (float)qs[2] * x0.z + (float)qs[3] * x0.w +
+                (float)qs[4] * x1.x + (float)qs[5] * x1.y +
+                (float)qs[6] * x1.z + (float)qs[7] * x1.w;
+            acc += d * sum;
         }
     } else {
         long long row_end = row_start + (long long)cols;
@@ -852,8 +901,7 @@ extern "C" __global__ void matvec_q8_0_w(const unsigned char* __restrict__ w, co
         long long b_end = (row_end - 1) >> 5;
         for (long long b = b_start; b <= b_end; b++) {
             const unsigned char* block = w + b * 34;
-            unsigned short dh = (unsigned short)block[0] | ((unsigned short)block[1] << 8);
-            float d = f16_to_f32(dh);
+            float d = f16_to_f32(*(const unsigned short*)block);
             const signed char* qs = (const signed char*)(block + 2);
             long long block_base = b << 5;
             int n_begin = (row_start > block_base) ? (int)(row_start - block_base) : 0;
@@ -872,7 +920,7 @@ extern "C" __global__ void matvec_q8_0_w(const unsigned char* __restrict__ w, co
 "#
             )
         })?;
-        let stream = self.ctx.default_stream();
+        let stream = &self.stream;
         let cfg = warp4_launch_cfg(rows);
         let mut launch = stream.launch_builder(&f);
         launch.arg(w);
@@ -1036,8 +1084,12 @@ extern "C" __global__ void matvec_q6k_w(const unsigned char* __restrict__ w, con
         const unsigned char* ql = block;
         const unsigned char* qh = block + 128;
         const signed char* sc = (const signed char*)(block + 192);
-        unsigned short dh = (unsigned short)block[208] | ((unsigned short)block[209] << 8);
-        float d = f16_to_f32(dh);
+        float d = 0.0f;
+        if (lane == 0) {
+            unsigned short dh = (unsigned short)block[208] | ((unsigned short)block[209] << 8);
+            d = f16_to_f32(dh);
+        }
+        d = __shfl_sync(0xffffffffu, d, 0);
         long long block_base = b << 8;
         int n_begin = (row_start > block_base) ? (int)(row_start - block_base) : 0;
         int n_end = (row_end < block_base + 256) ? (int)(row_end - block_base) : 256;
@@ -1067,7 +1119,7 @@ extern "C" __global__ void matvec_q6k_w(const unsigned char* __restrict__ w, con
 "#
             )
         })?;
-        let stream = self.ctx.default_stream();
+        let stream = &self.stream;
         let cfg = warp4_launch_cfg(rows);
         let mut launch = stream.launch_builder(&f);
         launch.arg(w);
@@ -1977,6 +2029,1340 @@ extern "C" __global__ void argmax_stage2(float* __restrict__ vals, unsigned int*
         Ok(best_i[0])
     }
 
+    /// Batched F32 matmul for prefill (`1 <= batch <= MAX_PREFILL_BATCH`):
+    /// `out[t] = W @ x[t]` for `t in 0..batch`, reading `W` from VRAM once.
+    pub fn matmul_f32_dev_into(
+        &self,
+        w: &CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        batch: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), CudaError> {
+        let total = checked_matvec_elems(rows, cols)?;
+        validate_batch_io("matmul_f32", batch, rows, cols, x.len(), out.len())?;
+        if w.len() != total {
+            return Err(CudaError::InvalidInput(format!(
+                "matmul_f32 weight length {} != {total}",
+                w.len()
+            )));
+        }
+        let f = self.load_fn_cached("mm_f32_w8", "mm_f32_w8", || {
+            r#"
+extern "C" __global__ void mm_f32_w8(const float* __restrict__ w, const float* __restrict__ x, float* __restrict__ out, int batch, int rows, int cols) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int i = blockIdx.x * 4 + warp_id;
+    if (i >= rows) return;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    long long base = (long long)i * (long long)cols;
+    for (int j = lane; j < cols; j += 32) {
+        float wv = w[base + j];
+        a0 += wv * x[j];
+        if (batch > 1) a1 += wv * x[cols + j];
+        if (batch > 2) a2 += wv * x[2 * cols + j];
+        if (batch > 3) a3 += wv * x[3 * cols + j];
+        if (batch > 4) a4 += wv * x[4 * cols + j];
+        if (batch > 5) a5 += wv * x[5 * cols + j];
+        if (batch > 6) a6 += wv * x[6 * cols + j];
+        if (batch > 7) a7 += wv * x[7 * cols + j];
+    }
+    #define REDUCE_WRITE(v, idx) do { \
+        if (batch > (idx)) { \
+            float r = (v); \
+            for (int off = 16; off > 0; off >>= 1) r += __shfl_down_sync(0xffffffffu, r, off); \
+            if (lane == 0) out[(idx) * rows + i] = r; \
+        } \
+    } while (0)
+    REDUCE_WRITE(a0, 0); REDUCE_WRITE(a1, 1); REDUCE_WRITE(a2, 2); REDUCE_WRITE(a3, 3);
+    REDUCE_WRITE(a4, 4); REDUCE_WRITE(a5, 5); REDUCE_WRITE(a6, 6); REDUCE_WRITE(a7, 7);
+    #undef REDUCE_WRITE
+}
+"#
+            .to_owned()
+        })?;
+        let cfg = warp4_launch_cfg(rows);
+        let mut launch = self.stream.launch_builder(&f);
+        launch.arg(w);
+        launch.arg(x);
+        launch.arg(out);
+        let b = batch as i32;
+        let r = rows as i32;
+        let c = cols as i32;
+        launch.arg(&b);
+        launch.arg(&r);
+        launch.arg(&c);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        Ok(())
+    }
+
+    /// Batched F16 matmul for prefill (`1 <= batch <= MAX_PREFILL_BATCH`).
+    pub fn matmul_f16_dev_into(
+        &self,
+        w: &CudaSlice<u16>,
+        x: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        batch: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), CudaError> {
+        let total = checked_matvec_elems(rows, cols)?;
+        validate_batch_io("matmul_f16", batch, rows, cols, x.len(), out.len())?;
+        if w.len() != total {
+            return Err(CudaError::InvalidInput(format!(
+                "matmul_f16 weight length {} != {total}",
+                w.len()
+            )));
+        }
+        let f = self.load_fn_cached("mm_f16_w", "mm_f16_w", || {
+            format!(
+                "{F16_TO_F32_DEVICE_FN}\n{}",
+                r#"
+extern "C" __global__ void mm_f16_w(const unsigned short* __restrict__ w, const float* __restrict__ x, float* __restrict__ out, int batch, int rows, int cols) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int i = blockIdx.x * 4 + warp_id;
+    if (i >= rows) return;
+    float acc[16];
+    #pragma unroll
+    for (int t = 0; t < 16; t++) acc[t] = 0.0f;
+    long long base = (long long)i * (long long)cols;
+    for (int j = lane; j < cols; j += 32) {
+        float wv = f16_to_f32(w[base + j]);
+        for (int t = 0; t < batch; t++) {
+            acc[t] += wv * x[t * cols + j];
+        }
+    }
+    for (int t = 0; t < batch; t++) {
+        float a = acc[t];
+        for (int off = 16; off > 0; off >>= 1) {
+            a += __shfl_down_sync(0xffffffffu, a, off);
+        }
+        if (lane == 0) out[t * rows + i] = a;
+    }
+}
+"#
+            )
+        })?;
+        let cfg = warp4_launch_cfg(rows);
+        let mut launch = self.stream.launch_builder(&f);
+        launch.arg(w);
+        launch.arg(x);
+        launch.arg(out);
+        let b = batch as i32;
+        let r = rows as i32;
+        let c = cols as i32;
+        launch.arg(&b);
+        launch.arg(&r);
+        launch.arg(&c);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        Ok(())
+    }
+
+    /// Batched Q4_K matmul for prefill (`1 <= batch <= MAX_PREFILL_BATCH`).
+    pub fn matmul_q4_k_dev_into(
+        &self,
+        w: &CudaSlice<u8>,
+        x: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        batch: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), CudaError> {
+        validate_quant_weight("matmul_q4_k", w.len(), rows, cols, 256, 144)?;
+        validate_batch_io("matmul_q4_k", batch, rows, cols, x.len(), out.len())?;
+        let f = self.load_fn_cached("mm_q4k_w8", "mm_q4k_w8", || {
+            format!(
+                "{F16_TO_F32_DEVICE_FN}\n{}",
+                r#"
+extern "C" __global__ void mm_q4k_w8(const unsigned char* __restrict__ w, const float* __restrict__ x, float* __restrict__ out, int batch, int rows, int cols) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int i = blockIdx.x * 4 + warp_id;
+    if (i >= rows) return;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    long long row_start = (long long)i * (long long)cols;
+    long long row_end = row_start + (long long)cols;
+    long long b_start = row_start >> 8;
+    long long b_end = (row_end - 1) >> 8;
+    for (long long b = b_start; b <= b_end; b++) {
+        const unsigned char* block = w + b * 144;
+        float d = 0.0f, dmin = 0.0f;
+        if (lane == 0) {
+            unsigned short dh = (unsigned short)block[0] | ((unsigned short)block[1] << 8);
+            unsigned short dmh = (unsigned short)block[2] | ((unsigned short)block[3] << 8);
+            d = f16_to_f32(dh);
+            dmin = f16_to_f32(dmh);
+        }
+        d = __shfl_sync(0xffffffffu, d, 0);
+        dmin = __shfl_sync(0xffffffffu, dmin, 0);
+        const unsigned char* packed = block + 4;
+        const unsigned char* qs = block + 16;
+        long long block_base = b << 8;
+        int n_begin = (row_start > block_base) ? (int)(row_start - block_base) : 0;
+        int n_end = (row_end < block_base + 256) ? (int)(row_end - block_base) : 256;
+        for (int n = n_begin + lane; n < n_end; n += 32) {
+            int gi = n >> 5;
+            unsigned char sc, m;
+            if (gi < 4) {
+                sc = packed[gi] & 0x3f;
+                m = packed[gi + 4] & 0x3f;
+            } else {
+                sc = (packed[gi + 4] & 0x0f) | ((packed[gi - 4] >> 6) << 4);
+                m = (packed[gi + 4] >> 4) | ((packed[gi] >> 6) << 4);
+            }
+            unsigned char byte = qs[32 * (n >> 6) + (n & 31)];
+            int q = ((n & 63) < 32) ? (byte & 0x0f) : (byte >> 4);
+            float wval = d * (float)sc * (float)q - dmin * (float)m;
+            int col = (int)(block_base + n - row_start);
+            a0 += wval * x[col];
+            if (batch > 1) a1 += wval * x[cols + col];
+            if (batch > 2) a2 += wval * x[2 * cols + col];
+            if (batch > 3) a3 += wval * x[3 * cols + col];
+            if (batch > 4) a4 += wval * x[4 * cols + col];
+            if (batch > 5) a5 += wval * x[5 * cols + col];
+            if (batch > 6) a6 += wval * x[6 * cols + col];
+            if (batch > 7) a7 += wval * x[7 * cols + col];
+        }
+    }
+    #define REDUCE_WRITE(v, idx) do { \
+        if (batch > (idx)) { \
+            float r = (v); \
+            for (int off = 16; off > 0; off >>= 1) r += __shfl_down_sync(0xffffffffu, r, off); \
+            if (lane == 0) out[(idx) * rows + i] = r; \
+        } \
+    } while (0)
+    REDUCE_WRITE(a0, 0); REDUCE_WRITE(a1, 1); REDUCE_WRITE(a2, 2); REDUCE_WRITE(a3, 3);
+    REDUCE_WRITE(a4, 4); REDUCE_WRITE(a5, 5); REDUCE_WRITE(a6, 6); REDUCE_WRITE(a7, 7);
+    #undef REDUCE_WRITE
+}
+"#
+            )
+        })?;
+        let cfg = warp4_launch_cfg(rows);
+        let mut launch = self.stream.launch_builder(&f);
+        launch.arg(w);
+        launch.arg(x);
+        launch.arg(out);
+        let b = batch as i32;
+        let r = rows as i32;
+        let c = cols as i32;
+        launch.arg(&b);
+        launch.arg(&r);
+        launch.arg(&c);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        Ok(())
+    }
+
+    /// Batched Q5_0 matmul for prefill (`1 <= batch <= MAX_PREFILL_BATCH`).
+    pub fn matmul_q5_0_dev_into(
+        &self,
+        w: &CudaSlice<u8>,
+        x: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        batch: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), CudaError> {
+        validate_quant_weight("matmul_q5_0", w.len(), rows, cols, 32, 22)?;
+        validate_batch_io("matmul_q5_0", batch, rows, cols, x.len(), out.len())?;
+        let f = self.load_fn_cached("mm_q5_0_w8", "mm_q5_0_w8", || {
+            format!(
+                "{F16_TO_F32_DEVICE_FN}\n{}",
+                r#"
+extern "C" __global__ void mm_q5_0_w8(const unsigned char* __restrict__ w, const float* __restrict__ x, float* __restrict__ out, int batch, int rows, int cols) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int i = blockIdx.x * 4 + warp_id;
+    if (i >= rows) return;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    long long row_start = (long long)i * (long long)cols;
+    if ((cols & 31) == 0) {
+        long long b_base = row_start >> 5;
+        int nb = cols >> 5;
+        int blk_lane = lane >> 2;
+        int sub = lane & 3;
+        int k = sub << 2;
+        for (int b = blk_lane; b < nb; b += 8) {
+            const unsigned char* block = w + (b_base + b) * 22;
+            const unsigned short* h16 = (const unsigned short*)block;
+            float d = f16_to_f32(h16[0]);
+            unsigned int qh = (unsigned int)h16[1] | ((unsigned int)h16[2] << 16);
+            const unsigned char* qs = block + 6 + k;
+            unsigned char c0 = qs[0];
+            unsigned char c1 = qs[1];
+            unsigned char c2 = qs[2];
+            unsigned char c3 = qs[3];
+            unsigned int qh_lo = qh >> k;
+            unsigned int qh_hi = qh >> (16 + k);
+            float w0 = d * (float)(((int)(c0 & 0x0f) | (int)((qh_lo & 1u) << 4)) - 16);
+            float w1 = d * (float)(((int)(c1 & 0x0f) | (int)(((qh_lo >> 1) & 1u) << 4)) - 16);
+            float w2 = d * (float)(((int)(c2 & 0x0f) | (int)(((qh_lo >> 2) & 1u) << 4)) - 16);
+            float w3 = d * (float)(((int)(c3 & 0x0f) | (int)(((qh_lo >> 3) & 1u) << 4)) - 16);
+            float w4 = d * (float)(((int)(c0 >> 4) | (int)((qh_hi & 1u) << 4)) - 16);
+            float w5 = d * (float)(((int)(c1 >> 4) | (int)(((qh_hi >> 1) & 1u) << 4)) - 16);
+            float w6 = d * (float)(((int)(c2 >> 4) | (int)(((qh_hi >> 2) & 1u) << 4)) - 16);
+            float w7 = d * (float)(((int)(c3 >> 4) | (int)(((qh_hi >> 3) & 1u) << 4)) - 16);
+            int col_lo = (b << 5) + k;
+            #define ACC_TOK(acc_var, idx) do { \
+                if (batch > (idx)) { \
+                    const float* xb = x + (idx) * cols + col_lo; \
+                    float4 xlo = *(const float4*)xb; \
+                    float4 xhi = *(const float4*)(xb + 16); \
+                    (acc_var) += w0 * xlo.x + w1 * xlo.y + w2 * xlo.z + w3 * xlo.w \
+                               + w4 * xhi.x + w5 * xhi.y + w6 * xhi.z + w7 * xhi.w; \
+                } \
+            } while (0)
+            ACC_TOK(a0, 0); ACC_TOK(a1, 1); ACC_TOK(a2, 2); ACC_TOK(a3, 3);
+            ACC_TOK(a4, 4); ACC_TOK(a5, 5); ACC_TOK(a6, 6); ACC_TOK(a7, 7);
+            #undef ACC_TOK
+        }
+    } else {
+        long long row_end = row_start + (long long)cols;
+        long long b_start = row_start >> 5;
+        long long b_end = (row_end - 1) >> 5;
+        for (long long b = b_start; b <= b_end; b++) {
+            const unsigned char* block = w + b * 22;
+            const unsigned short* h16 = (const unsigned short*)block;
+            float d = f16_to_f32(h16[0]);
+            unsigned int qh = (unsigned int)h16[1] | ((unsigned int)h16[2] << 16);
+            const unsigned char* qs = block + 6;
+            long long block_base = b << 5;
+            int n_begin = (row_start > block_base) ? (int)(row_start - block_base) : 0;
+            int n_end = (row_end < block_base + 32) ? (int)(row_end - block_base) : 32;
+            int j = n_begin + lane;
+            if (j < n_end) {
+                int low_nib = (j < 16) ? (qs[j] & 0x0f) : (qs[j - 16] >> 4);
+                int hi_bit = (int)(((qh >> j) & 1u) << 4);
+                float wval = d * (float)((low_nib | hi_bit) - 16);
+                int col = (int)(block_base + j - row_start);
+                a0 += wval * x[col];
+                if (batch > 1) a1 += wval * x[cols + col];
+                if (batch > 2) a2 += wval * x[2 * cols + col];
+                if (batch > 3) a3 += wval * x[3 * cols + col];
+                if (batch > 4) a4 += wval * x[4 * cols + col];
+                if (batch > 5) a5 += wval * x[5 * cols + col];
+                if (batch > 6) a6 += wval * x[6 * cols + col];
+                if (batch > 7) a7 += wval * x[7 * cols + col];
+            }
+        }
+    }
+    #define REDUCE_WRITE(v, idx) do { \
+        if (batch > (idx)) { \
+            float r = (v); \
+            for (int off = 16; off > 0; off >>= 1) r += __shfl_down_sync(0xffffffffu, r, off); \
+            if (lane == 0) out[(idx) * rows + i] = r; \
+        } \
+    } while (0)
+    REDUCE_WRITE(a0, 0); REDUCE_WRITE(a1, 1); REDUCE_WRITE(a2, 2); REDUCE_WRITE(a3, 3);
+    REDUCE_WRITE(a4, 4); REDUCE_WRITE(a5, 5); REDUCE_WRITE(a6, 6); REDUCE_WRITE(a7, 7);
+    #undef REDUCE_WRITE
+}
+"#
+            )
+        })?;
+        let cfg = warp4_launch_cfg(rows);
+        let mut launch = self.stream.launch_builder(&f);
+        launch.arg(w);
+        launch.arg(x);
+        launch.arg(out);
+        let b = batch as i32;
+        let r = rows as i32;
+        let c = cols as i32;
+        launch.arg(&b);
+        launch.arg(&r);
+        launch.arg(&c);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        Ok(())
+    }
+
+    /// Batched Q8_0 matmul for prefill (`1 <= batch <= MAX_PREFILL_BATCH`).
+    pub fn matmul_q8_0_dev_into(
+        &self,
+        w: &CudaSlice<u8>,
+        x: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        batch: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), CudaError> {
+        validate_quant_weight("matmul_q8_0", w.len(), rows, cols, 32, 34)?;
+        validate_batch_io("matmul_q8_0", batch, rows, cols, x.len(), out.len())?;
+        let f = self.load_fn_cached("mm_q8_0_w8", "mm_q8_0_w8", || {
+            format!(
+                "{F16_TO_F32_DEVICE_FN}\n{}",
+                r#"
+extern "C" __global__ void mm_q8_0_w8(const unsigned char* __restrict__ w, const float* __restrict__ x, float* __restrict__ out, int batch, int rows, int cols) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int i = blockIdx.x * 4 + warp_id;
+    if (i >= rows) return;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    long long row_start = (long long)i * (long long)cols;
+    if ((cols & 31) == 0) {
+        long long b_base = row_start >> 5;
+        int nb = cols >> 5;
+        int blk_lane = lane >> 2;
+        int sub = lane & 3;
+        int k = sub << 3;
+        for (int b = blk_lane; b < nb; b += 8) {
+            const unsigned char* block = w + (b_base + b) * 34;
+            float d = f16_to_f32(*(const unsigned short*)block);
+            const signed char* qs = (const signed char*)(block + 2 + k);
+            float w0 = d * (float)qs[0], w1 = d * (float)qs[1], w2 = d * (float)qs[2], w3 = d * (float)qs[3];
+            float w4 = d * (float)qs[4], w5 = d * (float)qs[5], w6 = d * (float)qs[6], w7 = d * (float)qs[7];
+            int col = (b << 5) + k;
+            #define ACC_TOK(acc_var, idx) do { \
+                if (batch > (idx)) { \
+                    const float* xb = x + (idx) * cols + col; \
+                    float4 x0 = *(const float4*)xb; \
+                    float4 x1 = *(const float4*)(xb + 4); \
+                    (acc_var) += w0 * x0.x + w1 * x0.y + w2 * x0.z + w3 * x0.w \
+                               + w4 * x1.x + w5 * x1.y + w6 * x1.z + w7 * x1.w; \
+                } \
+            } while (0)
+            ACC_TOK(a0, 0); ACC_TOK(a1, 1); ACC_TOK(a2, 2); ACC_TOK(a3, 3);
+            ACC_TOK(a4, 4); ACC_TOK(a5, 5); ACC_TOK(a6, 6); ACC_TOK(a7, 7);
+            #undef ACC_TOK
+        }
+    } else {
+        long long row_end = row_start + (long long)cols;
+        long long b_start = row_start >> 5;
+        long long b_end = (row_end - 1) >> 5;
+        for (long long b = b_start; b <= b_end; b++) {
+            const unsigned char* block = w + b * 34;
+            float d = f16_to_f32(*(const unsigned short*)block);
+            const signed char* qs = (const signed char*)(block + 2);
+            long long block_base = b << 5;
+            int n_begin = (row_start > block_base) ? (int)(row_start - block_base) : 0;
+            int n_end = (row_end < block_base + 32) ? (int)(row_end - block_base) : 32;
+            int j = n_begin + lane;
+            if (j < n_end) {
+                float wval = d * (float)qs[j];
+                int col = (int)(block_base + j - row_start);
+                a0 += wval * x[col];
+                if (batch > 1) a1 += wval * x[cols + col];
+                if (batch > 2) a2 += wval * x[2 * cols + col];
+                if (batch > 3) a3 += wval * x[3 * cols + col];
+                if (batch > 4) a4 += wval * x[4 * cols + col];
+                if (batch > 5) a5 += wval * x[5 * cols + col];
+                if (batch > 6) a6 += wval * x[6 * cols + col];
+                if (batch > 7) a7 += wval * x[7 * cols + col];
+            }
+        }
+    }
+    #define REDUCE_WRITE(v, idx) do { \
+        if (batch > (idx)) { \
+            float r = (v); \
+            for (int off = 16; off > 0; off >>= 1) r += __shfl_down_sync(0xffffffffu, r, off); \
+            if (lane == 0) out[(idx) * rows + i] = r; \
+        } \
+    } while (0)
+    REDUCE_WRITE(a0, 0); REDUCE_WRITE(a1, 1); REDUCE_WRITE(a2, 2); REDUCE_WRITE(a3, 3);
+    REDUCE_WRITE(a4, 4); REDUCE_WRITE(a5, 5); REDUCE_WRITE(a6, 6); REDUCE_WRITE(a7, 7);
+    #undef REDUCE_WRITE
+}
+"#
+            )
+        })?;
+        let cfg = warp4_launch_cfg(rows);
+        let mut launch = self.stream.launch_builder(&f);
+        launch.arg(w);
+        launch.arg(x);
+        launch.arg(out);
+        let b = batch as i32;
+        let r = rows as i32;
+        let c = cols as i32;
+        launch.arg(&b);
+        launch.arg(&r);
+        launch.arg(&c);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        Ok(())
+    }
+
+    /// Batched Q4_0 matmul for prefill (`1 <= batch <= MAX_PREFILL_BATCH`).
+    pub fn matmul_q4_0_dev_into(
+        &self,
+        w: &CudaSlice<u8>,
+        x: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        batch: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), CudaError> {
+        validate_quant_weight("matmul_q4_0", w.len(), rows, cols, 32, 18)?;
+        validate_batch_io("matmul_q4_0", batch, rows, cols, x.len(), out.len())?;
+        let f = self.load_fn_cached("mm_q4_0_w", "mm_q4_0_w", || {
+            format!(
+                "{F16_TO_F32_DEVICE_FN}\n{}",
+                r#"
+extern "C" __global__ void mm_q4_0_w(const unsigned char* __restrict__ w, const float* __restrict__ x, float* __restrict__ out, int batch, int rows, int cols) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int i = blockIdx.x * 4 + warp_id;
+    if (i >= rows) return;
+    float acc[16];
+    #pragma unroll
+    for (int t = 0; t < 16; t++) acc[t] = 0.0f;
+    long long row_start = (long long)i * (long long)cols;
+    long long row_end = row_start + (long long)cols;
+    long long b_start = row_start >> 5;
+    long long b_end = (row_end - 1) >> 5;
+    for (long long b = b_start; b <= b_end; b++) {
+        const unsigned char* block = w + b * 18;
+        float d = f16_to_f32(*(const unsigned short*)block);
+        const unsigned char* qs = block + 2;
+        long long block_base = b << 5;
+        int n_begin = (row_start > block_base) ? (int)(row_start - block_base) : 0;
+        int n_end = (row_end < block_base + 32) ? (int)(row_end - block_base) : 32;
+        int j = n_begin + lane;
+        if (j < n_end) {
+            int q = ((j & 1) == 0) ? (qs[j >> 1] & 0x0f) : (qs[j >> 1] >> 4);
+            float wval = d * (float)(q - 8);
+            int col = (int)(block_base + j - row_start);
+            for (int t = 0; t < batch; t++) {
+                acc[t] += wval * x[t * cols + col];
+            }
+        }
+    }
+    for (int t = 0; t < batch; t++) {
+        float a = acc[t];
+        for (int off = 16; off > 0; off >>= 1) {
+            a += __shfl_down_sync(0xffffffffu, a, off);
+        }
+        if (lane == 0) out[t * rows + i] = a;
+    }
+}
+"#
+            )
+        })?;
+        let cfg = warp4_launch_cfg(rows);
+        let mut launch = self.stream.launch_builder(&f);
+        launch.arg(w);
+        launch.arg(x);
+        launch.arg(out);
+        let b = batch as i32;
+        let r = rows as i32;
+        let c = cols as i32;
+        launch.arg(&b);
+        launch.arg(&r);
+        launch.arg(&c);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        Ok(())
+    }
+
+    /// Batched Q6_K matmul for prefill (`1 <= batch <= MAX_PREFILL_BATCH`).
+    pub fn matmul_q6_k_dev_into(
+        &self,
+        w: &CudaSlice<u8>,
+        x: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        batch: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), CudaError> {
+        validate_quant_weight("matmul_q6_k", w.len(), rows, cols, 256, 210)?;
+        validate_batch_io("matmul_q6_k", batch, rows, cols, x.len(), out.len())?;
+        let f = self.load_fn_cached("mm_q6k_w8", "mm_q6k_w8", || {
+            format!(
+                "{F16_TO_F32_DEVICE_FN}\n{}",
+                r#"
+extern "C" __global__ void mm_q6k_w8(const unsigned char* __restrict__ w, const float* __restrict__ x, float* __restrict__ out, int batch, int rows, int cols) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int i = blockIdx.x * 4 + warp_id;
+    if (i >= rows) return;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    long long row_start = (long long)i * (long long)cols;
+    long long row_end = row_start + (long long)cols;
+    long long b_start = row_start >> 8;
+    long long b_end = (row_end - 1) >> 8;
+    for (long long b = b_start; b <= b_end; b++) {
+        const unsigned char* block = w + b * 210;
+        const unsigned char* ql = block;
+        const unsigned char* qh = block + 128;
+        const signed char* sc = (const signed char*)(block + 192);
+        float d = 0.0f;
+        if (lane == 0) {
+            unsigned short dh = (unsigned short)block[208] | ((unsigned short)block[209] << 8);
+            d = f16_to_f32(dh);
+        }
+        d = __shfl_sync(0xffffffffu, d, 0);
+        long long block_base = b << 8;
+        int n_begin = (row_start > block_base) ? (int)(row_start - block_base) : 0;
+        int n_end = (row_end < block_base + 256) ? (int)(row_end - block_base) : 256;
+        for (int n = n_begin + lane; n < n_end; n += 32) {
+            int half = n >> 7;
+            int q_lane = (n & 127) >> 5;
+            int l = n & 31;
+            int low, high_shift, scale_delta;
+            if (q_lane == 0) { low = ql[64 * half + l] & 0x0f; high_shift = 0; scale_delta = 0; }
+            else if (q_lane == 1) { low = ql[64 * half + 32 + l] & 0x0f; high_shift = 2; scale_delta = 2; }
+            else if (q_lane == 2) { low = ql[64 * half + l] >> 4; high_shift = 4; scale_delta = 4; }
+            else { low = ql[64 * half + 32 + l] >> 4; high_shift = 6; scale_delta = 6; }
+            int qh_idx = 32 * half + l;
+            int high = (qh[qh_idx] >> high_shift) & 0x03;
+            int q = (low | (high << 4)) - 32;
+            int scale_idx = 8 * half + (l >> 4) + scale_delta;
+            float wval = d * (float)sc[scale_idx] * (float)q;
+            int col = (int)(block_base + n - row_start);
+            a0 += wval * x[col];
+            if (batch > 1) a1 += wval * x[cols + col];
+            if (batch > 2) a2 += wval * x[2 * cols + col];
+            if (batch > 3) a3 += wval * x[3 * cols + col];
+            if (batch > 4) a4 += wval * x[4 * cols + col];
+            if (batch > 5) a5 += wval * x[5 * cols + col];
+            if (batch > 6) a6 += wval * x[6 * cols + col];
+            if (batch > 7) a7 += wval * x[7 * cols + col];
+        }
+    }
+    #define REDUCE_WRITE(v, idx) do { \
+        if (batch > (idx)) { \
+            float r = (v); \
+            for (int off = 16; off > 0; off >>= 1) r += __shfl_down_sync(0xffffffffu, r, off); \
+            if (lane == 0) out[(idx) * rows + i] = r; \
+        } \
+    } while (0)
+    REDUCE_WRITE(a0, 0); REDUCE_WRITE(a1, 1); REDUCE_WRITE(a2, 2); REDUCE_WRITE(a3, 3);
+    REDUCE_WRITE(a4, 4); REDUCE_WRITE(a5, 5); REDUCE_WRITE(a6, 6); REDUCE_WRITE(a7, 7);
+    #undef REDUCE_WRITE
+}
+"#
+            )
+        })?;
+        let cfg = warp4_launch_cfg(rows);
+        let mut launch = self.stream.launch_builder(&f);
+        launch.arg(w);
+        launch.arg(x);
+        launch.arg(out);
+        let b = batch as i32;
+        let r = rows as i32;
+        let c = cols as i32;
+        launch.arg(&b);
+        launch.arg(&r);
+        launch.arg(&c);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        Ok(())
+    }
+
+    /// Batched RMSNorm over `batch` vectors of length `n`.
+    pub fn rmsnorm_batch_dev_into(
+        &self,
+        x: &CudaSlice<f32>,
+        w: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        eps: f32,
+        batch: usize,
+        n: usize,
+    ) -> Result<(), CudaError> {
+        let total = checked_matvec_elems(batch, n)?;
+        if w.len() != n || x.len() < total || out.len() < total {
+            return Err(CudaError::InvalidInput(format!(
+                "rmsnorm_batch_dev shape mismatch: x={}, w={}, out={}, batch={batch}, n={n}",
+                x.len(),
+                w.len(),
+                out.len()
+            )));
+        }
+        let f = self.load_fn_cached("rmsnorm_batch_w", "rmsnorm_batch_w", || {
+            r#"
+extern "C" __global__ void rmsnorm_batch_w(const float* __restrict__ xin, const float* __restrict__ w, float* __restrict__ xout, int n, float eps) {
+    __shared__ float warp_sums[8];
+    int t = blockIdx.x;
+    const float* xrow = xin + (long long)t * n;
+    float* orow = xout + (long long)t * n;
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    float local = 0.0f;
+    for (int i = tid; i < n; i += blockDim.x) {
+        float v = xrow[i];
+        local += v * v;
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        local += __shfl_down_sync(0xffffffffu, local, off);
+    }
+    if (lane == 0) warp_sums[warp_id] = local;
+    __syncthreads();
+    if (warp_id == 0) {
+        float total = (lane < 8) ? warp_sums[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) {
+            total += __shfl_down_sync(0xffffffffu, total, off);
+        }
+        if (lane == 0) warp_sums[0] = rsqrtf(total / (float)n + eps);
+    }
+    __syncthreads();
+    float scale = warp_sums[0];
+    for (int i = tid; i < n; i += blockDim.x) {
+        orow[i] = (xrow[i] * scale) * w[i];
+    }
+}
+"#
+            .to_owned()
+        })?;
+        let cfg = LaunchConfig {
+            grid_dim: (batch as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut launch = self.stream.launch_builder(&f);
+        launch.arg(x);
+        launch.arg(w);
+        launch.arg(out);
+        let ni = n as i32;
+        launch.arg(&ni);
+        launch.arg(&eps);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        Ok(())
+    }
+
+    /// Fused residual add + RMSNorm over `batch` vectors:
+    /// `x[t] += residual[t]; out[t] = rmsnorm(x[t], w, eps)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_and_rmsnorm_batch_dev_into(
+        &self,
+        x: &mut CudaSlice<f32>,
+        residual: &CudaSlice<f32>,
+        w: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        eps: f32,
+        batch: usize,
+        n: usize,
+    ) -> Result<(), CudaError> {
+        let total = checked_matvec_elems(batch, n)?;
+        if w.len() != n || x.len() < total || residual.len() < total || out.len() < total {
+            return Err(CudaError::InvalidInput(format!(
+                "add_and_rmsnorm_batch_dev shape mismatch: x={}, res={}, w={}, out={}, batch={batch}, n={n}",
+                x.len(),
+                residual.len(),
+                w.len(),
+                out.len()
+            )));
+        }
+        let f = self.load_fn_cached("add_rmsnorm_batch_w", "add_rmsnorm_batch_w", || {
+            r#"
+extern "C" __global__ void add_rmsnorm_batch_w(float* __restrict__ x, const float* __restrict__ res, const float* __restrict__ w, float* __restrict__ xout, int n, float eps) {
+    __shared__ float warp_sums[8];
+    int t = blockIdx.x;
+    long long base = (long long)t * n;
+    float* xrow = x + base;
+    const float* rrow = res + base;
+    float* orow = xout + base;
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    float local = 0.0f;
+    for (int i = tid; i < n; i += blockDim.x) {
+        float v = xrow[i] + rrow[i];
+        xrow[i] = v;
+        local += v * v;
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        local += __shfl_down_sync(0xffffffffu, local, off);
+    }
+    if (lane == 0) warp_sums[warp_id] = local;
+    __syncthreads();
+    if (warp_id == 0) {
+        float total = (lane < 8) ? warp_sums[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) {
+            total += __shfl_down_sync(0xffffffffu, total, off);
+        }
+        if (lane == 0) warp_sums[0] = rsqrtf(total / (float)n + eps);
+    }
+    __syncthreads();
+    float scale = warp_sums[0];
+    for (int i = tid; i < n; i += blockDim.x) {
+        orow[i] = (xrow[i] * scale) * w[i];
+    }
+}
+"#
+            .to_owned()
+        })?;
+        let cfg = LaunchConfig {
+            grid_dim: (batch as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut launch = self.stream.launch_builder(&f);
+        launch.arg(x);
+        launch.arg(residual);
+        launch.arg(w);
+        launch.arg(out);
+        let ni = n as i32;
+        launch.arg(&ni);
+        launch.arg(&eps);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        Ok(())
+    }
+
+    /// Fused post-branch RMSNorm + residual add for Gemma 3 over `batch` vectors:
+    /// `x[t] += rmsnorm(branch[t], w, eps)`.
+    pub fn rmsnorm_add_assign_batch_dev(
+        &self,
+        x: &mut CudaSlice<f32>,
+        branch: &CudaSlice<f32>,
+        w: &CudaSlice<f32>,
+        eps: f32,
+        batch: usize,
+        n: usize,
+    ) -> Result<(), CudaError> {
+        let total = checked_matvec_elems(batch, n)?;
+        if w.len() != n || x.len() < total || branch.len() < total {
+            return Err(CudaError::InvalidInput(format!(
+                "rmsnorm_add_assign_batch_dev shape mismatch: x={}, branch={}, w={}, batch={batch}, n={n}",
+                x.len(),
+                branch.len(),
+                w.len()
+            )));
+        }
+        let f = self.load_fn_cached("rmsnorm_add_batch_w", "rmsnorm_add_batch_w", || {
+            r#"
+extern "C" __global__ void rmsnorm_add_batch_w(float* __restrict__ x, const float* __restrict__ br, const float* __restrict__ w, int n, float eps) {
+    __shared__ float warp_sums[8];
+    int t = blockIdx.x;
+    long long base = (long long)t * n;
+    float* xrow = x + base;
+    const float* brow = br + base;
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    float local = 0.0f;
+    for (int i = tid; i < n; i += blockDim.x) {
+        float v = brow[i];
+        local += v * v;
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        local += __shfl_down_sync(0xffffffffu, local, off);
+    }
+    if (lane == 0) warp_sums[warp_id] = local;
+    __syncthreads();
+    if (warp_id == 0) {
+        float total = (lane < 8) ? warp_sums[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) {
+            total += __shfl_down_sync(0xffffffffu, total, off);
+        }
+        if (lane == 0) warp_sums[0] = rsqrtf(total / (float)n + eps);
+    }
+    __syncthreads();
+    float scale = warp_sums[0];
+    for (int i = tid; i < n; i += blockDim.x) {
+        xrow[i] += (brow[i] * scale) * w[i];
+    }
+}
+"#
+            .to_owned()
+        })?;
+        let cfg = LaunchConfig {
+            grid_dim: (batch as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut launch = self.stream.launch_builder(&f);
+        launch.arg(x);
+        launch.arg(branch);
+        launch.arg(w);
+        let ni = n as i32;
+        launch.arg(&ni);
+        launch.arg(&eps);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        Ok(())
+    }
+
+    /// Batched per-head RMSNorm in place (`data` has shape `[batch, heads, head_dim]`).
+    pub fn head_rmsnorm_batch_dev(
+        &self,
+        data: &mut CudaSlice<f32>,
+        w: &CudaSlice<f32>,
+        batch: usize,
+        heads: usize,
+        head_dim: usize,
+        eps: f32,
+    ) -> Result<(), CudaError> {
+        let per_tok = checked_matvec_elems(heads, head_dim)?;
+        let total = checked_matvec_elems(batch, per_tok)?;
+        if data.len() < total || w.len() != head_dim {
+            return Err(CudaError::InvalidInput(format!(
+                "head_rmsnorm_batch_dev shape mismatch: data={}, w={}, batch={batch}, heads={heads}, head_dim={head_dim}",
+                data.len(),
+                w.len()
+            )));
+        }
+        let f = self.load_fn_cached("head_rmsnorm_batch_w", "head_rmsnorm_batch_w", || {
+            r#"
+extern "C" __global__ void head_rmsnorm_batch_w(float* __restrict__ data, const float* __restrict__ w, int heads, int head_dim, float eps) {
+    int h = blockIdx.x;
+    int t = blockIdx.y;
+    if (h >= heads) return;
+    __shared__ float warp_sums[4];
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    float* row = data + ((long long)t * heads + h) * head_dim;
+    float local = 0.0f;
+    for (int i = tid; i < head_dim; i += blockDim.x) {
+        float v = row[i];
+        local += v * v;
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        local += __shfl_down_sync(0xffffffffu, local, off);
+    }
+    if (lane == 0) warp_sums[warp_id] = local;
+    __syncthreads();
+    if (warp_id == 0) {
+        float tot = (lane < 4) ? warp_sums[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) {
+            tot += __shfl_down_sync(0xffffffffu, tot, off);
+        }
+        if (lane == 0) warp_sums[0] = rsqrtf(tot / (float)head_dim + eps);
+    }
+    __syncthreads();
+    float scale = warp_sums[0];
+    for (int i = tid; i < head_dim; i += blockDim.x) {
+        row[i] = (row[i] * scale) * w[i];
+    }
+}
+"#
+            .to_owned()
+        })?;
+        let cfg = LaunchConfig {
+            grid_dim: (heads as u32, batch as u32, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut launch = self.stream.launch_builder(&f);
+        launch.arg(data);
+        launch.arg(w);
+        let hi = heads as i32;
+        let hdi = head_dim as i32;
+        launch.arg(&hi);
+        launch.arg(&hdi);
+        launch.arg(&eps);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        Ok(())
+    }
+
+    /// Fused RoPE on Q/K, optional Gemma 3 Q scaling, and KV cache writes for
+    /// `batch` consecutive positions `[start_pos, start_pos + batch)`.
+    ///
+    /// Replaces up to 5 separate kernel launches (`rope(q)`, `rope(k)`,
+    /// `scale(q)`, `kv_write(k)`, `kv_write(v)`) with a single launch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_and_kv_write_batch_dev(
+        &self,
+        q: &mut CudaSlice<f32>,
+        k: &mut CudaSlice<f32>,
+        v: &CudaSlice<f32>,
+        kv_k: &mut CudaSlice<f32>,
+        kv_v: &mut CudaSlice<f32>,
+        batch: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        start_pos: usize,
+        theta: f32,
+        neox: bool,
+        q_scale: f32,
+    ) -> Result<(), CudaError> {
+        let q_stride = checked_matvec_elems(heads, head_dim)?;
+        let kv_stride = checked_matvec_elems(kv_heads, head_dim)?;
+        let q_need = checked_matvec_elems(batch, q_stride)?;
+        let kv_need = checked_matvec_elems(batch, kv_stride)?;
+        let kv_end = start_pos
+            .checked_add(batch)
+            .and_then(|end| end.checked_mul(kv_stride))
+            .ok_or_else(|| CudaError::InvalidInput("rope_and_kv_write offset overflow".into()))?;
+        if q.len() < q_need
+            || k.len() < kv_need
+            || v.len() < kv_need
+            || kv_k.len() < kv_end
+            || kv_v.len() < kv_end
+        {
+            return Err(CudaError::InvalidInput(
+                "rope_and_kv_write buffer too small".to_owned(),
+            ));
+        }
+        if rotary_dim == 0 || rotary_dim > head_dim || !rotary_dim.is_multiple_of(2) {
+            return Err(CudaError::InvalidInput(format!(
+                "rope_and_kv_write invalid rotary_dim {rotary_dim} for head_dim {head_dim}"
+            )));
+        }
+        let f = self.load_fn_cached("rope_kv_batch_w", "rope_kv_batch_w", || {
+            r#"
+extern "C" __global__ void rope_kv_batch_w(
+    float* __restrict__ q,
+    float* __restrict__ k,
+    const float* __restrict__ v,
+    float* __restrict__ kv_k,
+    float* __restrict__ kv_v,
+    int heads,
+    int kv_heads,
+    int head_dim,
+    int rotary_dim,
+    int start_pos,
+    float theta,
+    int neox,
+    float q_scale
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int t = blockIdx.y;
+    int pos = start_pos + t;
+    int half = rotary_dim >> 1;
+    int q_stride = heads * head_dim;
+    int kv_stride = kv_heads * head_dim;
+    float* qt = q + (long long)t * q_stride;
+    float* kt = k + (long long)t * kv_stride;
+    const float* vt = v + (long long)t * kv_stride;
+    float* kdst = kv_k + (long long)pos * kv_stride;
+    float* vdst = kv_v + (long long)pos * kv_stride;
+
+    int q_pairs = heads * half;
+    if (idx < q_pairs) {
+        int h = idx / half;
+        int i = idx % half;
+        double freq = pow((double)theta, -(2.0 * (double)i) / (double)rotary_dim);
+        double angle = (double)pos * freq;
+        float c = (float)cos(angle);
+        float s = (float)sin(angle);
+        int i0 = neox ? (h * head_dim + i) : (h * head_dim + 2 * i);
+        int i1 = neox ? (h * head_dim + half + i) : (h * head_dim + 2 * i + 1);
+        float x0 = qt[i0];
+        float x1 = qt[i1];
+        qt[i0] = (x0 * c - x1 * s) * q_scale;
+        qt[i1] = (x0 * s + x1 * c) * q_scale;
+    }
+
+    int rem = head_dim - rotary_dim;
+    if (rem > 0 && idx < heads * rem) {
+        int h = idx / rem;
+        int r = idx % rem;
+        qt[h * head_dim + rotary_dim + r] *= q_scale;
+    }
+
+    int k_pairs = kv_heads * half;
+    if (idx < k_pairs) {
+        int h = idx / half;
+        int i = idx % half;
+        double freq = pow((double)theta, -(2.0 * (double)i) / (double)rotary_dim);
+        double angle = (double)pos * freq;
+        float c = (float)cos(angle);
+        float s = (float)sin(angle);
+        int i0 = neox ? (h * head_dim + i) : (h * head_dim + 2 * i);
+        int i1 = neox ? (h * head_dim + half + i) : (h * head_dim + 2 * i + 1);
+        float x0 = kt[i0];
+        float x1 = kt[i1];
+        float y0 = x0 * c - x1 * s;
+        float y1 = x0 * s + x1 * c;
+        kt[i0] = y0;
+        kt[i1] = y1;
+        kdst[i0] = y0;
+        kdst[i1] = y1;
+    }
+
+    if (rem > 0 && idx < kv_heads * rem) {
+        int h = idx / rem;
+        int r = idx % rem;
+        int off = h * head_dim + rotary_dim + r;
+        kdst[off] = kt[off];
+    }
+
+    if (idx < kv_stride) {
+        vdst[idx] = vt[idx];
+    }
+}
+"#
+            .to_owned()
+        })?;
+        let work = (heads * (rotary_dim / 2))
+            .max(kv_stride)
+            .max(heads * (head_dim - rotary_dim));
+        let blocks_x = (work as u32).div_ceil(256).max(1);
+        let cfg = LaunchConfig {
+            grid_dim: (blocks_x, batch as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut launch = self.stream.launch_builder(&f);
+        launch.arg(q);
+        launch.arg(k);
+        launch.arg(v);
+        launch.arg(kv_k);
+        launch.arg(kv_v);
+        let hi = heads as i32;
+        let khi = kv_heads as i32;
+        let hdi = head_dim as i32;
+        let rdi = rotary_dim as i32;
+        let sp = start_pos as i32;
+        let nx = i32::from(neox);
+        launch.arg(&hi);
+        launch.arg(&khi);
+        launch.arg(&hdi);
+        launch.arg(&rdi);
+        launch.arg(&sp);
+        launch.arg(&theta);
+        launch.arg(&nx);
+        launch.arg(&q_scale);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        Ok(())
+    }
+
+    /// Batched causal sliding-window multi-head attention for prefill over
+    /// `batch` consecutive positions `[start_pos, start_pos + batch)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_causal_batch_dev_into(
+        &self,
+        q: &CudaSlice<f32>,
+        keys: &CudaSlice<f32>,
+        values: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        batch: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        start_pos: usize,
+        window: usize,
+        scale: f32,
+    ) -> Result<(), CudaError> {
+        if batch == 0
+            || num_heads == 0
+            || num_kv_heads == 0
+            || head_dim == 0
+            || window == 0
+            || !num_heads.is_multiple_of(num_kv_heads)
+        {
+            return Err(CudaError::InvalidInput(
+                "attention_causal_batch_dev invalid geometry".to_owned(),
+            ));
+        }
+        let q_stride = checked_matvec_elems(num_heads, head_dim)?;
+        let kv_stride = checked_matvec_elems(num_kv_heads, head_dim)?;
+        let q_need = checked_matvec_elems(batch, q_stride)?;
+        let kv_need = start_pos
+            .checked_add(batch)
+            .and_then(|end| end.checked_mul(kv_stride))
+            .ok_or_else(|| {
+                CudaError::InvalidInput("attention_causal_batch_dev kv overflow".into())
+            })?;
+        if q.len() < q_need || out.len() < q_need || keys.len() < kv_need || values.len() < kv_need
+        {
+            return Err(CudaError::InvalidInput(
+                "attention_causal_batch_dev buffer too small".to_owned(),
+            ));
+        }
+        let f = self.load_fn_cached("attn_causal_batch_w", "attn_causal_batch_w", || {
+            r#"
+extern "C" __global__ void attn_causal_batch_w(
+    const float* __restrict__ q,
+    const float* __restrict__ K,
+    const float* __restrict__ V,
+    float* __restrict__ out,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int start_pos,
+    int window,
+    float scale
+) {
+    int h = blockIdx.x;
+    int bi = blockIdx.y;
+    if (h >= num_heads) return;
+    int lane = threadIdx.x & 31;
+    int cur_pos = start_pos + bi;
+    int seq_len = cur_pos + 1;
+    int win_start = cur_pos - (window - 1);
+    if (win_start < 0) win_start = 0;
+
+    int kv_head = h / (num_heads / num_kv_heads);
+    int hd = head_dim;
+    long long q_stride = (long long)num_heads * (long long)hd;
+    long long kv_stride = (long long)num_kv_heads * (long long)hd;
+    const float* qh = q + (long long)bi * q_stride + (long long)h * (long long)hd;
+    float* outh = out + (long long)bi * q_stride + (long long)h * (long long)hd;
+
+    float maxs = -3.402823466e+38f;
+    for (int t = win_start; t < seq_len; t++) {
+        float s = 0.0f;
+        long long kbase = (long long)t * kv_stride + (long long)kv_head * (long long)hd;
+        for (int d = lane; d < hd; d += 32) {
+            s += qh[d] * K[kbase + d];
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            s += __shfl_down_sync(0xffffffffu, s, off);
+        }
+        s = __shfl_sync(0xffffffffu, s, 0) * scale;
+        if (s > maxs) maxs = s;
+    }
+
+    for (int d = lane; d < hd; d += 32) outh[d] = 0.0f;
+    float sum = 0.0f;
+    for (int t = win_start; t < seq_len; t++) {
+        float s = 0.0f;
+        long long base = (long long)t * kv_stride + (long long)kv_head * (long long)hd;
+        for (int d = lane; d < hd; d += 32) {
+            s += qh[d] * K[base + d];
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            s += __shfl_down_sync(0xffffffffu, s, off);
+        }
+        s = __shfl_sync(0xffffffffu, s, 0);
+        float w = expf(s * scale - maxs);
+        sum += w;
+        for (int d = lane; d < hd; d += 32) {
+            outh[d] += w * V[base + d];
+        }
+    }
+    float inv_sum = 1.0f / sum;
+    for (int d = lane; d < hd; d += 32) {
+        outh[d] *= inv_sum;
+    }
+}
+"#
+            .to_owned()
+        })?;
+        let cfg = LaunchConfig {
+            grid_dim: (num_heads as u32, batch as u32, 1),
+            block_dim: (32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut launch = self.stream.launch_builder(&f);
+        launch.arg(q);
+        launch.arg(keys);
+        launch.arg(values);
+        launch.arg(out);
+        let nh = num_heads as i32;
+        let nkh = num_kv_heads as i32;
+        let hd = head_dim as i32;
+        let sp = start_pos as i32;
+        let wi = window.min(i32::MAX as usize) as i32;
+        launch.arg(&nh);
+        launch.arg(&nkh);
+        launch.arg(&hd);
+        launch.arg(&sp);
+        launch.arg(&wi);
+        launch.arg(&scale);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        Ok(())
+    }
+
+    /// Prefix SwiGLU over the first `n` elements of larger scratch buffers.
+    pub fn swiglu_prefix_dev_into(
+        &self,
+        gate: &CudaSlice<f32>,
+        up: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        n: usize,
+    ) -> Result<(), CudaError> {
+        if n == 0 || gate.len() < n || up.len() < n || out.len() < n {
+            return Err(CudaError::InvalidInput(format!(
+                "swiglu_prefix_dev length mismatch: gate={}, up={}, out={}, n={n}",
+                gate.len(),
+                up.len(),
+                out.len()
+            )));
+        }
+        let f = self.load_fn_cached("swiglu_d", "swiglu_d", || {
+            r#"
+extern "C" __global__ void swiglu_d(const float* __restrict__ gate, const float* __restrict__ up, float* __restrict__ out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float g = gate[i];
+        out[i] = (g / (1.0f + expf(-g))) * up[i];
+    }
+}
+"#
+            .to_owned()
+        })?;
+        let cfg = LaunchConfig::for_num_elems(n as u32);
+        let mut launch = self.stream.launch_builder(&f);
+        launch.arg(gate);
+        launch.arg(up);
+        launch.arg(out);
+        let ni = n as i32;
+        launch.arg(&ni);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        Ok(())
+    }
+
+    /// Prefix GeGLU-tanh over the first `n` elements of larger scratch buffers.
+    pub fn geglu_tanh_prefix_dev_into(
+        &self,
+        gate: &CudaSlice<f32>,
+        up: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        n: usize,
+    ) -> Result<(), CudaError> {
+        if n == 0 || gate.len() < n || up.len() < n || out.len() < n {
+            return Err(CudaError::InvalidInput(format!(
+                "geglu_tanh_prefix_dev length mismatch: gate={}, up={}, out={}, n={n}",
+                gate.len(),
+                up.len(),
+                out.len()
+            )));
+        }
+        let f = self.load_fn_cached("geglu_tanh_d", "geglu_tanh_d", || {
+            r#"
+extern "C" __global__ void geglu_tanh_d(const float* __restrict__ gate, const float* __restrict__ up, float* __restrict__ out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float g = gate[i];
+        double inner = 0.7978845608028654 * (double)(g + 0.044715f * g * g * g);
+        float gelu = 0.5f * g * (1.0f + (float)tanh(inner));
+        out[i] = gelu * up[i];
+    }
+}
+"#
+            .to_owned()
+        })?;
+        let cfg = LaunchConfig::for_num_elems(n as u32);
+        let mut launch = self.stream.launch_builder(&f);
+        launch.arg(gate);
+        launch.arg(up);
+        launch.arg(out);
+        let ni = n as i32;
+        launch.arg(&ni);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        Ok(())
+    }
+
+    /// Prefix in-place residual add over the first `n` elements of larger scratch buffers.
+    pub fn add_assign_prefix_dev(
+        &self,
+        dst: &mut CudaSlice<f32>,
+        rhs: &CudaSlice<f32>,
+        n: usize,
+    ) -> Result<(), CudaError> {
+        if n == 0 || dst.len() < n || rhs.len() < n {
+            return Err(CudaError::InvalidInput(format!(
+                "add_assign_prefix_dev length mismatch: dst={}, rhs={}, n={n}",
+                dst.len(),
+                rhs.len()
+            )));
+        }
+        let f = self.load_fn_cached("add_assign_d", "add_assign_d", || {
+            r#"
+extern "C" __global__ void add_assign_d(float* dst, const float* rhs, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] += rhs[i];
+}
+"#
+            .to_owned()
+        })?;
+        let cfg = LaunchConfig::for_num_elems(n as u32);
+        let mut launch = self.stream.launch_builder(&f);
+        launch.arg(dst);
+        launch.arg(rhs);
+        let ni = n as i32;
+        launch.arg(&ni);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        Ok(())
+    }
+
     /// Device-resident full-context multi-head attention. Returns attended `[num_heads * head_dim]`.
     // Mirrors the multi-head attention kernel's parameter list one-to-one.
     #[allow(clippy::too_many_arguments)]
@@ -2237,21 +3623,15 @@ fn checked_matvec_elems(rows: usize, cols: usize) -> Result<usize, CudaError> {
         .ok_or_else(|| CudaError::InvalidInput("matrix dimensions overflow usize".to_owned()))
 }
 
-fn validate_quant_shape(
+fn validate_quant_weight(
     op: &'static str,
     weight_bytes: usize,
-    x_len: usize,
     rows: usize,
     cols: usize,
     block_elems: usize,
     block_bytes: usize,
 ) -> Result<(), CudaError> {
     let total = checked_matvec_elems(rows, cols)?;
-    if x_len != cols {
-        return Err(CudaError::InvalidInput(format!(
-            "{op} input length {x_len} != cols {cols}"
-        )));
-    }
     if !total.is_multiple_of(block_elems) {
         return Err(CudaError::InvalidInput(format!(
             "{op} total elements {total} is not a multiple of block size {block_elems}"
@@ -2263,6 +3643,47 @@ fn validate_quant_shape(
     if weight_bytes != expected_bytes {
         return Err(CudaError::InvalidInput(format!(
             "{op} weight length {weight_bytes} != expected {expected_bytes} for [{rows}, {cols}]"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_batch_io(
+    op: &'static str,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+    x_len: usize,
+    out_len: usize,
+) -> Result<(), CudaError> {
+    if batch == 0 || batch > MAX_PREFILL_BATCH {
+        return Err(CudaError::InvalidInput(format!(
+            "{op} batch {batch} must be in 1..={MAX_PREFILL_BATCH}"
+        )));
+    }
+    let x_need = checked_matvec_elems(batch, cols)?;
+    let out_need = checked_matvec_elems(batch, rows)?;
+    if x_len < x_need || out_len < out_need {
+        return Err(CudaError::InvalidInput(format!(
+            "{op} buffer too small: x={x_len} (need {x_need}), out={out_len} (need {out_need})"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_quant_shape(
+    op: &'static str,
+    weight_bytes: usize,
+    x_len: usize,
+    rows: usize,
+    cols: usize,
+    block_elems: usize,
+    block_bytes: usize,
+) -> Result<(), CudaError> {
+    validate_quant_weight(op, weight_bytes, rows, cols, block_elems, block_bytes)?;
+    if x_len != cols {
+        return Err(CudaError::InvalidInput(format!(
+            "{op} input length {x_len} != cols {cols}"
         )));
     }
     Ok(())
@@ -2937,5 +4358,203 @@ mod tests {
             ),
             Err(CudaError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn batched_matmul_fused_ops_and_causal_attention_match_single_step() {
+        let Ok(handle) = CudaDeviceHandle::new() else {
+            eprintln!("skipping CUDA test: no device");
+            return;
+        };
+        let batch = 5usize;
+        let rows = 12usize;
+        let cols = 64usize;
+        let w_f32: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i % 19) as f32 - 9.0) * 0.05)
+            .collect();
+        let x_batch: Vec<f32> = (0..batch * cols)
+            .map(|i| ((i % 23) as f32 - 11.0) * 0.04)
+            .collect();
+
+        // F32 batched matmul matches single-vector matvec.
+        let d_w_f32 = handle.upload_f32(&w_f32).unwrap();
+        let d_x = handle.upload_f32(&x_batch).unwrap();
+        let mut d_out = handle.alloc_f32(batch * rows).unwrap();
+        handle
+            .matmul_f32_dev_into(&d_w_f32, &d_x, &mut d_out, batch, rows, cols)
+            .unwrap();
+        let got_f32 = handle.download_f32(&d_out).unwrap();
+        for t in 0..batch {
+            let expected = handle
+                .matvec_f32(&w_f32, &x_batch[t * cols..(t + 1) * cols], rows, cols)
+                .unwrap();
+            for (a, b) in expected.iter().zip(&got_f32[t * rows..(t + 1) * rows]) {
+                assert!((a - b).abs() < 1e-4, "mm_f32 diff {}", (a - b).abs());
+            }
+        }
+
+        // Q8_0 batched matmul matches single-vector matvec.
+        let q8 = quarrel_gguf::quant::quantize_f32_to_q8_0(&w_f32).unwrap();
+        let d_q8 = handle.upload_u8(&q8).unwrap();
+        handle
+            .matmul_q8_0_dev_into(&d_q8, &d_x, &mut d_out, batch, rows, cols)
+            .unwrap();
+        let got_q8 = handle.download_f32(&d_out).unwrap();
+        for t in 0..batch {
+            let expected = handle
+                .matvec_q8_0(&q8, &x_batch[t * cols..(t + 1) * cols], rows, cols)
+                .unwrap();
+            for (a, b) in expected.iter().zip(&got_q8[t * rows..(t + 1) * rows]) {
+                assert!((a - b).abs() < 1e-3, "mm_q8_0 diff {}", (a - b).abs());
+            }
+        }
+
+        // Fused add_and_rmsnorm matches sequential add + rmsnorm.
+        let res: Vec<f32> = (0..batch * cols).map(|i| (i as f32) * 0.01 - 0.5).collect();
+        let norm_w: Vec<f32> = (0..cols).map(|i| 0.8 + (i % 5) as f32 * 0.1).collect();
+        let mut d_x_mut = handle.upload_f32(&x_batch).unwrap();
+        let d_res = handle.upload_f32(&res).unwrap();
+        let d_nw = handle.upload_f32(&norm_w).unwrap();
+        let mut d_normed = handle.alloc_f32(batch * cols).unwrap();
+        handle
+            .add_and_rmsnorm_batch_dev_into(
+                &mut d_x_mut,
+                &d_res,
+                &d_nw,
+                &mut d_normed,
+                1e-5,
+                batch,
+                cols,
+            )
+            .unwrap();
+        let got_x = handle.download_f32(&d_x_mut).unwrap();
+        let got_norm = handle.download_f32(&d_normed).unwrap();
+        for t in 0..batch {
+            let added: Vec<f32> = x_batch[t * cols..(t + 1) * cols]
+                .iter()
+                .zip(&res[t * cols..(t + 1) * cols])
+                .map(|(a, b)| a + b)
+                .collect();
+            let expected_norm = handle.rmsnorm(&added, &norm_w, 1e-5).unwrap();
+            for (a, b) in added.iter().zip(&got_x[t * cols..(t + 1) * cols]) {
+                assert!((a - b).abs() < 1e-5);
+            }
+            for (a, b) in expected_norm
+                .iter()
+                .zip(&got_norm[t * cols..(t + 1) * cols])
+            {
+                assert!((a - b).abs() < 1e-4);
+            }
+        }
+
+        // Batched RoPE + KV write + causal sliding-window attention matches step-by-step.
+        let heads = 4usize;
+        let kv_heads = 2usize;
+        let head_dim = 8usize;
+        let q_stride = heads * head_dim;
+        let kv_stride = kv_heads * head_dim;
+        let q_in: Vec<f32> = (0..batch * q_stride)
+            .map(|i| (i as f32) * 0.03 - 0.4)
+            .collect();
+        let k_in: Vec<f32> = (0..batch * kv_stride)
+            .map(|i| (i as f32) * 0.02 - 0.2)
+            .collect();
+        let v_in: Vec<f32> = (0..batch * kv_stride)
+            .map(|i| (i as f32) * 0.04 - 0.3)
+            .collect();
+        let q_scale = 0.5f32;
+        let window = 3usize;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+        let mut d_q_b = handle.upload_f32(&q_in).unwrap();
+        let mut d_k_b = handle.upload_f32(&k_in).unwrap();
+        let d_v_b = handle.upload_f32(&v_in).unwrap();
+        let mut d_kv_k_b = handle.alloc_f32(batch * kv_stride).unwrap();
+        let mut d_kv_v_b = handle.alloc_f32(batch * kv_stride).unwrap();
+        let mut d_att_b = handle.alloc_f32(batch * q_stride).unwrap();
+
+        handle
+            .rope_and_kv_write_batch_dev(
+                &mut d_q_b,
+                &mut d_k_b,
+                &d_v_b,
+                &mut d_kv_k_b,
+                &mut d_kv_v_b,
+                batch,
+                heads,
+                kv_heads,
+                head_dim,
+                head_dim,
+                0,
+                10_000.0,
+                true,
+                q_scale,
+            )
+            .unwrap();
+        handle
+            .attention_causal_batch_dev_into(
+                &d_q_b,
+                &d_kv_k_b,
+                &d_kv_v_b,
+                &mut d_att_b,
+                batch,
+                heads,
+                kv_heads,
+                head_dim,
+                0,
+                window,
+                scale,
+            )
+            .unwrap();
+        let got_att = handle.download_f32(&d_att_b).unwrap();
+
+        let mut d_kv_k_ref = handle.alloc_f32(batch * kv_stride).unwrap();
+        let mut d_kv_v_ref = handle.alloc_f32(batch * kv_stride).unwrap();
+        for t in 0..batch {
+            let mut d_qt = handle
+                .upload_f32(&q_in[t * q_stride..(t + 1) * q_stride])
+                .unwrap();
+            let mut d_kt = handle
+                .upload_f32(&k_in[t * kv_stride..(t + 1) * kv_stride])
+                .unwrap();
+            let d_vt = handle
+                .upload_f32(&v_in[t * kv_stride..(t + 1) * kv_stride])
+                .unwrap();
+            handle
+                .rope_dev(&mut d_qt, heads, head_dim, head_dim, t, 10_000.0, true)
+                .unwrap();
+            handle
+                .rope_dev(&mut d_kt, kv_heads, head_dim, head_dim, t, 10_000.0, true)
+                .unwrap();
+            handle.scale_in_place_dev(&mut d_qt, q_scale).unwrap();
+            handle
+                .kv_write_dev(&mut d_kv_k_ref, &d_kt, t, kv_stride)
+                .unwrap();
+            handle
+                .kv_write_dev(&mut d_kv_v_ref, &d_vt, t, kv_stride)
+                .unwrap();
+            let start = t.saturating_sub(window - 1);
+            let d_ref = handle
+                .attention_window_dev(
+                    &d_qt,
+                    &d_kv_k_ref,
+                    &d_kv_v_ref,
+                    heads,
+                    kv_heads,
+                    head_dim,
+                    start,
+                    t + 1,
+                    scale,
+                )
+                .unwrap();
+            let ref_t = handle.download_f32(&d_ref).unwrap();
+            for (a, b) in ref_t.iter().zip(&got_att[t * q_stride..(t + 1) * q_stride]) {
+                assert!(
+                    (a - b).abs() < 1e-4,
+                    "causal batch attn t={t} diff {}",
+                    (a - b).abs()
+                );
+            }
+        }
     }
 }

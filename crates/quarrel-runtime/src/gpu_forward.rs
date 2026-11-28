@@ -14,7 +14,9 @@
 use crate::error::RuntimeError;
 use crate::forward::InferenceSession;
 use crate::model::{Architecture, Model, RopeType};
-use quarrel_backend_cuda::{CudaDeviceHandle, CudaError, CudaSlice, LayerOffloadPlan};
+use quarrel_backend_cuda::{
+    CudaDeviceHandle, CudaError, CudaSlice, LayerOffloadPlan, MAX_PREFILL_BATCH,
+};
 use quarrel_gguf::DType;
 use std::collections::HashMap;
 
@@ -45,6 +47,26 @@ impl GpuWeight {
             Self::Q8_0(w) => cuda.matvec_q8_0_dev_into(w, x, out, rows, cols),
             Self::Q4_0(w) => cuda.matvec_q4_0_dev_into(w, x, out, rows, cols),
             Self::Q6K(w) => cuda.matvec_q6_k_dev_into(w, x, out, rows, cols),
+        }
+    }
+
+    fn matmul_into(
+        &self,
+        cuda: &CudaDeviceHandle,
+        x: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        batch: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), CudaError> {
+        match self {
+            Self::F32(w) => cuda.matmul_f32_dev_into(w, x, out, batch, rows, cols),
+            Self::F16(w) => cuda.matmul_f16_dev_into(w, x, out, batch, rows, cols),
+            Self::Q4K(w) => cuda.matmul_q4_k_dev_into(w, x, out, batch, rows, cols),
+            Self::Q5_0(w) => cuda.matmul_q5_0_dev_into(w, x, out, batch, rows, cols),
+            Self::Q8_0(w) => cuda.matmul_q8_0_dev_into(w, x, out, batch, rows, cols),
+            Self::Q4_0(w) => cuda.matmul_q4_0_dev_into(w, x, out, batch, rows, cols),
+            Self::Q6K(w) => cuda.matmul_q6_k_dev_into(w, x, out, batch, rows, cols),
         }
     }
 }
@@ -83,7 +105,6 @@ struct GpuScratch {
     v: CudaSlice<f32>,
     attended: CudaSlice<f32>,
     attn_out: CudaSlice<f32>,
-    post_norm: CudaSlice<f32>,
     gate: CudaSlice<f32>,
     up: CudaSlice<f32>,
     activated: CudaSlice<f32>,
@@ -91,6 +112,22 @@ struct GpuScratch {
     logits: Option<CudaSlice<f32>>,
     argmax_vals: CudaSlice<f32>,
     argmax_idxs: CudaSlice<u32>,
+}
+
+/// Reusable micro-batch scratch buffers allocated lazily for batched prompt prefill.
+struct PrefillScratch {
+    x_host: Vec<f32>,
+    x: CudaSlice<f32>,
+    normed: CudaSlice<f32>,
+    q: CudaSlice<f32>,
+    k: CudaSlice<f32>,
+    v: CudaSlice<f32>,
+    attended: CudaSlice<f32>,
+    attn_out: CudaSlice<f32>,
+    gate: CudaSlice<f32>,
+    up: CudaSlice<f32>,
+    activated: CudaSlice<f32>,
+    ffn_out: CudaSlice<f32>,
 }
 
 /// Default per-session KV cache sequence cap for GPU sessions (keeps VRAM modest
@@ -118,8 +155,13 @@ pub struct GpuForwardPass<'a> {
     max_seq: usize,
     /// Reusable device scratch buffers (zero CUDA mallocs per token).
     scratch: Option<GpuScratch>,
+    /// Lazily allocated micro-batch scratch buffers for fast batched prompt prefill.
+    prefill_scratch: Option<PrefillScratch>,
     /// CPU fallback session for trailing layers (`gpu_layers..block_count`).
     cpu_tail: InferenceSession<'a>,
+    /// Token IDs currently resident in the GPU KV cache `[0..kv_len)` for exact
+    /// prefix reuse across turns and shared system prompts (P3-04 / P10-02).
+    cached_tokens: Vec<u32>,
     kv_len: usize,
 }
 
@@ -267,7 +309,6 @@ impl<'a> GpuForwardPass<'a> {
                 v: cuda.alloc_f32(vdim).map_err(map_cuda)?,
                 attended: cuda.alloc_f32(qdim).map_err(map_cuda)?,
                 attn_out: cuda.alloc_f32(hidden).map_err(map_cuda)?,
-                post_norm: cuda.alloc_f32(hidden).map_err(map_cuda)?,
                 gate: cuda.alloc_f32(intermediate).map_err(map_cuda)?,
                 up: cuda.alloc_f32(intermediate).map_err(map_cuda)?,
                 activated: cuda.alloc_f32(intermediate).map_err(map_cuda)?,
@@ -296,7 +337,9 @@ impl<'a> GpuForwardPass<'a> {
             kv_values,
             max_seq,
             scratch,
+            prefill_scratch: None,
             cpu_tail,
+            cached_tokens: Vec::new(),
             kv_len: 0,
         })
     }
@@ -340,13 +383,39 @@ impl<'a> GpuForwardPass<'a> {
     /// Reset the KV cache so the next token starts at position zero.
     pub fn reset(&mut self) {
         self.kv_len = 0;
+        self.cached_tokens.clear();
         self.cpu_tail.reset();
+    }
+
+    /// Reuse the longest matching prefix of `prefix_tokens` that is already
+    /// populated in the GPU KV cache, returning how many leading tokens can be
+    /// skipped before prefilling the remainder.
+    ///
+    /// Invalidates the cache automatically whenever the active LoRA revision
+    /// changes or partial CPU offload is active.
+    pub fn reuse_prefix(&mut self, prefix_tokens: &[u32]) -> Result<usize, RuntimeError> {
+        self.sync_lora_cache()?;
+        if self.plan.cpu_layers() > 0 || self.plan.gpu_layers() == 0 {
+            self.reset();
+            return Ok(0);
+        }
+        let usable = self.kv_len.min(self.cached_tokens.len());
+        let common = self.cached_tokens[..usable]
+            .iter()
+            .zip(prefix_tokens.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        self.kv_len = common;
+        self.cached_tokens.truncate(common);
+        Ok(common)
     }
 
     fn sync_lora_cache(&mut self) -> Result<(), RuntimeError> {
         let rev = self.model.lora_revision()?;
         if rev != self.lora_revision {
             self.lora_weights.clear();
+            self.cached_tokens.clear();
+            self.kv_len = 0;
             self.lora_revision = rev;
         }
         Ok(())
@@ -356,13 +425,16 @@ impl<'a> GpuForwardPass<'a> {
         let config = self.model.config();
         let hidden = config.hidden_size;
         let intermediate = config.intermediate_size;
-        let kdim = config.key_dim();
-        let vdim = config.value_dim();
         let eps = config.rms_epsilon;
         let gemma = config.architecture == Architecture::Gemma3;
         let rotary = config.rope_dimension;
         let neox = config.rope_type() == RopeType::NeoX;
         let scale_attn = config.attention_scale();
+        let q_scale = if gemma {
+            1.0 / (config.key_length as f32).sqrt()
+        } else {
+            1.0
+        };
 
         let scratch = self
             .scratch
@@ -448,41 +520,24 @@ impl<'a> GpuForwardPass<'a> {
                 }
             }
 
+            // Fused RoPE (Q & K) + optional Gemma 3 Q scaling + KV cache write (1 launch).
             self.cuda
-                .rope_dev(
+                .rope_and_kv_write_batch_dev(
                     &mut scratch.q,
-                    config.head_count,
-                    config.key_length,
-                    rotary,
-                    position,
-                    layer.theta,
-                    neox,
-                )
-                .map_err(map_cuda)?;
-            self.cuda
-                .rope_dev(
                     &mut scratch.k,
+                    &scratch.v,
+                    &mut self.kv_keys[layer_idx],
+                    &mut self.kv_values[layer_idx],
+                    1,
+                    config.head_count,
                     config.head_count_kv,
                     config.key_length,
                     rotary,
                     position,
                     layer.theta,
                     neox,
+                    q_scale,
                 )
-                .map_err(map_cuda)?;
-
-            if gemma {
-                let q_scale = 1.0 / (config.key_length as f32).sqrt();
-                self.cuda
-                    .scale_in_place_dev(&mut scratch.q, q_scale)
-                    .map_err(map_cuda)?;
-            }
-
-            self.cuda
-                .kv_write_dev(&mut self.kv_keys[layer_idx], &scratch.k, position, kdim)
-                .map_err(map_cuda)?;
-            self.cuda
-                .kv_write_dev(&mut self.kv_values[layer_idx], &scratch.v, position, vdim)
                 .map_err(map_cuda)?;
 
             let start_pos = position.saturating_sub(layer.window.saturating_sub(1));
@@ -514,26 +569,38 @@ impl<'a> GpuForwardPass<'a> {
 
             if gemma && let Some(wpa) = &layer.post_attn_norm {
                 self.cuda
-                    .rmsnorm_dev_into(&scratch.attn_out, wpa, &mut scratch.post_norm, eps, hidden)
+                    .rmsnorm_add_assign_batch_dev(
+                        &mut scratch.x,
+                        &scratch.attn_out,
+                        wpa,
+                        eps,
+                        1,
+                        hidden,
+                    )
                     .map_err(map_cuda)?;
                 self.cuda
-                    .add_assign_dev(&mut scratch.x, &scratch.post_norm, hidden)
+                    .rmsnorm_dev_into(
+                        &scratch.x,
+                        &layer.ffn_norm,
+                        &mut scratch.normed,
+                        eps,
+                        hidden,
+                    )
                     .map_err(map_cuda)?;
             } else {
+                // Fused residual add + FFN pre-norm (1 launch).
                 self.cuda
-                    .add_assign_dev(&mut scratch.x, &scratch.attn_out, hidden)
+                    .add_and_rmsnorm_batch_dev_into(
+                        &mut scratch.x,
+                        &scratch.attn_out,
+                        &layer.ffn_norm,
+                        &mut scratch.normed,
+                        eps,
+                        1,
+                        hidden,
+                    )
                     .map_err(map_cuda)?;
             }
-
-            self.cuda
-                .rmsnorm_dev_into(
-                    &scratch.x,
-                    &layer.ffn_norm,
-                    &mut scratch.normed,
-                    eps,
-                    hidden,
-                )
-                .map_err(map_cuda)?;
 
             project_into(
                 self.model,
@@ -586,10 +653,14 @@ impl<'a> GpuForwardPass<'a> {
 
             if gemma && let Some(wpf) = &layer.post_ffw_norm {
                 self.cuda
-                    .rmsnorm_dev_into(&scratch.ffn_out, wpf, &mut scratch.post_norm, eps, hidden)
-                    .map_err(map_cuda)?;
-                self.cuda
-                    .add_assign_dev(&mut scratch.x, &scratch.post_norm, hidden)
+                    .rmsnorm_add_assign_batch_dev(
+                        &mut scratch.x,
+                        &scratch.ffn_out,
+                        wpf,
+                        eps,
+                        1,
+                        hidden,
+                    )
                     .map_err(map_cuda)?;
             } else {
                 self.cuda
@@ -668,6 +739,344 @@ impl<'a> GpuForwardPass<'a> {
             }
         }
         self.kv_len += 1;
+        if self.plan.cpu_layers() == 0 && self.plan.gpu_layers() > 0 {
+            self.cached_tokens.push(token);
+        }
+        Ok(())
+    }
+
+    /// Prefill a slice of consecutive prompt tokens starting at `start_pos` in
+    /// register-tiled micro-batches of up to [`MAX_PREFILL_BATCH`] (`16`) tokens,
+    /// reading each quantized layer weight matrix from VRAM once per micro-batch.
+    ///
+    /// Falls back transparently to token-by-token [`Self::forward_prefill`] when
+    /// partial CPU offload is active (`cpu_layers > 0`) or `tokens.len() <= 1`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation, context-length, or CUDA errors.
+    pub fn forward_prefill_batch(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+    ) -> Result<(), RuntimeError> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        if tokens.len() == 1 || self.plan.gpu_layers() == 0 || self.plan.cpu_layers() > 0 {
+            for (offset, &tok) in tokens.iter().enumerate() {
+                self.forward_prefill(tok, start_pos + offset)?;
+            }
+            return Ok(());
+        }
+
+        self.sync_lora_cache()?;
+        let config = self.model.config();
+        let limit = self.max_seq.min(config.context_length);
+        if start_pos != self.kv_len {
+            return Err(RuntimeError::Generation(format!(
+                "session at {}, cannot prefill at {start_pos}",
+                self.kv_len
+            )));
+        }
+        if start_pos + tokens.len() > limit {
+            return Err(RuntimeError::ContextLength {
+                actual: start_pos + tokens.len(),
+                limit,
+            });
+        }
+        for &tok in tokens {
+            if tok as usize >= config.vocab_size {
+                return Err(RuntimeError::TokenId {
+                    id: tok,
+                    vocab_size: config.vocab_size,
+                });
+            }
+        }
+
+        let hidden = config.hidden_size;
+        let intermediate = config.intermediate_size;
+        let qdim = config.query_dim();
+        let kdim = config.key_dim();
+        let vdim = config.value_dim();
+        let eps = config.rms_epsilon;
+        let gemma = config.architecture == Architecture::Gemma3;
+        let rotary = config.rope_dimension;
+        let neox = config.rope_type() == RopeType::NeoX;
+        let scale_attn = config.attention_scale();
+        let q_scale = if gemma {
+            1.0 / (config.key_length as f32).sqrt()
+        } else {
+            1.0
+        };
+        let has_active_lora = self.model.active_lora()?.is_some();
+
+        if self.prefill_scratch.is_none() {
+            let cap = MAX_PREFILL_BATCH;
+            self.prefill_scratch = Some(PrefillScratch {
+                x_host: vec![0.0f32; cap * hidden],
+                x: self.cuda.alloc_f32(cap * hidden).map_err(map_cuda)?,
+                normed: self.cuda.alloc_f32(cap * hidden).map_err(map_cuda)?,
+                q: self.cuda.alloc_f32(cap * qdim).map_err(map_cuda)?,
+                k: self.cuda.alloc_f32(cap * kdim).map_err(map_cuda)?,
+                v: self.cuda.alloc_f32(cap * vdim).map_err(map_cuda)?,
+                attended: self.cuda.alloc_f32(cap * qdim).map_err(map_cuda)?,
+                attn_out: self.cuda.alloc_f32(cap * hidden).map_err(map_cuda)?,
+                gate: self.cuda.alloc_f32(cap * intermediate).map_err(map_cuda)?,
+                up: self.cuda.alloc_f32(cap * intermediate).map_err(map_cuda)?,
+                activated: self.cuda.alloc_f32(cap * intermediate).map_err(map_cuda)?,
+                ffn_out: self.cuda.alloc_f32(cap * hidden).map_err(map_cuda)?,
+            });
+        }
+
+        let mut cur_pos = start_pos;
+        for chunk in tokens.chunks(MAX_PREFILL_BATCH) {
+            let batch = chunk.len();
+            let ps = self
+                .prefill_scratch
+                .as_mut()
+                .ok_or_else(|| RuntimeError::Generation("prefill scratch missing".into()))?;
+            let host_slice = &mut ps.x_host[..batch * hidden];
+            for (t, &tok) in chunk.iter().enumerate() {
+                let row = &mut host_slice[t * hidden..(t + 1) * hidden];
+                self.model.embedding(tok, row)?;
+                if gemma {
+                    let scale = (hidden as f32).sqrt();
+                    for v in row {
+                        *v *= scale;
+                    }
+                }
+            }
+            self.cuda
+                .copy_htod_prefix(host_slice, &mut ps.x)
+                .map_err(map_cuda)?;
+
+            for layer_idx in 0..self.layers.len() {
+                let layer = &self.layers[layer_idx];
+                self.cuda
+                    .rmsnorm_batch_dev_into(
+                        &ps.x,
+                        &layer.attn_norm,
+                        &mut ps.normed,
+                        eps,
+                        batch,
+                        hidden,
+                    )
+                    .map_err(map_cuda)?;
+
+                project_batch_into(
+                    self.model,
+                    &self.cuda,
+                    &mut self.lora_weights,
+                    has_active_lora,
+                    &layer.attn_q,
+                    &ps.normed,
+                    &mut ps.q,
+                    batch,
+                )?;
+                project_batch_into(
+                    self.model,
+                    &self.cuda,
+                    &mut self.lora_weights,
+                    has_active_lora,
+                    &layer.attn_k,
+                    &ps.normed,
+                    &mut ps.k,
+                    batch,
+                )?;
+                project_batch_into(
+                    self.model,
+                    &self.cuda,
+                    &mut self.lora_weights,
+                    has_active_lora,
+                    &layer.attn_v,
+                    &ps.normed,
+                    &mut ps.v,
+                    batch,
+                )?;
+
+                if gemma {
+                    if let Some(wq_norm) = &layer.attn_q_norm {
+                        self.cuda
+                            .head_rmsnorm_batch_dev(
+                                &mut ps.q,
+                                wq_norm,
+                                batch,
+                                config.head_count,
+                                config.key_length,
+                                eps,
+                            )
+                            .map_err(map_cuda)?;
+                    }
+                    if let Some(wk_norm) = &layer.attn_k_norm {
+                        self.cuda
+                            .head_rmsnorm_batch_dev(
+                                &mut ps.k,
+                                wk_norm,
+                                batch,
+                                config.head_count_kv,
+                                config.key_length,
+                                eps,
+                            )
+                            .map_err(map_cuda)?;
+                    }
+                }
+
+                self.cuda
+                    .rope_and_kv_write_batch_dev(
+                        &mut ps.q,
+                        &mut ps.k,
+                        &ps.v,
+                        &mut self.kv_keys[layer_idx],
+                        &mut self.kv_values[layer_idx],
+                        batch,
+                        config.head_count,
+                        config.head_count_kv,
+                        config.key_length,
+                        rotary,
+                        cur_pos,
+                        layer.theta,
+                        neox,
+                        q_scale,
+                    )
+                    .map_err(map_cuda)?;
+
+                self.cuda
+                    .attention_causal_batch_dev_into(
+                        &ps.q,
+                        &self.kv_keys[layer_idx],
+                        &self.kv_values[layer_idx],
+                        &mut ps.attended,
+                        batch,
+                        config.head_count,
+                        config.head_count_kv,
+                        config.key_length,
+                        cur_pos,
+                        layer.window,
+                        scale_attn,
+                    )
+                    .map_err(map_cuda)?;
+
+                project_batch_into(
+                    self.model,
+                    &self.cuda,
+                    &mut self.lora_weights,
+                    has_active_lora,
+                    &layer.attn_output,
+                    &ps.attended,
+                    &mut ps.attn_out,
+                    batch,
+                )?;
+
+                if gemma && let Some(wpa) = &layer.post_attn_norm {
+                    self.cuda
+                        .rmsnorm_add_assign_batch_dev(
+                            &mut ps.x,
+                            &ps.attn_out,
+                            wpa,
+                            eps,
+                            batch,
+                            hidden,
+                        )
+                        .map_err(map_cuda)?;
+                    self.cuda
+                        .rmsnorm_batch_dev_into(
+                            &ps.x,
+                            &layer.ffn_norm,
+                            &mut ps.normed,
+                            eps,
+                            batch,
+                            hidden,
+                        )
+                        .map_err(map_cuda)?;
+                } else {
+                    self.cuda
+                        .add_and_rmsnorm_batch_dev_into(
+                            &mut ps.x,
+                            &ps.attn_out,
+                            &layer.ffn_norm,
+                            &mut ps.normed,
+                            eps,
+                            batch,
+                            hidden,
+                        )
+                        .map_err(map_cuda)?;
+                }
+
+                project_batch_into(
+                    self.model,
+                    &self.cuda,
+                    &mut self.lora_weights,
+                    has_active_lora,
+                    &layer.ffn_gate,
+                    &ps.normed,
+                    &mut ps.gate,
+                    batch,
+                )?;
+                project_batch_into(
+                    self.model,
+                    &self.cuda,
+                    &mut self.lora_weights,
+                    has_active_lora,
+                    &layer.ffn_up,
+                    &ps.normed,
+                    &mut ps.up,
+                    batch,
+                )?;
+
+                if gemma {
+                    self.cuda
+                        .geglu_tanh_prefix_dev_into(
+                            &ps.gate,
+                            &ps.up,
+                            &mut ps.activated,
+                            batch * intermediate,
+                        )
+                        .map_err(map_cuda)?;
+                } else {
+                    self.cuda
+                        .swiglu_prefix_dev_into(
+                            &ps.gate,
+                            &ps.up,
+                            &mut ps.activated,
+                            batch * intermediate,
+                        )
+                        .map_err(map_cuda)?;
+                }
+
+                project_batch_into(
+                    self.model,
+                    &self.cuda,
+                    &mut self.lora_weights,
+                    has_active_lora,
+                    &layer.ffn_down,
+                    &ps.activated,
+                    &mut ps.ffn_out,
+                    batch,
+                )?;
+
+                if gemma && let Some(wpf) = &layer.post_ffw_norm {
+                    self.cuda
+                        .rmsnorm_add_assign_batch_dev(
+                            &mut ps.x,
+                            &ps.ffn_out,
+                            wpf,
+                            eps,
+                            batch,
+                            hidden,
+                        )
+                        .map_err(map_cuda)?;
+                } else {
+                    self.cuda
+                        .add_assign_prefix_dev(&mut ps.x, &ps.ffn_out, batch * hidden)
+                        .map_err(map_cuda)?;
+                }
+            }
+
+            cur_pos += batch;
+            self.kv_len += batch;
+            self.cached_tokens.extend_from_slice(chunk);
+        }
         Ok(())
     }
 
@@ -736,6 +1145,7 @@ impl<'a> GpuForwardPass<'a> {
             )
             .map_err(map_cuda)?;
         self.kv_len += 1;
+        self.cached_tokens.push(token);
         Ok(best)
     }
 
@@ -819,6 +1229,7 @@ impl<'a> GpuForwardPass<'a> {
         )?;
         let logits = self.cuda.download_f32(logits_dev).map_err(map_cuda)?;
         self.kv_len += 1;
+        self.cached_tokens.push(token);
         Ok(logits)
     }
 }
@@ -844,6 +1255,32 @@ fn project_into(
     }
     proj.weight
         .matvec_into(cuda, x, out, proj.rows, proj.cols)
+        .map_err(map_cuda)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_batch_into(
+    model: &Model,
+    cuda: &CudaDeviceHandle,
+    lora_weights: &mut HashMap<String, (CudaSlice<f32>, usize, usize)>,
+    has_active_lora: bool,
+    proj: &GpuProjection,
+    x: &CudaSlice<f32>,
+    out: &mut CudaSlice<f32>,
+    batch: usize,
+) -> Result<(), RuntimeError> {
+    if has_active_lora && let Some(merged) = model.merged_lora_weight(&proj.name)? {
+        if !lora_weights.contains_key(&proj.name) {
+            let d_w = cuda.upload_f32(&merged).map_err(map_cuda)?;
+            lora_weights.insert(proj.name.clone(), (d_w, proj.rows, proj.cols));
+        }
+        let (d_w, r, c) = &lora_weights[&proj.name];
+        return cuda
+            .matmul_f32_dev_into(d_w, x, out, batch, *r, *c)
+            .map_err(map_cuda);
+    }
+    proj.weight
+        .matmul_into(cuda, x, out, batch, proj.rows, proj.cols)
         .map_err(map_cuda)
 }
 
@@ -1215,18 +1652,34 @@ mod tests {
             assert_eq!(gpu.kv_len(), 4);
             assert!(gpu.vram_allocated_bytes() > 0);
 
-            // Reset + generate_gpu parity with CPU generate.
+            // Reset + generate_gpu parity with CPU generate (including batched prefill
+            // and exact KV prefix reuse across repeated and shared-prefix prompts).
             let opts = GenerationOptions {
                 max_new_tokens: 4,
                 temperature: 0.0,
                 stop_on_eos: false,
                 ..GenerationOptions::default()
             };
-            let cpu_ids = generate(&mut cpu, &[1, 3], &opts).unwrap();
-            let gpu_ids = generate_gpu(&mut gpu, &[1, 3], &opts).unwrap();
+            let prompt_a = [1u32, 3, 5, 2, 4];
+            let prompt_b = [1u32, 3, 5, 7, 6];
+            let cpu_ids_a = generate(&mut cpu, &prompt_a, &opts).unwrap();
+            let gpu_ids_a = generate_gpu(&mut gpu, &prompt_a, &opts).unwrap();
             assert_eq!(
-                cpu_ids, gpu_ids,
-                "{arch:?}/{dtype:?} greedy generation mismatch"
+                cpu_ids_a, gpu_ids_a,
+                "{arch:?}/{dtype:?} greedy generation mismatch (cold batched prefill)"
+            );
+            // Shared prefix `[1, 3, 5]` reused from GPU KV cache.
+            let cpu_ids_b = generate(&mut cpu, &prompt_b, &opts).unwrap();
+            let gpu_ids_b = generate_gpu(&mut gpu, &prompt_b, &opts).unwrap();
+            assert_eq!(
+                cpu_ids_b, gpu_ids_b,
+                "{arch:?}/{dtype:?} greedy generation mismatch (shared KV prefix reuse)"
+            );
+            // Repeated prompt reuses entire prefix `[1, 3, 5, 7]`.
+            let gpu_ids_b_again = generate_gpu(&mut gpu, &prompt_b, &opts).unwrap();
+            assert_eq!(
+                cpu_ids_b, gpu_ids_b_again,
+                "{arch:?}/{dtype:?} greedy generation mismatch (full KV prefix reuse)"
             );
 
             let _ = std::fs::remove_file(&path);

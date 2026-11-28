@@ -165,14 +165,16 @@ where
     }
     let eos_token = config.eos_token;
     let eot_token = config.eot_token;
-    session.reset();
 
-    // Prefill all prompt tokens except the last without running `lm_head`.
-    let mut position = 0;
-    for &token in &prompt[..prompt.len() - 1] {
-        session.forward_prefill(token, position)?;
-        position += 1;
+    // Reuse any matching KV prefix already resident on GPU, then prefill the
+    // remaining prompt prefix tokens (`common..prompt.len() - 1`) in batches
+    // without running `lm_head`.
+    let prefill_len = prompt.len() - 1;
+    let common = session.reuse_prefix(&prompt[..prefill_len])?;
+    if prefill_len > common {
+        session.forward_prefill_batch(&prompt[common..prefill_len], common)?;
     }
+    let mut position = prefill_len;
 
     // Fast greedy path: device-side argmax avoids downloading vocab logits.
     if options.temperature <= 0.0 {
