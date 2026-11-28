@@ -423,6 +423,20 @@ the commands that produced them.
       persistent grouped GEMM for MoE, AMX kernels, tree-style speculative decoding, sliding-window
       attention with sinks, adaptive `nprobe` and FP16 IVF for vector search.
 
+### Phase 10 — Ollama / feature and performance parity
+
+- [ ] **P10-01** Feature parity with Ollama: `/api/generate`, `/api/chat`, `/api/tags`, `/api/show`,
+       `/api/pull`, model management and NDJSON streaming match Ollama's documented contract; an
+       unmodified Ollama client/SDK works unchanged.
+- [ ] **P10-02** Performance parity: quarrel-rs decode throughput and TTFT on the public Q4_K_M
+       models are within 20 % of Ollama on the same hardware; `scripts/bench_compare.py` is the
+       reproducible harness and publishes numbers in `docs/performance.md`.
+- [ ] **P10-03** Coherence parity: greedy generation on the golden prompts matches Ollama's
+       output within the documented tolerance; `scripts/bench_compare.py` gates CI.
+- [ ] **P10-04** Gemma 3 (270M) full GPU path: the `GpuForwardPass` produces bit-identical (within
+       tolerance) logits to the CPU path for Gemma 3 on real weights; covered by `real_models`
+       integration tests with `QUARREL_MODEL_DIR`.
+
 ---
 
 ## 5. Go → Rust parity matrix
