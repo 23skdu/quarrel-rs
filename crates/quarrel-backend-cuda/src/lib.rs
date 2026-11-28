@@ -8,7 +8,7 @@
 
 #![deny(missing_docs)]
 
-use cudarc::driver::{CudaContext, DriverError, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaContext, CudaFunction, DriverError, LaunchConfig, PushKernelArg};
 use cudarc::nvrtc::compile_ptx;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -143,13 +143,14 @@ __device__ float f16_to_f32(unsigned short h) {
 
 /// A handle to a single CUDA device.
 ///
-/// Cloning a handle shares the underlying context, PTX module cache, and VRAM
-/// accounting, so a `GpuForwardPass` and an `InferenceSession` can cheaply
-/// fork from one another without recompiling kernels.
+/// Cloning a handle shares the underlying context, PTX module/function cache,
+/// and VRAM accounting, so a `GpuForwardPass` and an `InferenceSession` can
+/// cheaply fork from one another without recompiling kernels.
 #[derive(Clone)]
 pub struct CudaDeviceHandle {
     ctx: Arc<CudaContext>,
     modules: Arc<Mutex<HashMap<String, Arc<cudarc::driver::CudaModule>>>>,
+    functions: Arc<Mutex<HashMap<&'static str, CudaFunction>>>,
     compiles: Arc<AtomicU64>,
     vram_allocated: Arc<AtomicU64>,
     vram_budget: Option<u64>,
@@ -162,6 +163,7 @@ impl CudaDeviceHandle {
         Ok(Self {
             ctx,
             modules: Arc::new(Mutex::new(HashMap::new())),
+            functions: Arc::new(Mutex::new(HashMap::new())),
             compiles: Arc::new(AtomicU64::new(0)),
             vram_allocated: Arc::new(AtomicU64::new(0)),
             vram_budget: None,
@@ -186,6 +188,7 @@ impl CudaDeviceHandle {
         Self {
             ctx: self.ctx.clone(),
             modules: self.modules.clone(),
+            functions: self.functions.clone(),
             compiles: self.compiles.clone(),
             vram_allocated: self.vram_allocated.clone(),
             vram_budget: budget_bytes,
@@ -326,8 +329,49 @@ impl CudaDeviceHandle {
         }
     }
 
+    /// Allocate zeroed `u32` device memory.
+    pub fn alloc_u32(&self, n: usize) -> Result<CudaSlice<u32>, CudaError> {
+        if n == 0 {
+            return Err(CudaError::InvalidInput(
+                "cannot allocate zero u32 elements".to_owned(),
+            ));
+        }
+        let bytes = (n * std::mem::size_of::<u32>()) as u64;
+        self.reserve_vram(bytes)?;
+        match self.ctx.default_stream().alloc_zeros::<u32>(n) {
+            Ok(slice) => Ok(slice),
+            Err(err) => {
+                self.release_vram_bytes(bytes);
+                Err(CudaError::from(err))
+            }
+        }
+    }
+
+    /// Copy host `f32` data into an existing device buffer without allocating.
+    pub fn copy_htod_into(&self, src: &[f32], dst: &mut CudaSlice<f32>) -> Result<(), CudaError> {
+        if src.len() != dst.len() {
+            return Err(CudaError::InvalidInput(format!(
+                "copy_htod_into length mismatch: src={}, dst={}",
+                src.len(),
+                dst.len()
+            )));
+        }
+        self.ctx
+            .default_stream()
+            .memcpy_htod(src, dst)
+            .map_err(CudaError::from)
+    }
+
     /// Download device memory to a host vector.
     pub fn download_f32(&self, s: &CudaSlice<f32>) -> Result<Vec<f32>, CudaError> {
+        self.ctx
+            .default_stream()
+            .clone_dtoh(s)
+            .map_err(CudaError::from)
+    }
+
+    /// Download device `u32` memory to a host vector.
+    pub fn download_u32(&self, s: &CudaSlice<u32>) -> Result<Vec<u32>, CudaError> {
         self.ctx
             .default_stream()
             .clone_dtoh(s)
@@ -374,6 +418,90 @@ impl CudaDeviceHandle {
         Ok(m)
     }
 
+    /// Fetch (or compile and cache once) a kernel [`CudaFunction`] with zero
+    /// per-launch string allocation on the hot path.
+    fn load_fn_cached(
+        &self,
+        key: &'static str,
+        fn_name: &'static str,
+        build_src: impl FnOnce() -> String,
+    ) -> Result<CudaFunction, CudaError> {
+        if let Some(f) = self
+            .functions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
+            .cloned()
+        {
+            return Ok(f);
+        }
+        let src = build_src();
+        let module = self.load_ptx_cached(key, &src)?;
+        let f = module
+            .load_function(fn_name)
+            .map_err(|e| CudaError::Driver(e.to_string()))?;
+        let mut fns = self
+            .functions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Ok(fns.entry(key).or_insert(f).clone())
+    }
+
+    /// Device-resident F32 matvec into a pre-allocated output buffer: `out = W @ x`.
+    pub fn matvec_f32_dev_into(
+        &self,
+        w: &CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), CudaError> {
+        let total = checked_matvec_elems(rows, cols)?;
+        if w.len() != total || x.len() != cols || out.len() != rows {
+            return Err(CudaError::InvalidInput(format!(
+                "matvec_f32 shape mismatch: w={}, x={}, out={}, expected w={}, x={}, out={}",
+                w.len(),
+                x.len(),
+                out.len(),
+                total,
+                cols,
+                rows
+            )));
+        }
+        let f = self.load_fn_cached("mv_f32_w", "mv_f32_w", || {
+            r#"
+extern "C" __global__ void mv_f32_w(const float* __restrict__ w, const float* __restrict__ x, float* __restrict__ out, int rows, int cols) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int i = blockIdx.x * 4 + warp_id;
+    if (i >= rows) return;
+    float acc = 0.0f;
+    long long base = (long long)i * (long long)cols;
+    for (int j = lane; j < cols; j += 32) {
+        acc += w[base + j] * x[j];
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    if (lane == 0) out[i] = acc;
+}
+"#
+            .to_owned()
+        })?;
+        let stream = self.ctx.default_stream();
+        let cfg = warp4_launch_cfg(rows);
+        let mut launch = stream.launch_builder(&f);
+        launch.arg(w);
+        launch.arg(x);
+        launch.arg(out);
+        let r = rows as i32;
+        let c = cols as i32;
+        launch.arg(&r);
+        launch.arg(&c);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        Ok(())
+    }
+
     /// Device-resident F32 matvec: `out = W @ x`, where `W` is `[rows, cols]` on device.
     pub fn matvec_f32_dev(
         &self,
@@ -382,43 +510,71 @@ impl CudaDeviceHandle {
         rows: usize,
         cols: usize,
     ) -> Result<CudaSlice<f32>, CudaError> {
+        checked_matvec_elems(rows, cols)?;
+        let mut d_out = self
+            .ctx
+            .default_stream()
+            .alloc_zeros::<f32>(rows)
+            .map_err(CudaError::from)?;
+        self.matvec_f32_dev_into(w, x, &mut d_out, rows, cols)?;
+        Ok(d_out)
+    }
+
+    /// Device-resident FP16 weights × FP32 activations matvec into `out`.
+    pub fn matvec_f16_dev_into(
+        &self,
+        w: &CudaSlice<u16>,
+        x: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), CudaError> {
         let total = checked_matvec_elems(rows, cols)?;
-        if w.len() != total || x.len() != cols {
+        if w.len() != total || x.len() != cols || out.len() != rows {
             return Err(CudaError::InvalidInput(format!(
-                "matvec_f32 shape mismatch: w={}, x={}, expected w={}, x={}",
+                "matvec_f16 shape mismatch: w={}, x={}, out={}, expected w={}, x={}, out={}",
                 w.len(),
                 x.len(),
+                out.len(),
                 total,
-                cols
+                cols,
+                rows
             )));
         }
-        let ptx = r#"
-extern "C" __global__ void mv_f32(const float* w, const float* x, float* out, int rows, int cols) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
+        let f = self.load_fn_cached("mv_f16_w", "mv_f16_w", || {
+            format!(
+                "{F16_TO_F32_DEVICE_FN}\n{}",
+                r#"
+extern "C" __global__ void mv_f16_w(const unsigned short* __restrict__ w, const float* __restrict__ x, float* __restrict__ out, int rows, int cols) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int i = blockIdx.x * 4 + warp_id;
     if (i >= rows) return;
     float acc = 0.0f;
     long long base = (long long)i * (long long)cols;
-    for (int j = 0; j < cols; j++) acc += w[base + j] * x[j];
-    out[i] = acc;
+    for (int j = lane; j < cols; j += 32) {
+        acc += f16_to_f32(w[base + j]) * x[j];
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    if (lane == 0) out[i] = acc;
 }
-"#;
-        let module = self.load_ptx_cached("mv_f32", ptx)?;
-        let f = module
-            .load_function("mv_f32")
-            .map_err(|e| CudaError::Driver(e.to_string()))?;
+"#
+            )
+        })?;
         let stream = self.ctx.default_stream();
-        let mut d_out = stream.alloc_zeros::<f32>(rows).map_err(CudaError::from)?;
-        let cfg = LaunchConfig::for_num_elems(rows as u32);
+        let cfg = warp4_launch_cfg(rows);
         let mut launch = stream.launch_builder(&f);
         launch.arg(w);
         launch.arg(x);
-        launch.arg(&mut d_out);
+        launch.arg(out);
         let r = rows as i32;
         let c = cols as i32;
         launch.arg(&r);
         launch.arg(&c);
         unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
-        Ok(d_out)
+        Ok(())
     }
 
     /// Device-resident FP16 weights × FP32 activations matvec (`out` is FP32).
@@ -432,46 +588,93 @@ extern "C" __global__ void mv_f32(const float* w, const float* x, float* out, in
         rows: usize,
         cols: usize,
     ) -> Result<CudaSlice<f32>, CudaError> {
-        let total = checked_matvec_elems(rows, cols)?;
-        if w.len() != total || x.len() != cols {
+        checked_matvec_elems(rows, cols)?;
+        let mut d_out = self
+            .ctx
+            .default_stream()
+            .alloc_zeros::<f32>(rows)
+            .map_err(CudaError::from)?;
+        self.matvec_f16_dev_into(w, x, &mut d_out, rows, cols)?;
+        Ok(d_out)
+    }
+
+    /// Device-resident Q4_K matvec into `out`, supporting aligned and straddling rows.
+    pub fn matvec_q4_k_dev_into(
+        &self,
+        w: &CudaSlice<u8>,
+        x: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), CudaError> {
+        validate_quant_shape("matvec_q4_k", w.len(), x.len(), rows, cols, 256, 144)?;
+        if out.len() != rows {
             return Err(CudaError::InvalidInput(format!(
-                "matvec_f16 shape mismatch: w={}, x={}, expected w={}, x={}",
-                w.len(),
-                x.len(),
-                total,
-                cols
+                "matvec_q4_k out length {} != rows {rows}",
+                out.len()
             )));
         }
-        let ptx = format!(
-            "{F16_TO_F32_DEVICE_FN}\n{}",
-            r#"
-extern "C" __global__ void mv_f16(const unsigned short* w, const float* x, float* out, int rows, int cols) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
+        let f = self.load_fn_cached("matvec_q4k_w", "matvec_q4k_w", || {
+            format!(
+                "{F16_TO_F32_DEVICE_FN}\n{}",
+                r#"
+extern "C" __global__ void matvec_q4k_w(const unsigned char* __restrict__ w, const float* __restrict__ x, float* __restrict__ out, int rows, int cols) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int i = blockIdx.x * 4 + warp_id;
     if (i >= rows) return;
+    long long row_start = (long long)i * (long long)cols;
+    long long row_end = row_start + (long long)cols;
+    long long b_start = row_start >> 8;
+    long long b_end = (row_end - 1) >> 8;
     float acc = 0.0f;
-    long long base = (long long)i * (long long)cols;
-    for (int j = 0; j < cols; j++) acc += f16_to_f32(w[base + j]) * x[j];
-    out[i] = acc;
+    for (long long b = b_start; b <= b_end; b++) {
+        const unsigned char* block = w + b * 144;
+        unsigned short dh = (unsigned short)block[0] | ((unsigned short)block[1] << 8);
+        unsigned short dmh = (unsigned short)block[2] | ((unsigned short)block[3] << 8);
+        float d = f16_to_f32(dh);
+        float dmin = f16_to_f32(dmh);
+        const unsigned char* packed = block + 4;
+        const unsigned char* qs = block + 16;
+        long long block_base = b << 8;
+        int n_begin = (row_start > block_base) ? (int)(row_start - block_base) : 0;
+        int n_end = (row_end < block_base + 256) ? (int)(row_end - block_base) : 256;
+        for (int n = n_begin + lane; n < n_end; n += 32) {
+            int gi = n >> 5;
+            unsigned char sc, m;
+            if (gi < 4) {
+                sc = packed[gi] & 0x3f;
+                m = packed[gi + 4] & 0x3f;
+            } else {
+                sc = (packed[gi + 4] & 0x0f) | ((packed[gi - 4] >> 6) << 4);
+                m = (packed[gi + 4] >> 4) | ((packed[gi] >> 6) << 4);
+            }
+            unsigned char byte = qs[32 * (n >> 6) + (n & 31)];
+            int q = ((n & 63) < 32) ? (byte & 0x0f) : (byte >> 4);
+            float wval = d * (float)sc * (float)q - dmin * (float)m;
+            acc += wval * x[(int)(block_base + n - row_start)];
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    if (lane == 0) out[i] = acc;
 }
 "#
-        );
-        let module = self.load_ptx_cached("mv_f16", &ptx)?;
-        let f = module
-            .load_function("mv_f16")
-            .map_err(|e| CudaError::Driver(e.to_string()))?;
+            )
+        })?;
         let stream = self.ctx.default_stream();
-        let mut d_out = stream.alloc_zeros::<f32>(rows).map_err(CudaError::from)?;
-        let cfg = LaunchConfig::for_num_elems(rows as u32);
+        let cfg = warp4_launch_cfg(rows);
         let mut launch = stream.launch_builder(&f);
         launch.arg(w);
         launch.arg(x);
-        launch.arg(&mut d_out);
+        launch.arg(out);
         let r = rows as i32;
         let c = cols as i32;
         launch.arg(&r);
         launch.arg(&c);
         unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
-        Ok(d_out)
+        Ok(())
     }
 
     /// Device-resident Q4_K matvec supporting both row-aligned (`cols % 256 == 0`)
@@ -485,68 +688,202 @@ extern "C" __global__ void mv_f16(const unsigned short* w, const float* x, float
         cols: usize,
     ) -> Result<CudaSlice<f32>, CudaError> {
         validate_quant_shape("matvec_q4_k", w.len(), x.len(), rows, cols, 256, 144)?;
-        let ptx = format!(
-            "{F16_TO_F32_DEVICE_FN}\n{}",
-            r#"
-extern "C" __global__ void matvec_q4k(const unsigned char* w, const float* x, float* out, int rows, int cols) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
+        let mut d_out = self
+            .ctx
+            .default_stream()
+            .alloc_zeros::<f32>(rows)
+            .map_err(CudaError::from)?;
+        self.matvec_q4_k_dev_into(w, x, &mut d_out, rows, cols)?;
+        Ok(d_out)
+    }
+
+    /// Device-resident Q5_0 matvec into `out`, supporting aligned and straddling rows.
+    ///
+    /// Matches `quarrel_gguf::matvec::decode_q5_0` (22-byte blocks: 2B f16 scale,
+    /// 4B little-endian high-bit mask, 16B low nibbles).
+    pub fn matvec_q5_0_dev_into(
+        &self,
+        w: &CudaSlice<u8>,
+        x: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), CudaError> {
+        validate_quant_shape("matvec_q5_0", w.len(), x.len(), rows, cols, 32, 22)?;
+        if out.len() != rows {
+            return Err(CudaError::InvalidInput(format!(
+                "matvec_q5_0 out length {} != rows {rows}",
+                out.len()
+            )));
+        }
+        let f = self.load_fn_cached("matvec_q5_0_w", "matvec_q5_0_w", || {
+            format!(
+                "{F16_TO_F32_DEVICE_FN}\n{}",
+                r#"
+extern "C" __global__ void matvec_q5_0_w(const unsigned char* __restrict__ w, const float* __restrict__ x, float* __restrict__ out, int rows, int cols) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int i = blockIdx.x * 4 + warp_id;
     if (i >= rows) return;
     long long row_start = (long long)i * (long long)cols;
-    long long row_end = row_start + (long long)cols;
-    long long b_start = row_start / 256;
-    long long b_end = (row_end - 1) / 256;
     float acc = 0.0f;
-    for (long long b = b_start; b <= b_end; b++) {
-        const unsigned char* block = w + b * 144;
-        float d = f16_to_f32(*(const unsigned short*)block);
-        float dmin = f16_to_f32(*(const unsigned short*)(block + 2));
-        const unsigned char* packed = block + 4;
-        const unsigned char* qs = block + 16;
-        float dl[8], ml[8];
-        for (int j = 0; j < 8; j++) {
-            unsigned char sc, m;
-            if (j < 4) {
-                sc = packed[j] & 0x3f;
-                m = packed[j + 4] & 0x3f;
-            } else {
-                sc = (packed[j + 4] & 0x0f) | ((packed[j - 4] >> 6) << 4);
-                m = (packed[j + 4] >> 4) | ((packed[j] >> 6) << 4);
-            }
-            dl[j] = d * (float)sc;
-            ml[j] = dmin * (float)m;
+    if ((cols & 31) == 0) {
+        long long b_base = row_start >> 5;
+        int nb = cols >> 5;
+        for (int b = 0; b < nb; b++) {
+            const unsigned char* block = w + (b_base + b) * 22;
+            unsigned short dh = (unsigned short)block[0] | ((unsigned short)block[1] << 8);
+            float d = f16_to_f32(dh);
+            unsigned int qh = (unsigned int)block[2]
+                | ((unsigned int)block[3] << 8)
+                | ((unsigned int)block[4] << 16)
+                | ((unsigned int)block[5] << 24);
+            const unsigned char* qs = block + 6;
+            int low_nib = (lane < 16) ? (qs[lane] & 0x0f) : (qs[lane - 16] >> 4);
+            int hi_bit = (int)(((qh >> lane) & 1u) << 4);
+            int q = (low_nib | hi_bit) - 16;
+            acc += (d * (float)q) * x[(b << 5) + lane];
         }
-        long long block_base = b * 256;
-        int n_begin = (row_start > block_base) ? (int)(row_start - block_base) : 0;
-        int n_end = (row_end < block_base + 256) ? (int)(row_end - block_base) : 256;
-        for (int n = n_begin; n < n_end; n++) {
-            unsigned char byte = qs[32 * (n / 64) + (n % 32)];
-            int q = (n % 64 < 32) ? (byte & 0x0f) : (byte >> 4);
-            int gi = n / 32;
-            float wval = dl[gi] * (float)q - ml[gi];
-            acc += wval * x[(int)(block_base + n - row_start)];
+    } else {
+        long long row_end = row_start + (long long)cols;
+        long long b_start = row_start >> 5;
+        long long b_end = (row_end - 1) >> 5;
+        for (long long b = b_start; b <= b_end; b++) {
+            const unsigned char* block = w + b * 22;
+            unsigned short dh = (unsigned short)block[0] | ((unsigned short)block[1] << 8);
+            float d = f16_to_f32(dh);
+            unsigned int qh = (unsigned int)block[2]
+                | ((unsigned int)block[3] << 8)
+                | ((unsigned int)block[4] << 16)
+                | ((unsigned int)block[5] << 24);
+            const unsigned char* qs = block + 6;
+            long long block_base = b << 5;
+            int n_begin = (row_start > block_base) ? (int)(row_start - block_base) : 0;
+            int n_end = (row_end < block_base + 32) ? (int)(row_end - block_base) : 32;
+            int j = n_begin + lane;
+            if (j < n_end) {
+                int low_nib = (j < 16) ? (qs[j] & 0x0f) : (qs[j - 16] >> 4);
+                int hi_bit = (int)(((qh >> j) & 1u) << 4);
+                int q = (low_nib | hi_bit) - 16;
+                acc += (d * (float)q) * x[(int)(block_base + j - row_start)];
+            }
         }
     }
-    out[i] = acc;
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    if (lane == 0) out[i] = acc;
 }
 "#
-        );
-        let module = self.load_ptx_cached("matvec_q4k", &ptx)?;
-        let f = module
-            .load_function("matvec_q4k")
-            .map_err(|e| CudaError::Driver(e.to_string()))?;
+            )
+        })?;
         let stream = self.ctx.default_stream();
-        let mut d_out = stream.alloc_zeros::<f32>(rows).map_err(CudaError::from)?;
-        let cfg = LaunchConfig::for_num_elems(rows as u32);
+        let cfg = warp4_launch_cfg(rows);
         let mut launch = stream.launch_builder(&f);
         launch.arg(w);
         launch.arg(x);
-        launch.arg(&mut d_out);
+        launch.arg(out);
         let r = rows as i32;
         let c = cols as i32;
         launch.arg(&r);
         launch.arg(&c);
         unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        Ok(())
+    }
+
+    /// Device-resident Q5_0 matvec supporting both row-aligned and row-straddling layouts.
+    pub fn matvec_q5_0_dev(
+        &self,
+        w: &CudaSlice<u8>,
+        x: &CudaSlice<f32>,
+        rows: usize,
+        cols: usize,
+    ) -> Result<CudaSlice<f32>, CudaError> {
+        validate_quant_shape("matvec_q5_0", w.len(), x.len(), rows, cols, 32, 22)?;
+        let mut d_out = self
+            .ctx
+            .default_stream()
+            .alloc_zeros::<f32>(rows)
+            .map_err(CudaError::from)?;
+        self.matvec_q5_0_dev_into(w, x, &mut d_out, rows, cols)?;
         Ok(d_out)
+    }
+
+    /// Device-resident Q8_0 matvec into `out`, supporting aligned and straddling rows.
+    pub fn matvec_q8_0_dev_into(
+        &self,
+        w: &CudaSlice<u8>,
+        x: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), CudaError> {
+        validate_quant_shape("matvec_q8_0", w.len(), x.len(), rows, cols, 32, 34)?;
+        if out.len() != rows {
+            return Err(CudaError::InvalidInput(format!(
+                "matvec_q8_0 out length {} != rows {rows}",
+                out.len()
+            )));
+        }
+        let f = self.load_fn_cached("matvec_q8_0_w", "matvec_q8_0_w", || {
+            format!(
+                "{F16_TO_F32_DEVICE_FN}\n{}",
+                r#"
+extern "C" __global__ void matvec_q8_0_w(const unsigned char* __restrict__ w, const float* __restrict__ x, float* __restrict__ out, int rows, int cols) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int i = blockIdx.x * 4 + warp_id;
+    if (i >= rows) return;
+    long long row_start = (long long)i * (long long)cols;
+    float acc = 0.0f;
+    if ((cols & 31) == 0) {
+        long long b_base = row_start >> 5;
+        int nb = cols >> 5;
+        for (int b = 0; b < nb; b++) {
+            const unsigned char* block = w + (b_base + b) * 34;
+            unsigned short dh = (unsigned short)block[0] | ((unsigned short)block[1] << 8);
+            float d = f16_to_f32(dh);
+            signed char q = ((const signed char*)(block + 2))[lane];
+            acc += (d * (float)q) * x[(b << 5) + lane];
+        }
+    } else {
+        long long row_end = row_start + (long long)cols;
+        long long b_start = row_start >> 5;
+        long long b_end = (row_end - 1) >> 5;
+        for (long long b = b_start; b <= b_end; b++) {
+            const unsigned char* block = w + b * 34;
+            unsigned short dh = (unsigned short)block[0] | ((unsigned short)block[1] << 8);
+            float d = f16_to_f32(dh);
+            const signed char* qs = (const signed char*)(block + 2);
+            long long block_base = b << 5;
+            int n_begin = (row_start > block_base) ? (int)(row_start - block_base) : 0;
+            int n_end = (row_end < block_base + 32) ? (int)(row_end - block_base) : 32;
+            int j = n_begin + lane;
+            if (j < n_end) {
+                acc += d * (float)qs[j] * x[(int)(block_base + j - row_start)];
+            }
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    if (lane == 0) out[i] = acc;
+}
+"#
+            )
+        })?;
+        let stream = self.ctx.default_stream();
+        let cfg = warp4_launch_cfg(rows);
+        let mut launch = stream.launch_builder(&f);
+        launch.arg(w);
+        launch.arg(x);
+        launch.arg(out);
+        let r = rows as i32;
+        let c = cols as i32;
+        launch.arg(&r);
+        launch.arg(&c);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        Ok(())
     }
 
     /// Device-resident Q8_0 matvec supporting both row-aligned and row-straddling layouts.
@@ -558,49 +895,92 @@ extern "C" __global__ void matvec_q4k(const unsigned char* w, const float* x, fl
         cols: usize,
     ) -> Result<CudaSlice<f32>, CudaError> {
         validate_quant_shape("matvec_q8_0", w.len(), x.len(), rows, cols, 32, 34)?;
-        let ptx = format!(
-            "{F16_TO_F32_DEVICE_FN}\n{}",
-            r#"
-extern "C" __global__ void matvec_q8_0(const unsigned char* w, const float* x, float* out, int rows, int cols) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
+        let mut d_out = self
+            .ctx
+            .default_stream()
+            .alloc_zeros::<f32>(rows)
+            .map_err(CudaError::from)?;
+        self.matvec_q8_0_dev_into(w, x, &mut d_out, rows, cols)?;
+        Ok(d_out)
+    }
+
+    /// Device-resident Q4_0 matvec into `out`, supporting aligned and straddling rows.
+    pub fn matvec_q4_0_dev_into(
+        &self,
+        w: &CudaSlice<u8>,
+        x: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), CudaError> {
+        validate_quant_shape("matvec_q4_0", w.len(), x.len(), rows, cols, 32, 18)?;
+        if out.len() != rows {
+            return Err(CudaError::InvalidInput(format!(
+                "matvec_q4_0 out length {} != rows {rows}",
+                out.len()
+            )));
+        }
+        let f = self.load_fn_cached("matvec_q4_0_w", "matvec_q4_0_w", || {
+            format!(
+                "{F16_TO_F32_DEVICE_FN}\n{}",
+                r#"
+extern "C" __global__ void matvec_q4_0_w(const unsigned char* __restrict__ w, const float* __restrict__ x, float* __restrict__ out, int rows, int cols) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int i = blockIdx.x * 4 + warp_id;
     if (i >= rows) return;
     long long row_start = (long long)i * (long long)cols;
-    long long row_end = row_start + (long long)cols;
-    long long b_start = row_start / 32;
-    long long b_end = (row_end - 1) / 32;
     float acc = 0.0f;
-    for (long long b = b_start; b <= b_end; b++) {
-        const unsigned char* block = w + b * 34;
-        float d = f16_to_f32(*(const unsigned short*)block);
-        const signed char* qs = (const signed char*)(block + 2);
-        long long block_base = b * 32;
-        int n_begin = (row_start > block_base) ? (int)(row_start - block_base) : 0;
-        int n_end = (row_end < block_base + 32) ? (int)(row_end - block_base) : 32;
-        for (int j = n_begin; j < n_end; j++) {
-            acc += d * (float)qs[j] * x[(int)(block_base + j - row_start)];
+    if ((cols & 31) == 0) {
+        long long b_base = row_start >> 5;
+        int nb = cols >> 5;
+        for (int b = 0; b < nb; b++) {
+            const unsigned char* block = w + (b_base + b) * 18;
+            unsigned short dh = (unsigned short)block[0] | ((unsigned short)block[1] << 8);
+            float d = f16_to_f32(dh);
+            const unsigned char* qs = block + 2;
+            int q = ((lane & 1) == 0) ? (qs[lane >> 1] & 0x0f) : (qs[lane >> 1] >> 4);
+            acc += (d * (float)(q - 8)) * x[(b << 5) + lane];
+        }
+    } else {
+        long long row_end = row_start + (long long)cols;
+        long long b_start = row_start >> 5;
+        long long b_end = (row_end - 1) >> 5;
+        for (long long b = b_start; b <= b_end; b++) {
+            const unsigned char* block = w + b * 18;
+            unsigned short dh = (unsigned short)block[0] | ((unsigned short)block[1] << 8);
+            float d = f16_to_f32(dh);
+            const unsigned char* qs = block + 2;
+            long long block_base = b << 5;
+            int n_begin = (row_start > block_base) ? (int)(row_start - block_base) : 0;
+            int n_end = (row_end < block_base + 32) ? (int)(row_end - block_base) : 32;
+            int j = n_begin + lane;
+            if (j < n_end) {
+                int q = ((j & 1) == 0) ? (qs[j >> 1] & 0x0f) : (qs[j >> 1] >> 4);
+                acc += (d * (float)(q - 8)) * x[(int)(block_base + j - row_start)];
+            }
         }
     }
-    out[i] = acc;
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    if (lane == 0) out[i] = acc;
 }
 "#
-        );
-        let module = self.load_ptx_cached("matvec_q8_0", &ptx)?;
-        let f = module
-            .load_function("matvec_q8_0")
-            .map_err(|e| CudaError::Driver(e.to_string()))?;
+            )
+        })?;
         let stream = self.ctx.default_stream();
-        let mut d_out = stream.alloc_zeros::<f32>(rows).map_err(CudaError::from)?;
-        let cfg = LaunchConfig::for_num_elems(rows as u32);
+        let cfg = warp4_launch_cfg(rows);
         let mut launch = stream.launch_builder(&f);
         launch.arg(w);
         launch.arg(x);
-        launch.arg(&mut d_out);
+        launch.arg(out);
         let r = rows as i32;
         let c = cols as i32;
         launch.arg(&r);
         launch.arg(&c);
         unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
-        Ok(d_out)
+        Ok(())
     }
 
     /// Device-resident Q4_0 matvec supporting both row-aligned and row-straddling layouts.
@@ -612,51 +992,93 @@ extern "C" __global__ void matvec_q8_0(const unsigned char* w, const float* x, f
         cols: usize,
     ) -> Result<CudaSlice<f32>, CudaError> {
         validate_quant_shape("matvec_q4_0", w.len(), x.len(), rows, cols, 32, 18)?;
-        let ptx = format!(
-            "{F16_TO_F32_DEVICE_FN}\n{}",
-            r#"
-extern "C" __global__ void matvec_q4_0(const unsigned char* w, const float* x, float* out, int rows, int cols) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
+        let mut d_out = self
+            .ctx
+            .default_stream()
+            .alloc_zeros::<f32>(rows)
+            .map_err(CudaError::from)?;
+        self.matvec_q4_0_dev_into(w, x, &mut d_out, rows, cols)?;
+        Ok(d_out)
+    }
+
+    /// Device-resident Q6_K matvec into `out`, supporting aligned and straddling rows.
+    pub fn matvec_q6_k_dev_into(
+        &self,
+        w: &CudaSlice<u8>,
+        x: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), CudaError> {
+        validate_quant_shape("matvec_q6_k", w.len(), x.len(), rows, cols, 256, 210)?;
+        if out.len() != rows {
+            return Err(CudaError::InvalidInput(format!(
+                "matvec_q6_k out length {} != rows {rows}",
+                out.len()
+            )));
+        }
+        let f = self.load_fn_cached("matvec_q6k_w", "matvec_q6k_w", || {
+            format!(
+                "{F16_TO_F32_DEVICE_FN}\n{}",
+                r#"
+extern "C" __global__ void matvec_q6k_w(const unsigned char* __restrict__ w, const float* __restrict__ x, float* __restrict__ out, int rows, int cols) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int i = blockIdx.x * 4 + warp_id;
     if (i >= rows) return;
     long long row_start = (long long)i * (long long)cols;
     long long row_end = row_start + (long long)cols;
-    long long b_start = row_start / 32;
-    long long b_end = (row_end - 1) / 32;
+    long long b_start = row_start >> 8;
+    long long b_end = (row_end - 1) >> 8;
     float acc = 0.0f;
     for (long long b = b_start; b <= b_end; b++) {
-        const unsigned char* block = w + b * 18;
-        float d = f16_to_f32(*(const unsigned short*)block);
-        const unsigned char* qs = block + 2;
-        long long block_base = b * 32;
+        const unsigned char* block = w + b * 210;
+        const unsigned char* ql = block;
+        const unsigned char* qh = block + 128;
+        const signed char* sc = (const signed char*)(block + 192);
+        unsigned short dh = (unsigned short)block[208] | ((unsigned short)block[209] << 8);
+        float d = f16_to_f32(dh);
+        long long block_base = b << 8;
         int n_begin = (row_start > block_base) ? (int)(row_start - block_base) : 0;
-        int n_end = (row_end < block_base + 32) ? (int)(row_end - block_base) : 32;
-        for (int j = n_begin; j < n_end; j++) {
-            int q = (j % 2 == 0) ? (qs[j / 2] & 0x0f) : (qs[j / 2] >> 4);
-            float wval = d * (float)(q - 8);
-            acc += wval * x[(int)(block_base + j - row_start)];
+        int n_end = (row_end < block_base + 256) ? (int)(row_end - block_base) : 256;
+        for (int n = n_begin + lane; n < n_end; n += 32) {
+            int half = n >> 7;
+            int q_lane = (n & 127) >> 5;
+            int l = n & 31;
+            int low, high_shift, scale_delta;
+            if (q_lane == 0) { low = ql[64 * half + l] & 0x0f; high_shift = 0; scale_delta = 0; }
+            else if (q_lane == 1) { low = ql[64 * half + 32 + l] & 0x0f; high_shift = 2; scale_delta = 2; }
+            else if (q_lane == 2) { low = ql[64 * half + l] >> 4; high_shift = 4; scale_delta = 4; }
+            else { low = ql[64 * half + 32 + l] >> 4; high_shift = 6; scale_delta = 6; }
+            int qh_idx = 32 * half + l;
+            int high = (qh[qh_idx] >> high_shift) & 0x03;
+            int q = (low | (high << 4)) - 32;
+            int scale_idx = 8 * half + (l >> 4) + scale_delta;
+            float scale = (float)sc[scale_idx];
+            float wval = d * scale * (float)q;
+            acc += wval * x[(int)(block_base + n - row_start)];
         }
     }
-    out[i] = acc;
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    if (lane == 0) out[i] = acc;
 }
 "#
-        );
-        let module = self.load_ptx_cached("matvec_q4_0", &ptx)?;
-        let f = module
-            .load_function("matvec_q4_0")
-            .map_err(|e| CudaError::Driver(e.to_string()))?;
+            )
+        })?;
         let stream = self.ctx.default_stream();
-        let mut d_out = stream.alloc_zeros::<f32>(rows).map_err(CudaError::from)?;
-        let cfg = LaunchConfig::for_num_elems(rows as u32);
+        let cfg = warp4_launch_cfg(rows);
         let mut launch = stream.launch_builder(&f);
         launch.arg(w);
         launch.arg(x);
-        launch.arg(&mut d_out);
+        launch.arg(out);
         let r = rows as i32;
         let c = cols as i32;
         launch.arg(&r);
         launch.arg(&c);
         unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
-        Ok(d_out)
+        Ok(())
     }
 
     /// Device-resident Q6_K matvec supporting both row-aligned and row-straddling layouts.
@@ -668,65 +1090,81 @@ extern "C" __global__ void matvec_q4_0(const unsigned char* w, const float* x, f
         cols: usize,
     ) -> Result<CudaSlice<f32>, CudaError> {
         validate_quant_shape("matvec_q6_k", w.len(), x.len(), rows, cols, 256, 210)?;
-        let ptx = format!(
-            "{F16_TO_F32_DEVICE_FN}\n{}",
-            r#"
-extern "C" __global__ void matvec_q6k(const unsigned char* w, const float* x, float* out, int rows, int cols) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= rows) return;
-    long long row_start = (long long)i * (long long)cols;
-    long long row_end = row_start + (long long)cols;
-    long long b_start = row_start / 256;
-    long long b_end = (row_end - 1) / 256;
-    float acc = 0.0f;
-    for (long long b = b_start; b <= b_end; b++) {
-        const unsigned char* block = w + b * 210;
-        const unsigned char* ql = block;
-        const unsigned char* qh = block + 128;
-        const signed char* sc = (const signed char*)(block + 192);
-        float d = f16_to_f32(*(const unsigned short*)(block + 208));
-        long long block_base = b * 256;
-        int n_begin = (row_start > block_base) ? (int)(row_start - block_base) : 0;
-        int n_end = (row_end < block_base + 256) ? (int)(row_end - block_base) : 256;
-        for (int n = n_begin; n < n_end; n++) {
-            int half = n / 128;
-            int lane = (n % 128) / 32;
-            int l = n % 32;
-            int low, high_shift, scale_delta;
-            if (lane == 0) { low = ql[64 * half + l] & 0x0f; high_shift = 0; scale_delta = 0; }
-            else if (lane == 1) { low = ql[64 * half + 32 + l] & 0x0f; high_shift = 2; scale_delta = 2; }
-            else if (lane == 2) { low = ql[64 * half + l] >> 4; high_shift = 4; scale_delta = 4; }
-            else { low = ql[64 * half + 32 + l] >> 4; high_shift = 6; scale_delta = 6; }
-            int qh_idx = 32 * half + l;
-            int high = (qh[qh_idx] >> high_shift) & 0x03;
-            int q = (low | (high << 4)) - 32;
-            int scale_idx = 8 * half + l / 16 + scale_delta;
-            float scale = (float)((signed char)sc[scale_idx]);
-            float wval = d * scale * (float)q;
-            acc += wval * x[(int)(block_base + n - row_start)];
-        }
+        let mut d_out = self
+            .ctx
+            .default_stream()
+            .alloc_zeros::<f32>(rows)
+            .map_err(CudaError::from)?;
+        self.matvec_q6_k_dev_into(w, x, &mut d_out, rows, cols)?;
+        Ok(d_out)
     }
-    out[i] = acc;
+
+    /// Device-resident RMSNorm into `out`: `out = x / sqrt(mean(x^2) + eps) * w`.
+    pub fn rmsnorm_dev_into(
+        &self,
+        x: &CudaSlice<f32>,
+        w: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        eps: f32,
+        n: usize,
+    ) -> Result<(), CudaError> {
+        if n == 0 || x.len() != n || w.len() != n || out.len() != n {
+            return Err(CudaError::InvalidInput(format!(
+                "rmsnorm_dev shape mismatch: x={}, w={}, out={}, n={n}",
+                x.len(),
+                w.len(),
+                out.len()
+            )));
+        }
+        let f = self.load_fn_cached("rmsnorm_d_w", "rmsnorm_d_w", || {
+            r#"
+extern "C" __global__ void rmsnorm_d_w(const float* __restrict__ xin, const float* __restrict__ w, float* __restrict__ xout, int n, float eps) {
+    __shared__ float warp_sums[8];
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    float local = 0.0f;
+    for (int i = tid; i < n; i += blockDim.x) {
+        float v = xin[i];
+        local += v * v;
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        local += __shfl_down_sync(0xffffffffu, local, off);
+    }
+    if (lane == 0) warp_sums[warp_id] = local;
+    __syncthreads();
+    float total = 0.0f;
+    if (warp_id == 0) {
+        total = (lane < (blockDim.x >> 5)) ? warp_sums[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) {
+            total += __shfl_down_sync(0xffffffffu, total, off);
+        }
+        if (lane == 0) warp_sums[0] = rsqrtf(total / (float)n + eps);
+    }
+    __syncthreads();
+    float scale = warp_sums[0];
+    for (int i = tid; i < n; i += blockDim.x) {
+        xout[i] = (xin[i] * scale) * w[i];
+    }
 }
 "#
-        );
-        let module = self.load_ptx_cached("matvec_q6k", &ptx)?;
-        let f = module
-            .load_function("matvec_q6k")
-            .map_err(|e| CudaError::Driver(e.to_string()))?;
+            .to_owned()
+        })?;
         let stream = self.ctx.default_stream();
-        let mut d_out = stream.alloc_zeros::<f32>(rows).map_err(CudaError::from)?;
-        let cfg = LaunchConfig::for_num_elems(rows as u32);
+        let cfg = LaunchConfig {
+            grid_dim: (1, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
         let mut launch = stream.launch_builder(&f);
-        launch.arg(w);
         launch.arg(x);
-        launch.arg(&mut d_out);
-        let r = rows as i32;
-        let c = cols as i32;
-        launch.arg(&r);
-        launch.arg(&c);
+        launch.arg(w);
+        launch.arg(out);
+        let ni = n as i32;
+        launch.arg(&ni);
+        launch.arg(&eps);
         unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
-        Ok(d_out)
+        Ok(())
     }
 
     /// Device-resident RMSNorm: returns `x / sqrt(mean(x^2) + eps) * w`.
@@ -737,45 +1175,15 @@ extern "C" __global__ void matvec_q6k(const unsigned char* w, const float* x, fl
         eps: f32,
         n: usize,
     ) -> Result<CudaSlice<f32>, CudaError> {
-        if n == 0 || x.len() != n || w.len() != n {
-            return Err(CudaError::InvalidInput(format!(
-                "rmsnorm_dev shape mismatch: x={}, w={}, n={n}",
-                x.len(),
-                w.len()
-            )));
+        if n == 0 {
+            return Err(CudaError::InvalidInput("rmsnorm_dev n must be > 0".into()));
         }
-        let ptx = r#"
-extern "C" __global__ void rmsnorm_d(const float* xin, const float* w, float* xout, int n, float eps) {
-    __shared__ float ssum;
-    if (threadIdx.x == 0) ssum = 0.0f;
-    __syncthreads();
-    float local = 0.0f;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) local += xin[i] * xin[i];
-    atomicAdd(&ssum, local);
-    __syncthreads();
-    float scale = rsqrtf(ssum / (float)n + eps);
-    for (int i = threadIdx.x; i < n; i += blockDim.x) xout[i] = (xin[i] * scale) * w[i];
-}
-"#;
-        let module = self.load_ptx_cached("rmsnorm_d", ptx)?;
-        let f = module
-            .load_function("rmsnorm_d")
-            .map_err(|e| CudaError::Driver(e.to_string()))?;
-        let stream = self.ctx.default_stream();
-        let mut d_out = stream.alloc_zeros::<f32>(n).map_err(CudaError::from)?;
-        let cfg = LaunchConfig {
-            grid_dim: (1, 1, 1),
-            block_dim: (256, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let mut launch = stream.launch_builder(&f);
-        launch.arg(x);
-        launch.arg(w);
-        launch.arg(&mut d_out);
-        let ni = n as i32;
-        launch.arg(&ni);
-        launch.arg(&eps);
-        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        let mut d_out = self
+            .ctx
+            .default_stream()
+            .alloc_zeros::<f32>(n)
+            .map_err(CudaError::from)?;
+        self.rmsnorm_dev_into(x, w, &mut d_out, eps, n)?;
         Ok(d_out)
     }
 
@@ -797,26 +1205,42 @@ extern "C" __global__ void rmsnorm_d(const float* xin, const float* w, float* xo
                 w.len()
             )));
         }
-        let ptx = r#"
-extern "C" __global__ void head_rmsnorm_d(float* data, const float* w, int heads, int head_dim, float eps) {
+        let f = self.load_fn_cached("head_rmsnorm_d_w", "head_rmsnorm_d_w", || {
+            r#"
+extern "C" __global__ void head_rmsnorm_d_w(float* __restrict__ data, const float* __restrict__ w, int heads, int head_dim, float eps) {
     int h = blockIdx.x;
     if (h >= heads) return;
-    __shared__ float ssum;
-    if (threadIdx.x == 0) ssum = 0.0f;
-    __syncthreads();
+    __shared__ float warp_sums[4];
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
     float* row = data + h * head_dim;
     float local = 0.0f;
-    for (int i = threadIdx.x; i < head_dim; i += blockDim.x) local += row[i] * row[i];
-    atomicAdd(&ssum, local);
+    for (int i = tid; i < head_dim; i += blockDim.x) {
+        float v = row[i];
+        local += v * v;
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        local += __shfl_down_sync(0xffffffffu, local, off);
+    }
+    if (lane == 0) warp_sums[warp_id] = local;
     __syncthreads();
-    float scale = rsqrtf(ssum / (float)head_dim + eps);
-    for (int i = threadIdx.x; i < head_dim; i += blockDim.x) row[i] = (row[i] * scale) * w[i];
+    if (warp_id == 0) {
+        float tot = (lane < 4) ? warp_sums[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) {
+            tot += __shfl_down_sync(0xffffffffu, tot, off);
+        }
+        if (lane == 0) warp_sums[0] = rsqrtf(tot / (float)head_dim + eps);
+    }
+    __syncthreads();
+    float scale = warp_sums[0];
+    for (int i = tid; i < head_dim; i += blockDim.x) {
+        row[i] = (row[i] * scale) * w[i];
+    }
 }
-"#;
-        let module = self.load_ptx_cached("head_rmsnorm_d", ptx)?;
-        let f = module
-            .load_function("head_rmsnorm_d")
-            .map_err(|e| CudaError::Driver(e.to_string()))?;
+"#
+            .to_owned()
+        })?;
         let stream = self.ctx.default_stream();
         let cfg = LaunchConfig {
             grid_dim: (heads as u32, 1, 1),
@@ -866,8 +1290,9 @@ extern "C" __global__ void head_rmsnorm_d(float* data, const float* w, int heads
                 "rope_dev theta must be finite and positive, got {theta}"
             )));
         }
-        let ptx = if neox {
-            r#"
+        let f = if neox {
+            self.load_fn_cached("rope_neox_d", "rope_neox", || {
+                r#"
 extern "C" __global__ void rope_neox(float* data, int heads, int head_dim, int rotary_dim, int position, float theta) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int half = rotary_dim / 2;
@@ -886,8 +1311,11 @@ extern "C" __global__ void rope_neox(float* data, int heads, int head_dim, int r
     data[base + half + i] = x0 * s + x1 * c;
 }
 "#
+                .to_owned()
+            })?
         } else {
-            r#"
+            self.load_fn_cached("rope_inter_d", "rope_interleaved", || {
+                r#"
 extern "C" __global__ void rope_interleaved(float* data, int heads, int head_dim, int rotary_dim, int position, float theta) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int half = rotary_dim / 2;
@@ -906,17 +1334,9 @@ extern "C" __global__ void rope_interleaved(float* data, int heads, int head_dim
     data[base + 1] = x0 * s + x1 * c;
 }
 "#
+                .to_owned()
+            })?
         };
-        let name = if neox { "rope_neox_d" } else { "rope_inter_d" };
-        let fname = if neox {
-            "rope_neox"
-        } else {
-            "rope_interleaved"
-        };
-        let module = self.load_ptx_cached(name, ptx)?;
-        let f = module
-            .load_function(fname)
-            .map_err(|e| CudaError::Driver(e.to_string()))?;
         let stream = self.ctx.default_stream();
         let nthreads = heads * (rotary_dim / 2);
         let cfg = LaunchConfig::for_num_elems(nthreads as u32);
@@ -943,7 +1363,8 @@ extern "C" __global__ void rope_interleaved(float* data, int heads, int head_dim
                 "silu_dev requires non-empty input".to_owned(),
             ));
         }
-        let ptx = r#"
+        let f = self.load_fn_cached("silu_d", "silu_d", || {
+            r#"
 extern "C" __global__ void silu_d(float* x, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
@@ -951,15 +1372,53 @@ extern "C" __global__ void silu_d(float* x, int n) {
         x[i] = v / (1.0f + expf(-v));
     }
 }
-"#;
-        let module = self.load_ptx_cached("silu_d", ptx)?;
-        let f = module
-            .load_function("silu_d")
-            .map_err(|e| CudaError::Driver(e.to_string()))?;
+"#
+            .to_owned()
+        })?;
         let stream = self.ctx.default_stream();
         let cfg = LaunchConfig::for_num_elems(n as u32);
         let mut launch = stream.launch_builder(&f);
         launch.arg(x);
+        let ni = n as i32;
+        launch.arg(&ni);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        Ok(())
+    }
+
+    /// Device-resident SwiGLU activation into `out`: `out[i] = silu(gate[i]) * up[i]`.
+    pub fn swiglu_dev_into(
+        &self,
+        gate: &CudaSlice<f32>,
+        up: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        n: usize,
+    ) -> Result<(), CudaError> {
+        if n == 0 || gate.len() != n || up.len() != n || out.len() != n {
+            return Err(CudaError::InvalidInput(format!(
+                "swiglu_dev length mismatch: gate={}, up={}, out={}, n={n}",
+                gate.len(),
+                up.len(),
+                out.len()
+            )));
+        }
+        let f = self.load_fn_cached("swiglu_d", "swiglu_d", || {
+            r#"
+extern "C" __global__ void swiglu_d(const float* __restrict__ gate, const float* __restrict__ up, float* __restrict__ out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float g = gate[i];
+        out[i] = (g / (1.0f + expf(-g))) * up[i];
+    }
+}
+"#
+            .to_owned()
+        })?;
+        let stream = self.ctx.default_stream();
+        let cfg = LaunchConfig::for_num_elems(n as u32);
+        let mut launch = stream.launch_builder(&f);
+        launch.arg(gate);
+        launch.arg(up);
+        launch.arg(out);
         let ni = n as i32;
         launch.arg(&ni);
         unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
@@ -973,37 +1432,58 @@ extern "C" __global__ void silu_d(float* x, int n) {
         up: &CudaSlice<f32>,
         n: usize,
     ) -> Result<CudaSlice<f32>, CudaError> {
-        if n == 0 || gate.len() != n || up.len() != n {
+        if n == 0 {
+            return Err(CudaError::InvalidInput("swiglu_dev n must be > 0".into()));
+        }
+        let mut d_out = self
+            .ctx
+            .default_stream()
+            .alloc_zeros::<f32>(n)
+            .map_err(CudaError::from)?;
+        self.swiglu_dev_into(gate, up, &mut d_out, n)?;
+        Ok(d_out)
+    }
+
+    /// Device-resident GeGLU-tanh activation into `out` for Gemma 3.
+    pub fn geglu_tanh_dev_into(
+        &self,
+        gate: &CudaSlice<f32>,
+        up: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        n: usize,
+    ) -> Result<(), CudaError> {
+        if n == 0 || gate.len() != n || up.len() != n || out.len() != n {
             return Err(CudaError::InvalidInput(format!(
-                "swiglu_dev length mismatch: gate={}, up={}, n={n}",
+                "geglu_tanh_dev length mismatch: gate={}, up={}, out={}, n={n}",
                 gate.len(),
-                up.len()
+                up.len(),
+                out.len()
             )));
         }
-        let ptx = r#"
-extern "C" __global__ void swiglu_d(const float* gate, const float* up, float* out, int n) {
+        let f = self.load_fn_cached("geglu_tanh_d", "geglu_tanh_d", || {
+            r#"
+extern "C" __global__ void geglu_tanh_d(const float* __restrict__ gate, const float* __restrict__ up, float* __restrict__ out, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         float g = gate[i];
-        out[i] = (g / (1.0f + expf(-g))) * up[i];
+        double inner = 0.7978845608028654 * (double)(g + 0.044715f * g * g * g);
+        float gelu = 0.5f * g * (1.0f + (float)tanh(inner));
+        out[i] = gelu * up[i];
     }
 }
-"#;
-        let module = self.load_ptx_cached("swiglu_d", ptx)?;
-        let f = module
-            .load_function("swiglu_d")
-            .map_err(|e| CudaError::Driver(e.to_string()))?;
+"#
+            .to_owned()
+        })?;
         let stream = self.ctx.default_stream();
-        let mut d_out = stream.alloc_zeros::<f32>(n).map_err(CudaError::from)?;
         let cfg = LaunchConfig::for_num_elems(n as u32);
         let mut launch = stream.launch_builder(&f);
         launch.arg(gate);
         launch.arg(up);
-        launch.arg(&mut d_out);
+        launch.arg(out);
         let ni = n as i32;
         launch.arg(&ni);
         unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
-        Ok(d_out)
+        Ok(())
     }
 
     /// Device-resident GeGLU-tanh activation for Gemma 3:
@@ -1014,38 +1494,17 @@ extern "C" __global__ void swiglu_d(const float* gate, const float* up, float* o
         up: &CudaSlice<f32>,
         n: usize,
     ) -> Result<CudaSlice<f32>, CudaError> {
-        if n == 0 || gate.len() != n || up.len() != n {
-            return Err(CudaError::InvalidInput(format!(
-                "geglu_tanh_dev length mismatch: gate={}, up={}, n={n}",
-                gate.len(),
-                up.len()
-            )));
+        if n == 0 {
+            return Err(CudaError::InvalidInput(
+                "geglu_tanh_dev n must be > 0".into(),
+            ));
         }
-        let ptx = r#"
-extern "C" __global__ void geglu_tanh_d(const float* gate, const float* up, float* out, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {
-        float g = gate[i];
-        double inner = 0.7978845608028654 * (double)(g + 0.044715f * g * g * g);
-        float gelu = 0.5f * g * (1.0f + (float)tanh(inner));
-        out[i] = gelu * up[i];
-    }
-}
-"#;
-        let module = self.load_ptx_cached("geglu_tanh_d", ptx)?;
-        let f = module
-            .load_function("geglu_tanh_d")
-            .map_err(|e| CudaError::Driver(e.to_string()))?;
-        let stream = self.ctx.default_stream();
-        let mut d_out = stream.alloc_zeros::<f32>(n).map_err(CudaError::from)?;
-        let cfg = LaunchConfig::for_num_elems(n as u32);
-        let mut launch = stream.launch_builder(&f);
-        launch.arg(gate);
-        launch.arg(up);
-        launch.arg(&mut d_out);
-        let ni = n as i32;
-        launch.arg(&ni);
-        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        let mut d_out = self
+            .ctx
+            .default_stream()
+            .alloc_zeros::<f32>(n)
+            .map_err(CudaError::from)?;
+        self.geglu_tanh_dev_into(gate, up, &mut d_out, n)?;
         Ok(d_out)
     }
 
@@ -1063,18 +1522,15 @@ extern "C" __global__ void geglu_tanh_d(const float* gate, const float* up, floa
                 b.len()
             )));
         }
-        let module = self.load_ptx_cached(
-            "vadd",
+        let f = self.load_fn_cached("vadd", "vadd", || {
             r#"
 extern "C" __global__ void vadd(const float* a, const float* b, float* out, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = a[i] + b[i];
 }
-"#,
-        )?;
-        let f = module
-            .load_function("vadd")
-            .map_err(|err| CudaError::Driver(err.to_string()))?;
+"#
+            .to_owned()
+        })?;
         let stream = self.ctx.default_stream();
         let mut d_out = stream.alloc_zeros::<f32>(n).map_err(CudaError::from)?;
         let cfg = LaunchConfig::for_num_elems(n as u32);
@@ -1102,18 +1558,15 @@ extern "C" __global__ void vadd(const float* a, const float* b, float* out, int 
                 rhs.len()
             )));
         }
-        let module = self.load_ptx_cached(
-            "add_assign_d",
+        let f = self.load_fn_cached("add_assign_d", "add_assign_d", || {
             r#"
 extern "C" __global__ void add_assign_d(float* dst, const float* rhs, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] += rhs[i];
 }
-"#,
-        )?;
-        let f = module
-            .load_function("add_assign_d")
-            .map_err(|err| CudaError::Driver(err.to_string()))?;
+"#
+            .to_owned()
+        })?;
         let stream = self.ctx.default_stream();
         let cfg = LaunchConfig::for_num_elems(n as u32);
         let mut launch = stream.launch_builder(&f);
@@ -1133,18 +1586,15 @@ extern "C" __global__ void add_assign_d(float* dst, const float* rhs, int n) {
                 "scale_in_place_dev requires non-empty input".to_owned(),
             ));
         }
-        let module = self.load_ptx_cached(
-            "scale_d",
+        let f = self.load_fn_cached("scale_d", "scale_d", || {
             r#"
 extern "C" __global__ void scale_d(float* x, float scale, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] *= scale;
 }
-"#,
-        )?;
-        let f = module
-            .load_function("scale_d")
-            .map_err(|err| CudaError::Driver(err.to_string()))?;
+"#
+            .to_owned()
+        })?;
         let stream = self.ctx.default_stream();
         let cfg = LaunchConfig::for_num_elems(n as u32);
         let mut launch = stream.launch_builder(&f);
@@ -1181,18 +1631,15 @@ extern "C" __global__ void scale_d(float* x, float scale, int n) {
                 cache.len()
             )));
         }
-        let module = self.load_ptx_cached(
-            "kv_write_d",
+        let f = self.load_fn_cached("kv_write_d", "kv_write_d", || {
             r#"
 extern "C" __global__ void kv_write_d(float* cache, const float* src, long long offset, int dim) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < dim) cache[offset + i] = src[i];
 }
-"#,
-        )?;
-        let f = module
-            .load_function("kv_write_d")
-            .map_err(|err| CudaError::Driver(err.to_string()))?;
+"#
+            .to_owned()
+        })?;
         let stream = self.ctx.default_stream();
         let cfg = LaunchConfig::for_num_elems(dim as u32);
         let mut launch = stream.launch_builder(&f);
@@ -1206,24 +1653,25 @@ extern "C" __global__ void kv_write_d(float* cache, const float* src, long long 
         Ok(())
     }
 
-    /// Device-resident sliding-window multi-head attention over `[start_pos, seq_len)`.
+    /// Device-resident sliding-window multi-head attention into `out` over `[start_pos, seq_len)`.
     ///
-    /// Uses a 2-pass numerically stable softmax in registers with zero device
-    /// `malloc`, avoiding CUDA heap exhaustion on long contexts.
+    /// Uses one warp (32 lanes) per head with 2-pass numerically stable softmax and
+    /// zero device `malloc`.
     // Mirrors the multi-head attention kernel's explicit geometry parameters.
     #[allow(clippy::too_many_arguments)]
-    pub fn attention_window_dev(
+    pub fn attention_window_dev_into(
         &self,
         q: &CudaSlice<f32>,
         keys: &CudaSlice<f32>,
         values: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
         num_heads: usize,
         num_kv_heads: usize,
         head_dim: usize,
         start_pos: usize,
         seq_len: usize,
         scale: f32,
-    ) -> Result<CudaSlice<f32>, CudaError> {
+    ) -> Result<(), CudaError> {
         if num_heads == 0
             || num_kv_heads == 0
             || head_dim == 0
@@ -1240,74 +1688,86 @@ extern "C" __global__ void kv_write_d(float* cache, const float* src, long long 
         let kv_needed = seq_len.checked_mul(kv_step).ok_or_else(|| {
             CudaError::InvalidInput("attention_window_dev kv size overflow".to_owned())
         })?;
-        if q.len() != out_size || keys.len() < kv_needed || values.len() < kv_needed {
+        if q.len() != out_size
+            || out.len() != out_size
+            || keys.len() < kv_needed
+            || values.len() < kv_needed
+        {
             return Err(CudaError::InvalidInput(format!(
-                "attention_window_dev buffer mismatch: q={} (need {out_size}), k={} (need >={kv_needed}), v={} (need >={kv_needed})",
+                "attention_window_dev buffer mismatch: q={} out={} (need {out_size}), k={} (need >={kv_needed}), v={} (need >={kv_needed})",
                 q.len(),
+                out.len(),
                 keys.len(),
                 values.len()
             )));
         }
-        let ptx = r#"
-extern "C" __global__ void attn_window_d(
-    const float* q, const float* K, const float* V, float* out,
+        let f = self.load_fn_cached("attn_window_d_w", "attn_window_d_w", || {
+            r#"
+extern "C" __global__ void attn_window_d_w(
+    const float* __restrict__ q, const float* __restrict__ K, const float* __restrict__ V, float* __restrict__ out,
     int num_heads, int num_kv_heads, int head_dim, int start_pos, int seq_len, float scale) {
     int h = blockIdx.x;
     if (h >= num_heads) return;
-    if (threadIdx.x != 0) return;
+    int lane = threadIdx.x & 31;
     int kv_head = h / (num_heads / num_kv_heads);
     int hd = head_dim;
     long long kv_stride = (long long)num_kv_heads * (long long)hd;
-    // Pass 1: find maximum logit over [start_pos, seq_len) with O(1) state.
+    const float* qh = q + (long long)h * (long long)hd;
+    float* outh = out + (long long)h * (long long)hd;
+
+    // Pass 1: find maximum logit over [start_pos, seq_len).
     float maxs = -3.402823466e+38f;
     for (int t = start_pos; t < seq_len; t++) {
         float s = 0.0f;
         long long kbase = (long long)t * kv_stride + (long long)kv_head * (long long)hd;
-        for (int d = 0; d < hd; d++) {
-            s += q[h * hd + d] * K[kbase + d];
+        for (int d = lane; d < hd; d += 32) {
+            s += qh[d] * K[kbase + d];
         }
-        s *= scale;
+        for (int off = 16; off > 0; off >>= 1) {
+            s += __shfl_down_sync(0xffffffffu, s, off);
+        }
+        s = __shfl_sync(0xffffffffu, s, 0) * scale;
         if (s > maxs) maxs = s;
     }
-    // Pass 2: online accumulation of exp(s - maxs) and weighted V without malloc.
-    for (int d = 0; d < hd; d++) out[h * hd + d] = 0.0f;
+
+    // Pass 2: online accumulation of exp(s - maxs) and weighted V.
+    for (int d = lane; d < hd; d += 32) outh[d] = 0.0f;
     float sum = 0.0f;
     for (int t = start_pos; t < seq_len; t++) {
         float s = 0.0f;
         long long base = (long long)t * kv_stride + (long long)kv_head * (long long)hd;
-        for (int d = 0; d < hd; d++) {
-            s += q[h * hd + d] * K[base + d];
+        for (int d = lane; d < hd; d += 32) {
+            s += qh[d] * K[base + d];
         }
+        for (int off = 16; off > 0; off >>= 1) {
+            s += __shfl_down_sync(0xffffffffu, s, off);
+        }
+        s = __shfl_sync(0xffffffffu, s, 0);
         float w = expf(s * scale - maxs);
         sum += w;
-        for (int d = 0; d < hd; d++) {
-            out[h * hd + d] += w * V[base + d];
+        for (int d = lane; d < hd; d += 32) {
+            outh[d] += w * V[base + d];
         }
     }
     float inv_sum = 1.0f / sum;
-    for (int d = 0; d < hd; d++) {
-        out[h * hd + d] *= inv_sum;
+    for (int d = lane; d < hd; d += 32) {
+        outh[d] *= inv_sum;
     }
 }
-"#;
-        let module = self.load_ptx_cached("attn_window_d", ptx)?;
-        let f = module
-            .load_function("attn_window_d")
-            .map_err(|e| CudaError::Driver(e.to_string()))?;
+"#
+            .to_owned()
+        })?;
         let stream = self.ctx.default_stream();
-        let mut d_out = stream
-            .alloc_zeros::<f32>(out_size)
-            .map_err(CudaError::from)?;
         let cfg = LaunchConfig {
             grid_dim: (num_heads as u32, 1, 1),
-            block_dim: (1, 1, 1),
+            block_dim: (32, 1, 1),
             shared_mem_bytes: 0,
         };
         let mut launch = stream.launch_builder(&f);
         launch.arg(q);
         launch.arg(keys);
         launch.arg(values);
-        launch.arg(&mut d_out);
+        launch.arg(out);
         let nh = num_heads as i32;
         let nkh = num_kv_heads as i32;
         let hd = head_dim as i32;
@@ -1320,7 +1780,201 @@ extern "C" __global__ void attn_window_d(
         launch.arg(&sl);
         launch.arg(&scale);
         unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        Ok(())
+    }
+
+    /// Device-resident sliding-window multi-head attention over `[start_pos, seq_len)`.
+    ///
+    /// Uses a 2-pass numerically stable softmax with zero device `malloc`.
+    // Mirrors the multi-head attention kernel's explicit geometry parameters.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_window_dev(
+        &self,
+        q: &CudaSlice<f32>,
+        keys: &CudaSlice<f32>,
+        values: &CudaSlice<f32>,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        start_pos: usize,
+        seq_len: usize,
+        scale: f32,
+    ) -> Result<CudaSlice<f32>, CudaError> {
+        let out_size = checked_matvec_elems(num_heads, head_dim)?;
+        let mut d_out = self
+            .ctx
+            .default_stream()
+            .alloc_zeros::<f32>(out_size)
+            .map_err(CudaError::from)?;
+        self.attention_window_dev_into(
+            q,
+            keys,
+            values,
+            &mut d_out,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            start_pos,
+            seq_len,
+            scale,
+        )?;
         Ok(d_out)
+    }
+
+    /// Device-resident argmax returning the lowest index achieving the maximum
+    /// finite value in `x`, using pre-allocated 256-element scratch buffers so
+    /// greedy decoding transfers only 8 bytes back to the host.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CudaError::InvalidInput`] for empty input, undersized scratch
+    /// buffers, or non-finite logits.
+    pub fn argmax_dev(
+        &self,
+        x: &CudaSlice<f32>,
+        scratch_vals: &mut CudaSlice<f32>,
+        scratch_idxs: &mut CudaSlice<u32>,
+        n: usize,
+    ) -> Result<u32, CudaError> {
+        const BLOCKS_CAP: usize = 256;
+        if n == 0 || x.len() != n {
+            return Err(CudaError::InvalidInput(format!(
+                "argmax_dev length mismatch: x={}, n={n}",
+                x.len()
+            )));
+        }
+        if scratch_vals.len() < BLOCKS_CAP || scratch_idxs.len() < BLOCKS_CAP {
+            return Err(CudaError::InvalidInput(format!(
+                "argmax_dev scratch buffers must hold at least {BLOCKS_CAP} elements"
+            )));
+        }
+        let f1 = self.load_fn_cached("argmax_s1", "argmax_stage1", || {
+            r#"
+extern "C" __global__ void argmax_stage1(const float* __restrict__ x, float* __restrict__ out_v, unsigned int* __restrict__ out_i, int n) {
+    __shared__ float sv[256];
+    __shared__ unsigned int si[256];
+    int tid = threadIdx.x;
+    int stride = gridDim.x * blockDim.x;
+    float best_v = -3.402823466e+38f;
+    unsigned int best_i = 0xffffffffu;
+    int has_bad = 0;
+    for (int idx = blockIdx.x * blockDim.x + tid; idx < n; idx += stride) {
+        float v = x[idx];
+        if (isnan(v) || isinf(v)) {
+            has_bad = 1;
+        } else if (best_i == 0xffffffffu || v > best_v || (v == best_v && (unsigned int)idx < best_i)) {
+            best_v = v;
+            best_i = (unsigned int)idx;
+        }
+    }
+    sv[tid] = has_bad ? (0.0f / 0.0f) : best_v;
+    si[tid] = best_i;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            float av = sv[tid];
+            unsigned int ai = si[tid];
+            float bv = sv[tid + s];
+            unsigned int bi = si[tid + s];
+            if (isnan(av) || isnan(bv)) {
+                sv[tid] = 0.0f / 0.0f;
+                si[tid] = 0u;
+            } else if (ai == 0xffffffffu || (bi != 0xffffffffu && (bv > av || (bv == av && bi < ai)))) {
+                sv[tid] = bv;
+                si[tid] = bi;
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        out_v[blockIdx.x] = sv[0];
+        out_i[blockIdx.x] = si[0];
+    }
+}
+"#
+            .to_owned()
+        })?;
+        let f2 = self.load_fn_cached("argmax_s2", "argmax_stage2", || {
+            r#"
+extern "C" __global__ void argmax_stage2(float* __restrict__ vals, unsigned int* __restrict__ idxs, int m) {
+    __shared__ float sv[256];
+    __shared__ unsigned int si[256];
+    int tid = threadIdx.x;
+    if (tid < m) {
+        sv[tid] = vals[tid];
+        si[tid] = idxs[tid];
+    } else {
+        sv[tid] = -3.402823466e+38f;
+        si[tid] = 0xffffffffu;
+    }
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            float av = sv[tid];
+            unsigned int ai = si[tid];
+            float bv = sv[tid + s];
+            unsigned int bi = si[tid + s];
+            if (isnan(av) || isnan(bv)) {
+                sv[tid] = 0.0f / 0.0f;
+                si[tid] = 0u;
+            } else if (ai == 0xffffffffu || (bi != 0xffffffffu && (bv > av || (bv == av && bi < ai)))) {
+                sv[tid] = bv;
+                si[tid] = bi;
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        vals[0] = sv[0];
+        idxs[0] = si[0];
+    }
+}
+"#
+            .to_owned()
+        })?;
+        let stream = self.ctx.default_stream();
+        let num_blocks = n.div_ceil(256).min(BLOCKS_CAP);
+        let cfg1 = LaunchConfig {
+            grid_dim: (num_blocks as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut l1 = stream.launch_builder(&f1);
+        l1.arg(x);
+        l1.arg(&mut *scratch_vals);
+        l1.arg(&mut *scratch_idxs);
+        let ni = n as i32;
+        l1.arg(&ni);
+        unsafe { l1.launch(cfg1) }.map_err(CudaError::from)?;
+
+        if num_blocks > 1 {
+            let cfg2 = LaunchConfig {
+                grid_dim: (1, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut l2 = stream.launch_builder(&f2);
+            l2.arg(&mut *scratch_vals);
+            l2.arg(&mut *scratch_idxs);
+            let mi = num_blocks as i32;
+            l2.arg(&mi);
+            unsafe { l2.launch(cfg2) }.map_err(CudaError::from)?;
+        }
+
+        let mut best_v = [0.0f32; 1];
+        let mut best_i = [0u32; 1];
+        stream
+            .memcpy_dtoh(&scratch_vals.slice(0..1), &mut best_v)
+            .map_err(CudaError::from)?;
+        stream
+            .memcpy_dtoh(&scratch_idxs.slice(0..1), &mut best_i)
+            .map_err(CudaError::from)?;
+        if !best_v[0].is_finite() {
+            return Err(CudaError::InvalidInput(
+                "argmax_dev encountered non-finite logit".to_owned(),
+            ));
+        }
+        Ok(best_i[0])
     }
 
     /// Device-resident full-context multi-head attention. Returns attended `[num_heads * head_dim]`.
@@ -1413,6 +2067,22 @@ extern "C" __global__ void attn_window_d(
         let d_w = stream.clone_htod(weights).map_err(CudaError::from)?;
         let d_x = stream.clone_htod(x).map_err(CudaError::from)?;
         let d_out = self.matvec_q4_k_dev(&d_w, &d_x, rows, cols)?;
+        self.download_f32(&d_out)
+    }
+
+    /// Q5_0 matrix-vector product on the device.
+    pub fn matvec_q5_0(
+        &self,
+        weights: &[u8],
+        x: &[f32],
+        rows: usize,
+        cols: usize,
+    ) -> Result<Vec<f32>, CudaError> {
+        validate_quant_shape("matvec_q5_0", weights.len(), x.len(), rows, cols, 32, 22)?;
+        let stream = self.ctx.default_stream();
+        let d_w = stream.clone_htod(weights).map_err(CudaError::from)?;
+        let d_x = stream.clone_htod(x).map_err(CudaError::from)?;
+        let d_out = self.matvec_q5_0_dev(&d_w, &d_x, rows, cols)?;
         self.download_f32(&d_out)
     }
 
@@ -1545,6 +2215,15 @@ extern "C" __global__ void attn_window_d(
             scale,
         )?;
         self.download_f32(&d_out)
+    }
+}
+
+const fn warp4_launch_cfg(rows: usize) -> LaunchConfig {
+    let blocks = rows.div_ceil(4) as u32;
+    LaunchConfig {
+        grid_dim: (blocks, 1, 1),
+        block_dim: (128, 1, 1),
+        shared_mem_bytes: 0,
     }
 }
 
@@ -1837,6 +2516,74 @@ mod tests {
         }
         assert!(matches!(
             handle.matvec_q8_0(&[], &[1.0; 5], 1, 5),
+            Err(CudaError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn matvec_q5_0_matches_cpu_aligned_and_straddling() {
+        let Ok(handle) = CudaDeviceHandle::new() else {
+            eprintln!("skipping CUDA test: no device");
+            return;
+        };
+        use quarrel_gguf::matvec::matvec_q5_0 as cpu;
+        for (rows, cols) in [(4usize, 32usize), (6, 64), (4, 48)] {
+            let nblocks = (rows * cols) / 32;
+            let mut bytes = Vec::with_capacity(nblocks * 22);
+            for b in 0..nblocks {
+                let d = half::f16::from_f32(0.05 + (b % 7) as f32 * 0.03);
+                bytes.extend_from_slice(&d.to_le_bytes());
+                let qh: u32 = 0xA55A_3C0F_u32.rotate_left((b * 5) as u32);
+                bytes.extend_from_slice(&qh.to_le_bytes());
+                for lane in 0..16u8 {
+                    let lo = (lane.wrapping_add(b as u8)) & 0x0f;
+                    let hi = (15u8.wrapping_sub(lane).wrapping_add((b * 3) as u8)) & 0x0f;
+                    bytes.push(lo | (hi << 4));
+                }
+            }
+            let x: Vec<f32> = (0..cols).map(|i| (i as f32) * 0.04 - 0.7).collect();
+            let mut cpu_out = vec![0.0f32; rows];
+            cpu(&bytes, &x, &mut cpu_out).unwrap();
+            let gpu_out = handle.matvec_q5_0(&bytes, &x, rows, cols).unwrap();
+            for (a, b) in cpu_out.iter().zip(&gpu_out) {
+                assert!(
+                    (a - b).abs() < 1e-3,
+                    "q5_0 [{rows}x{cols}] diff {} (cpu={a}, gpu={b})",
+                    (a - b).abs()
+                );
+            }
+        }
+        assert!(matches!(
+            handle.matvec_q5_0(&[], &[1.0; 5], 1, 5),
+            Err(CudaError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn argmax_dev_matches_cpu_including_tie_breaking_and_nan_rejection() {
+        let Ok(handle) = CudaDeviceHandle::new() else {
+            eprintln!("skipping CUDA test: no device");
+            return;
+        };
+        let mut s_vals = handle.alloc_f32(256).unwrap();
+        let mut s_idxs = handle.alloc_u32(256).unwrap();
+
+        let mut logits: Vec<f32> = (0..10_000)
+            .map(|i| ((i * 37) % 1000) as f32 - 500.0)
+            .collect();
+        logits[4321] = 999.5;
+        logits[7777] = 999.5; // tie must pick lower index 4321
+        let d_logits = handle.upload_f32(&logits).unwrap();
+        let best = handle
+            .argmax_dev(&d_logits, &mut s_vals, &mut s_idxs, logits.len())
+            .unwrap();
+        assert_eq!(best, 4321);
+
+        // Non-finite logits rejected cleanly.
+        logits[123] = f32::NAN;
+        let d_nan = handle.upload_f32(&logits).unwrap();
+        assert!(matches!(
+            handle.argmax_dev(&d_nan, &mut s_vals, &mut s_idxs, logits.len()),
             Err(CudaError::InvalidInput(_))
         ));
     }
