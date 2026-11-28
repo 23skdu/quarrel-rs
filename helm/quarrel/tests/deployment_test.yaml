@@ -1,0 +1,81 @@
+suite: quarrel deployment and security defaults
+templates:
+  - deployment.yaml
+  - secret.yaml
+  - service.yaml
+tests:
+  - it: enforces hardened non-root read-only container security defaults
+    template: deployment.yaml
+    asserts:
+      - isKind:
+          of: Deployment
+      - equal:
+          path: spec.template.spec.securityContext.runAsNonRoot
+          value: true
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.allowPrivilegeEscalation
+          value: false
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
+          value: true
+      - contains:
+          path: spec.template.spec.containers[0].securityContext.capabilities.drop
+          content: ALL
+      - equal:
+          path: spec.template.spec.containers[0].ports[0].containerPort
+          value: 8080
+      - equal:
+          path: spec.template.spec.containers[0].livenessProbe.httpGet.path
+          value: /healthz
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.httpGet.path
+          value: /readyz
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts[0].mountPath
+          value: /models
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts[0].readOnly
+          value: true
+
+  - it: schedules GPU resources and runtimeClassName when gpu.enabled is true
+    template: deployment.yaml
+    set:
+      gpu:
+        enabled: true
+        resourceName: nvidia.com/gpu
+        count: 1
+        runtimeClassName: nvidia
+    asserts:
+      - equal:
+          path: spec.template.spec.runtimeClassName
+          value: nvidia
+      - equal:
+          path: spec.template.spec.containers[0].resources.requests["nvidia.com/gpu"]
+          value: 1
+      - equal:
+          path: spec.template.spec.containers[0].resources.limits["nvidia.com/gpu"]
+          value: 1
+
+  - it: omits Secret when apiKey is empty and renders Secret + secretRef when set
+    template: secret.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: renders Secret and attaches secretRef when config.apiKey is set
+    set:
+      config:
+        apiKey: test-api-key-value
+    asserts:
+      - template: secret.yaml
+        hasDocuments:
+          count: 1
+      - template: secret.yaml
+        isKind:
+          of: Secret
+      - template: deployment.yaml
+        contains:
+          path: spec.template.spec.containers[0].envFrom
+          content:
+            secretRef:
+              name: RELEASE-NAME-quarrel-secret

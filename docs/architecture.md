@@ -199,9 +199,10 @@ Rules enforced by review, fuzzing and allocation benchmarks:
 
 ### 3.2 Native GGUF execution path
 
-The HTTP/Flight planes still use `quarrel-engine`'s deterministic reference backend. Real weights
-are executed through `quarrel-runtime`, which is intentionally a separate library so the parity
-boundary stays explicit:
+`quarrel-server` routes real GGUF files through `quarrel-runtime` (CPU or CUDA via
+`GpuForwardPass`) and falls back to `quarrel-engine`'s deterministic `ReferenceBackend` for
+synthetic fixture files. Standalone Arrow Flight server wiring onto `quarrel-runtime` is tracked in
+`P13-02`:
 
 ```mermaid
 flowchart LR
@@ -248,7 +249,8 @@ dequantized oracle for non-multiple row widths and K-quant blocks that straddle 
 | Metal | F16 | F16 | F32 | F32 |
 
 Positions and paged-KV block tables are addressing metadata and stay F32 on every backend. The table
-covers P6-05; CUDA/Metal *kernel parity* still depends on those backends landing (P6-01/P6-03).
+covers P6-05; CUDA kernel parity is verified in `P6-01`/`P6-02`/`P10-04`, while Metal kernel parity
+depends on `P6-03`.
 
 ## 4. Switching models
 

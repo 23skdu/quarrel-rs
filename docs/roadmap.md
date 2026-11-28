@@ -550,7 +550,7 @@ acceptance criteria, §6 testing strategy, §7 metrics contract, and `docs/gates
       `/quarrel/v1/kv/blocks` Flight support matching `kv_blocks_schema`, wire `--longbow-endpoint` /
       `--longbow-meta-endpoint` into live embedding export via `quarrel-flight::longbow`, and expose
       Flight port + probes in Docker/Compose/Helm.
-- [ ] **P13-03** Fix `Dockerfile.cuda`, reconcile stale docs/OpenAPI, and add missing gate targets
+- [x] **P13-03** Fix `Dockerfile.cuda`, reconcile stale docs/OpenAPI, and add missing gate targets
       (`GAP-03`): build `quarrel-server --features cuda` in `Dockerfile.cuda` and verify NVRTC
       runtime availability in the CUDA image; update `openapi.rs`, `api/openapi.json`, `api.rs`,
       `docs/runtime.md`, `docs/containers.md`, `docs/architecture.md`, and `docs/gates.md` to

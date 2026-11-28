@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "quarrel-rs API",
-    "description": "OpenAI-compatible inference API, Ollama-compatible shims and operations endpoints. Generation and embeddings use quarrel-engine's deterministic ReferenceBackend fixture (not Go parity); OpenAI streaming emits chat.completion.chunk events and the Ollama shims emit newline-delimited JSON.",
+    "description": "OpenAI-compatible inference API, Ollama-compatible shims and operations endpoints. Real GGUF models execute through quarrel-runtime's mmap-backed CPU/CUDA engine, while synthetic/placeholder fixtures fall back to quarrel-engine's deterministic ReferenceBackend; OpenAI streaming emits chat.completion.chunk events and the Ollama shims emit newline-delimited JSON.",
     "contact": {
       "name": "quarrel-rs contributors"
     },
@@ -2715,11 +2715,11 @@
     },
     {
       "name": "openai",
-      "description": "OpenAI-compatible inference endpoints backed by the reference backend"
+      "description": "OpenAI-compatible inference endpoints backed by quarrel-runtime (with ReferenceBackend fallback)"
     },
     {
       "name": "ollama",
-      "description": "Ollama-compatible shims backed by the same reference backend; not Go parity"
+      "description": "Ollama-compatible shims backed by quarrel-runtime (with ReferenceBackend fallback)"
     }
   ]
 }

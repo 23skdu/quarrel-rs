@@ -59,11 +59,12 @@ endef
 	bench-criterion-baseline bench-criterion-compare bench-baselines \
 	bench-quality bench-performance bench-regression bench-compare \
 	longbow-integration longbow-parity \
-	fuzz fuzz-fmt fuzz-fmt-check fuzz-smoke fuzz-coverage accuracy-gate oracle-gate sbom \
+	fuzz fuzz-fmt fuzz-fmt-check fuzz-smoke fuzz-coverage accuracy-gate oracle-gate \
+	allocation-gate leak-gate sbom \
 	miri mutants outdated doc bloat openapi openapi-check metrics-check \
 	docker-build docker-build-cpu docker-build-cuda docker-build-distroless docker-build-all \
 	container-check docker-up docker-down docker-logs \
-	helm-lint helm-template links ci clean distclean
+	helm-lint helm-template helm-unittest links ci clean distclean
 
 ## Display this help message
 help:
@@ -439,6 +440,15 @@ docker-down:
 docker-logs:
 	$(COMPOSE) logs -f
 
+## Run zero-copy allocation gates across CPU backend and Arrow Flight paths
+allocation-gate:
+	$(CARGO) test --locked -p quarrel-backend-cpu --test allocation -- --nocapture
+	$(CARGO) test --locked -p quarrel-flight --test allocation_gate --test zero_copy_alloc -- --nocapture
+
+## Run repeated load/serve/drop memory leak gate (< 5 MB growth over 16 cycles)
+leak-gate:
+	$(CARGO) test --locked -p quarrel-server --test leak_gate -- --nocapture
+
 ## Lint the Helm chart
 helm-lint:
 	$(HELM) lint helm/quarrel --strict
@@ -446,6 +456,10 @@ helm-lint:
 ## Render the Helm chart (override with VALUES=path/to/values.yaml)
 helm-template:
 	$(HELM) template quarrel helm/quarrel -f $(or $(VALUES),helm/quarrel/values.yaml)
+
+## Run Helm unittest golden template assertions
+helm-unittest:
+	$(HELM) unittest helm/quarrel
 
 ## Print useful project links
 links:

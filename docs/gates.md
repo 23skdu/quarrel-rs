@@ -121,8 +121,10 @@ report is written to `target/llvm-cov/html/index.html`.
 
 The `matrix` workflow job runs the workspace tests with the pinned MSRV (`1.100.0`) and stable on
 Linux x86_64, plus stable on Linux aarch64 and macOS arm64. A separate CUDA leg validates the CUDA
-Dockerfile definition; it does not claim GPU kernel parity (P6-01/P6-02 remain open). Remote workflow
-results are advisory here: local `make ci` is still the authoritative evidence.
+Dockerfile definition (`Dockerfile.cuda`, which builds `quarrel-server` and `quarrel-generate` with
+`--features cuda`); GPU kernel and Gemma 3/SmolLM2 CUDA parity tests (`P6-01`/`P6-02`/`P10-04`) run
+on CUDA hosts. Remote workflow results are advisory here: local `make ci` is still the authoritative
+evidence.
 
 ## 4. Deep quality gates
 

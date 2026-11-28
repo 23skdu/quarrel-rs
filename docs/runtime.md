@@ -5,8 +5,9 @@
 `quarrel-simd`. There is no llama.cpp FFI, downloaded tokenizer or payload-sized dequantization
 buffer.
 
-> **Boundary:** the OpenAI/HTTP and Arrow Flight planes still serve the deterministic
-> `ReferenceBackend`. `quarrel-runtime` is consumed directly by its library API and CLIs. See
+> **Serving boundary:** `quarrel-server` routes real GGUF models through `quarrel-runtime` (CPU or
+> CUDA when built with `--features cuda`), falling back to `ReferenceBackend` only for synthetic
+> fixture models. Standalone Arrow Flight RPC wiring is tracked in `P13-02`; see
 > [architecture](architecture.md) for the package graph.
 
 ## Supported models
@@ -76,8 +77,9 @@ An adapter is built with `LoraAdapter::new(target, rank, alpha, a, b)`, where `a
 weights. Both matrices must be finite and the target tensor shape is checked against the model before
 any merge is stored.
 
-This is the CPU merge-on-load path from P3-09. Accelerator-resident fused projections still depend on
-the CUDA/Metal backends (P6-01/P6-03) and are not claimed here.
+This is the CPU merge-on-load path from P3-09; `GpuForwardPass` also supports CUDA-resident LoRA
+merging (`P6-01`). Metal-resident LoRA merging still depends on the Metal backend (`P6-03`) and is
+not claimed here.
 
 ## Implementation notes
 

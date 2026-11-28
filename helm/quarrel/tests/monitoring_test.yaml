@@ -1,0 +1,67 @@
+suite: quarrel optional monitoring, autoscaling, ingress and network policy
+templates:
+  - servicemonitor.yaml
+  - prometheusrule.yaml
+  - grafanadashboard.yaml
+  - hpa.yaml
+  - ingress.yaml
+  - networkpolicy.yaml
+tests:
+  - it: omits optional operational manifests by default
+    asserts:
+      - template: servicemonitor.yaml
+        hasDocuments:
+          count: 0
+      - template: prometheusrule.yaml
+        hasDocuments:
+          count: 0
+      - template: grafanadashboard.yaml
+        hasDocuments:
+          count: 0
+      - template: hpa.yaml
+        hasDocuments:
+          count: 0
+      - template: ingress.yaml
+        hasDocuments:
+          count: 0
+      - template: networkpolicy.yaml
+        hasDocuments:
+          count: 0
+
+  - it: renders ServiceMonitor, PrometheusRule, GrafanaDashboard and NetworkPolicy when enabled
+    set:
+      monitoring:
+        serviceMonitor:
+          enabled: true
+          interval: 30s
+        prometheusRule:
+          enabled: true
+        grafanaDashboard:
+          enabled: true
+      networkPolicy:
+        enabled: true
+      autoscaling:
+        enabled: true
+        minReplicas: 2
+        maxReplicas: 6
+      ingress:
+        enabled: true
+    asserts:
+      - template: servicemonitor.yaml
+        isKind:
+          of: ServiceMonitor
+      - template: prometheusrule.yaml
+        isKind:
+          of: PrometheusRule
+      - template: grafanadashboard.yaml
+        isKind:
+          of: ConfigMap
+      - template: networkpolicy.yaml
+        isKind:
+          of: NetworkPolicy
+      - template: hpa.yaml
+        isKind:
+          of: HorizontalPodAutoscaler
+      - template: ingress.yaml
+        isKind:
+          of: Ingress

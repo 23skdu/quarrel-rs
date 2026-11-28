@@ -1,7 +1,8 @@
 //! axum router, handlers and middleware for the OpenAI-compatible control plane.
 //!
-//! Inference is delegated to `quarrel-api`'s [`InferenceService`], which uses the deterministic
-//! `ReferenceBackend` fixture. It is not a Go-parity model.
+//! Inference is delegated to `quarrel-api`'s [`InferenceService`], which executes real GGUF models
+//! through `quarrel-runtime` (CPU or CUDA when compiled with `--features cuda`) and falls back to
+//! `quarrel-engine`'s deterministic `ReferenceBackend` for synthetic fixtures.
 
 use std::{sync::Arc, time::Duration};
 
@@ -1309,12 +1310,9 @@ mod tests {
         let body = to_bytes(response.into_body(), 256 * 1024).await.unwrap();
         let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(doc["info"]["title"], "quarrel-rs API");
-        assert!(
-            doc["info"]["description"]
-                .as_str()
-                .unwrap()
-                .contains("ReferenceBackend")
-        );
+        let desc = doc["info"]["description"].as_str().unwrap();
+        assert!(desc.contains("quarrel-runtime"));
+        assert!(desc.contains("ReferenceBackend"));
     }
 
     #[test]

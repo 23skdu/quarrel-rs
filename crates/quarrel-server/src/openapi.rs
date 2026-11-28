@@ -21,9 +21,10 @@ pub use quarrel_api::{
 
 /// Description embedded in the generated document; also asserted by the drift test.
 pub const API_DESCRIPTION: &str = "OpenAI-compatible inference API, Ollama-compatible shims and \
-operations endpoints. Generation and embeddings use quarrel-engine's deterministic \
-ReferenceBackend fixture (not Go parity); OpenAI streaming emits chat.completion.chunk events \
-and the Ollama shims emit newline-delimited JSON.";
+operations endpoints. Real GGUF models execute through quarrel-runtime's mmap-backed CPU/CUDA \
+engine, while synthetic/placeholder fixtures fall back to quarrel-engine's deterministic \
+ReferenceBackend; OpenAI streaming emits chat.completion.chunk events and the Ollama shims emit \
+newline-delimited JSON.";
 
 /// Generated OpenAPI document for the whole control plane.
 #[derive(Debug, OpenApi)]
@@ -116,8 +117,8 @@ and the Ollama shims emit newline-delimited JSON.";
     )),
     tags(
         (name = "system", description = "Liveness, readiness and metrics"),
-        (name = "openai", description = "OpenAI-compatible inference endpoints backed by the reference backend"),
-        (name = "ollama", description = "Ollama-compatible shims backed by the same reference backend; not Go parity"),
+        (name = "openai", description = "OpenAI-compatible inference endpoints backed by quarrel-runtime (with ReferenceBackend fallback)"),
+        (name = "ollama", description = "Ollama-compatible shims backed by quarrel-runtime (with ReferenceBackend fallback)"),
     )
 )]
 pub struct ApiDoc;
@@ -133,6 +134,12 @@ mod tests {
         let json = serde_json::to_value(&doc).unwrap();
         assert_eq!(json["openapi"], "3.1.0");
         assert_eq!(json["info"]["description"], API_DESCRIPTION);
+        assert!(
+            json["info"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("quarrel-runtime")
+        );
         assert!(
             json["info"]["description"]
                 .as_str()
