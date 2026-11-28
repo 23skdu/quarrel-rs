@@ -31,5 +31,3 @@ class TestBenchCompare(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-PY
-python3 -m unittest scripts.test_bench_compare -v 2>&1 | tail -8

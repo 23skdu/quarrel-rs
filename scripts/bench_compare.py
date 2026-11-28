@@ -138,6 +138,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-PY
-chmod +x scripts/bench_compare.py
-echo done
