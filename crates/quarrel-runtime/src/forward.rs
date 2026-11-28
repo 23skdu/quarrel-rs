@@ -84,6 +84,8 @@ pub struct InferenceSession<'a> {
     kv: KvCache,
     #[cfg(feature = "cuda")]
     cuda: Option<quarrel_backend_cuda::CudaDeviceHandle>,
+    #[cfg(feature = "cuda")]
+    cuda_weight_cache: std::collections::HashMap<String, Vec<f32>>,
 }
 
 impl<'a> InferenceSession<'a> {
@@ -96,6 +98,8 @@ impl<'a> InferenceSession<'a> {
             kv,
             #[cfg(feature = "cuda")]
             cuda: None,
+            #[cfg(feature = "cuda")]
+            cuda_weight_cache: std::collections::HashMap::new(),
         }
     }
 
@@ -185,7 +189,12 @@ impl<'a> InferenceSession<'a> {
         self.model.embedding(token, out)
     }
 
-    fn project(&self, name: &str, rows: usize, input: &[f32]) -> Result<Vec<f32>, RuntimeError> {
+    fn project(
+        &mut self,
+        name: &str,
+        rows: usize,
+        input: &[f32],
+    ) -> Result<Vec<f32>, RuntimeError> {
         let mut out = vec![0.0f32; rows];
         if self.model.project_with_lora(name, input, &mut out)? {
             return Ok(out);
@@ -202,11 +211,22 @@ impl<'a> InferenceSession<'a> {
         }
 
         #[cfg(feature = "cuda")]
-        if let Some(cuda) = &self.cuda {
-            // Dequantize to F32 on CPU, then run the matvec on the device.
-            let mut weights = vec![0.0f32; rows * input.len()];
-            quarrel_gguf::quant::dequantize(tensor.as_bytes(), tensor.dtype(), &mut weights)
-                .map_err(|err| RuntimeError::Generation(err.to_string()))?;
+        if self.cuda.is_some() {
+            let cuda = self.cuda.clone().unwrap();
+            // Cache dequantized F32 weights to avoid re-dequantizing every token.
+            let weights = self
+                .cuda_weight_cache
+                .entry(name.to_owned())
+                .or_insert_with(|| {
+                    let mut buf = vec![0.0f32; rows * input.len()];
+                    let _ = quarrel_gguf::quant::dequantize(
+                        tensor.as_bytes(),
+                        tensor.dtype(),
+                        &mut buf,
+                    );
+                    buf
+                })
+                .clone();
             let gpu = match tensor.dtype() {
                 quarrel_gguf::DType::Q4_K => {
                     cuda.matvec_q4_k(tensor.as_bytes(), input, rows, input.len())

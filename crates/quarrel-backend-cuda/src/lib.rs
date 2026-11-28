@@ -35,6 +35,7 @@ impl From<DriverError> for CudaError {
 }
 
 /// A handle to a single CUDA device.
+#[derive(Clone)]
 pub struct CudaDeviceHandle {
     ctx: Arc<CudaContext>,
 }
@@ -612,6 +613,95 @@ extern "C" __global__ void silu(float* x, int n) {
         x.copy_from_slice(&out);
         Ok(())
     }
+
+    /// Multi-head attention over a cached KV store.
+    pub fn attention(
+        &self,
+        q: &[f32],
+        keys: &[f32],
+        values: &[f32],
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        seq_len: usize,
+        scale: f32,
+    ) -> Result<Vec<f32>, CudaError> {
+        let out_size = num_heads * head_dim;
+        let ptx = compile_ptx(
+            r#"
+extern "C" __global__ void attn(
+    const float* q, const float* K, const float* V, float* out,
+    int num_heads, int num_kv_heads, int head_dim, int seq_len, float scale) {
+    int h = blockIdx.x;
+    if (h >= num_heads) return;
+    if (threadIdx.x != 0) return;
+    int kv_head = h / (num_heads / num_kv_heads);
+    int hd = head_dim;
+    float* scores = (float*)malloc(seq_len * sizeof(float));
+    float maxs = -1e30f;
+    for (int t = 0; t < seq_len; t++) {
+        float s = 0.0f;
+        for (int d = 0; d < hd; d++) {
+            s += q[h*hd + d] * K[t*num_kv_heads*hd + kv_head*hd + d];
+        }
+        s *= scale;
+        scores[t] = s;
+        if (s > maxs) maxs = s;
+    }
+    float sum = 0.0f;
+    for (int t = 0; t < seq_len; t++) {
+        scores[t] = expf(scores[t] - maxs);
+        sum += scores[t];
+    }
+    for (int t = 0; t < seq_len; t++) scores[t] /= sum;
+    for (int d = 0; d < hd; d++) {
+        float acc = 0.0f;
+        for (int t = 0; t < seq_len; t++) {
+            acc += scores[t] * V[t*num_kv_heads*hd + kv_head*hd + d];
+        }
+        out[h*hd + d] = acc;
+    }
+    free(scores);
+}
+"#,
+        )
+        .map_err(|e| CudaError::Compile(e.to_string()))?;
+        let module = self
+            .ctx
+            .load_module(ptx)
+            .map_err(|e| CudaError::Driver(e.to_string()))?;
+        let f = module
+            .load_function("attn")
+            .map_err(|e| CudaError::Driver(e.to_string()))?;
+        let stream = self.ctx.default_stream();
+        let d_q = stream.clone_htod(q).map_err(CudaError::from)?;
+        let d_k = stream.clone_htod(keys).map_err(CudaError::from)?;
+        let d_v = stream.clone_htod(values).map_err(CudaError::from)?;
+        let mut d_out = stream
+            .alloc_zeros::<f32>(out_size)
+            .map_err(CudaError::from)?;
+        let cfg = LaunchConfig {
+            grid_dim: (num_heads as u32, 1, 1),
+            block_dim: (1, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut launch = stream.launch_builder(&f);
+        launch.arg(&d_q);
+        launch.arg(&d_k);
+        launch.arg(&d_v);
+        launch.arg(&mut d_out);
+        let nh = num_heads as i32;
+        let nkh = num_kv_heads as i32;
+        let hd = head_dim as i32;
+        let sl = seq_len as i32;
+        launch.arg(&nh);
+        launch.arg(&nkh);
+        launch.arg(&hd);
+        launch.arg(&sl);
+        launch.arg(&scale);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        stream.clone_dtoh(&d_out).map_err(CudaError::from)
+    }
 }
 
 #[cfg(test)]
@@ -800,6 +890,75 @@ mod tests {
         let expected: Vec<f32> = x.iter().map(|v| v / (1.0 + (-v).exp())).collect();
         handle.silu(&mut x).unwrap();
         for (a, b) in expected.iter().zip(&x) {
+            assert!((a - b).abs() < 1e-4, "diff {}", (a - b).abs());
+        }
+    }
+
+    #[test]
+    fn attention_matches_cpu() {
+        let Ok(handle) = CudaDeviceHandle::new() else {
+            eprintln!("skipping CUDA test: no device");
+            return;
+        };
+        let num_heads = 2;
+        let num_kv_heads = 1;
+        let head_dim = 4;
+        let seq_len = 3;
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let q: Vec<f32> = (0..num_heads * head_dim).map(|i| i as f32 * 0.1).collect();
+        let keys: Vec<f32> = (0..seq_len * num_kv_heads * head_dim)
+            .map(|i| i as f32 * 0.05)
+            .collect();
+        let values: Vec<f32> = (0..seq_len * num_kv_heads * head_dim)
+            .map(|i| i as f32 * 0.07)
+            .collect();
+        // CPU reference
+        let mut expected = vec![0.0f32; num_heads * head_dim];
+        for h in 0..num_heads {
+            let kv_head = h / (num_heads / num_kv_heads);
+            let mut scores = vec![0.0f32; seq_len];
+            let mut maxs = f32::NEG_INFINITY;
+            for t in 0..seq_len {
+                let mut s = 0.0f32;
+                for d in 0..head_dim {
+                    s += q[h * head_dim + d]
+                        * keys[t * num_kv_heads * head_dim + kv_head * head_dim + d];
+                }
+                s *= scale;
+                scores[t] = s;
+                if s > maxs {
+                    maxs = s;
+                }
+            }
+            let mut sum = 0.0f32;
+            for t in 0..seq_len {
+                scores[t] = (scores[t] - maxs).exp();
+                sum += scores[t];
+            }
+            for t in 0..seq_len {
+                scores[t] /= sum;
+            }
+            for d in 0..head_dim {
+                let mut acc = 0.0f32;
+                for t in 0..seq_len {
+                    acc += scores[t] * values[t * num_kv_heads * head_dim + kv_head * head_dim + d];
+                }
+                expected[h * head_dim + d] = acc;
+            }
+        }
+        let got = handle
+            .attention(
+                &q,
+                &keys,
+                &values,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                seq_len,
+                scale,
+            )
+            .unwrap();
+        for (a, b) in expected.iter().zip(&got) {
             assert!((a - b).abs() < 1e-4, "diff {}", (a - b).abs());
         }
     }
