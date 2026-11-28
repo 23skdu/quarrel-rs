@@ -519,6 +519,99 @@ extern "C" __global__ void rmsnorm(const float* x, const float* w, float* out, i
         unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
         stream.clone_dtoh(&d_out).map_err(CudaError::from)
     }
+
+    /// Apply RoPE to Q/K in place. q: [heads, head_dim], position, theta, rotary_dim.
+    pub fn rope(
+        &self,
+        data: &mut [f32],
+        heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        position: usize,
+        theta: f32,
+    ) -> Result<(), CudaError> {
+        let ptx = compile_ptx(
+            r#"
+extern "C" __global__ void rope(float* data, int heads, int head_dim, int rotary_dim, int position, float theta) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = heads * (rotary_dim / 2);
+    if (idx >= total) return;
+    int h = idx / (rotary_dim / 2);
+    int i = idx % (rotary_dim / 2);
+    int base = h * head_dim + 2 * i;
+    float freq = 1.0f / powf(theta, (2.0f * i) / (float)rotary_dim);
+    float angle = (float)position * freq;
+    float c = cosf(angle);
+    float s = sinf(angle);
+    float x0 = data[base];
+    float x1 = data[base + 1];
+    data[base] = x0 * c - x1 * s;
+    data[base + 1] = x0 * s + x1 * c;
+}
+"#,
+        )
+        .map_err(|e| CudaError::Compile(e.to_string()))?;
+        let module = self
+            .ctx
+            .load_module(ptx)
+            .map_err(|e| CudaError::Driver(e.to_string()))?;
+        let f = module
+            .load_function("rope")
+            .map_err(|e| CudaError::Driver(e.to_string()))?;
+        let stream = self.ctx.default_stream();
+        let mut d = stream.clone_htod(data).map_err(CudaError::from)?;
+        let cfg = LaunchConfig::for_num_elems((heads * rotary_dim / 2) as u32);
+        let mut launch = stream.launch_builder(&f);
+        launch.arg(&mut d);
+        let hi = heads as i32;
+        let hdi = head_dim as i32;
+        let rdi = rotary_dim as i32;
+        let pos = position as i32;
+        launch.arg(&hi);
+        launch.arg(&hdi);
+        launch.arg(&rdi);
+        launch.arg(&pos);
+        launch.arg(&theta);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        let out = stream.clone_dtoh(&d).map_err(CudaError::from)?;
+        data.copy_from_slice(&out);
+        Ok(())
+    }
+
+    /// SiLU activation in place: x = x * sigmoid(x).
+    pub fn silu(&self, x: &mut [f32]) -> Result<(), CudaError> {
+        let n = x.len();
+        let ptx = compile_ptx(
+            r#"
+extern "C" __global__ void silu(float* x, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float v = x[i];
+        x[i] = v / (1.0f + expf(-v));
+    }
+}
+"#,
+        )
+        .map_err(|e| CudaError::Compile(e.to_string()))?;
+        let module = self
+            .ctx
+            .load_module(ptx)
+            .map_err(|e| CudaError::Driver(e.to_string()))?;
+        let f = module
+            .load_function("silu")
+            .map_err(|e| CudaError::Driver(e.to_string()))?;
+        let stream = self.ctx.default_stream();
+        let mut d = stream.clone_htod(x).map_err(CudaError::from)?;
+        let cfg = LaunchConfig::for_num_elems(n as u32);
+        let mut launch = stream.launch_builder(&f);
+        launch.arg(&mut d);
+        let ni = n as i32;
+        launch.arg(&ni);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        let out = stream.clone_dtoh(&d).map_err(CudaError::from)?;
+        x.copy_from_slice(&out);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -658,6 +751,55 @@ mod tests {
         let expected: Vec<f32> = x.iter().zip(&w).map(|(a, b)| a / rms * b).collect();
         let got = handle.rmsnorm(&x, &w, eps).unwrap();
         for (a, b) in expected.iter().zip(&got) {
+            assert!((a - b).abs() < 1e-4, "diff {}", (a - b).abs());
+        }
+    }
+
+    #[test]
+    fn rope_matches_cpu() {
+        let Ok(handle) = CudaDeviceHandle::new() else {
+            eprintln!("skipping CUDA test: no device");
+            return;
+        };
+        let heads = 2;
+        let head_dim = 4;
+        let rotary_dim = 4;
+        let mut data: Vec<f32> = (0..heads * head_dim).map(|i| (i as f32) * 0.1).collect();
+        let original = data.clone();
+        let theta = 10000.0f32;
+        let position = 3usize;
+        // CPU reference
+        let mut expected = original.clone();
+        for h in 0..heads {
+            for i in 0..(rotary_dim / 2) {
+                let base = h * head_dim + 2 * i;
+                let freq = 1.0 / theta.powf((2.0 * i as f32) / rotary_dim as f32);
+                let angle = position as f32 * freq;
+                let (s, c) = angle.sin_cos();
+                let x0 = expected[base];
+                let x1 = expected[base + 1];
+                expected[base] = x0 * c - x1 * s;
+                expected[base + 1] = x0 * s + x1 * c;
+            }
+        }
+        handle
+            .rope(&mut data, heads, head_dim, rotary_dim, position, theta)
+            .unwrap();
+        for (a, b) in expected.iter().zip(&data) {
+            assert!((a - b).abs() < 1e-4, "diff {}", (a - b).abs());
+        }
+    }
+
+    #[test]
+    fn silu_matches_cpu() {
+        let Ok(handle) = CudaDeviceHandle::new() else {
+            eprintln!("skipping CUDA test: no device");
+            return;
+        };
+        let mut x: Vec<f32> = (0..64).map(|i| (i as f32) * 0.1 - 2.0).collect();
+        let expected: Vec<f32> = x.iter().map(|v| v / (1.0 + (-v).exp())).collect();
+        handle.silu(&mut x).unwrap();
+        for (a, b) in expected.iter().zip(&x) {
             assert!((a - b).abs() < 1e-4, "diff {}", (a - b).abs());
         }
     }
