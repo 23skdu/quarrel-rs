@@ -148,6 +148,7 @@ test-benchtool:
 	go vet ./cmd/benchtool
 	go test ./cmd/benchtool
 	python3 -m py_compile scripts/bench.py scripts/test_bench.py \
+		scripts/bench_compare.py scripts/test_bench_compare.py \
 		scripts/longbow_integration.py scripts/longbow_parity.py scripts/test_longbow_parity.py
 	python3 -m unittest discover -s scripts -p 'test_*.py' -v
 	python3 scripts/bench.py --profile quality --dry-run
@@ -282,8 +283,10 @@ bench-compare:
 	python3 scripts/bench_compare.py \
 		--quarrel-url "$(or $(QUARREL_URL),http://127.0.0.1:8080)" \
 		--ollama-url "$(or $(OLLAMA_URL),http://127.0.0.1:11434)" \
-		--model "$(or $(MODEL),reference-tiny)" \
-		--ollama-model "$(or $(OLLAMA_MODEL),smollm2:360m)"
+		--model "$(or $(MODEL),gemma-3-270m-it-q4_k_m)" \
+		--ollama-model "$(or $(OLLAMA_MODEL),gemma3-270m-q4km)" \
+		--max-tokens "$(or $(MAX_TOKENS),64)" \
+		--stream --warmup 1 --iterations 3 $(BENCH_COMPARE_ARGS)
 
 ## Run the Longbow integration suite (skips cleanly when QUARREL_LONGBOW_ENDPOINT is unset)
 longbow-integration:
