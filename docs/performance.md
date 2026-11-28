@@ -157,15 +157,62 @@ assertions; refresh them only on an idle, documented machine and review the diff
 | Sampler | `cargo bench -p quarrel-engine --bench sampler` | µs/sample | top-k/top-p/repetition paths |
 | Arrow Flight round-trip | `cargo bench -p quarrel-flight --bench arrow_roundtrip` | ms/batch | 250k x 384 (P4-08) and 250k x 768 (P12-05) IPC encode/decode, borrowed slice read, and Longbow zero-copy wrap |
 | Longbow parity & integration | `make longbow-parity` / `make longbow-integration` | recall@10 / pass | Cross-repo TurboQuant codec parity (`turboquant_parity.json`), split-port `:3000`/`:3001` DoPut/search recall@10 ≥ 0.95, and allocation gate |
+| Live Ollama parity (P10-02/P10-03) | `make bench-compare` (`scripts/bench_compare.py --stream`) | tok/s, TTFT ms, parity | End-to-end streaming TTFT, decode tok/s, and greedy coherence parity vs Ollama on public Q4_K_M GGUFs |
 | iai-callgrind hot kernels | `make bench-iai` | instructions/cycles | deterministic SIMD dot/softmax at 256/4096 |
 | Release build | `make build-release` | seconds | Catches dependency and LTO regressions |
 | OpenAPI generation | `quarrel-server --print-openapi` | milliseconds | Catches DTO/schema bloat |
+
+### 5.1 Live Ollama throughput, TTFT and coherence parity (P10-02 / P10-03)
+
+Measured on an idle workstation using identical public Q4_K_M GGUF files imported directly into both
+`quarrel-server --features cuda` and Ollama (`temperature: 0.0`, `max_tokens: 64`, streaming SSE
+`/v1/chat/completions` vs streaming NDJSON `/api/chat`):
+
+- **Hardware:** `NVIDIA GeForce RTX 4060 Laptop GPU` (8188 MiB VRAM, driver `580.178.04`),
+  `12th Gen Intel(R) Core(TM) i7-12650H`.
+- **Software:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, Ollama `0.40.19`, Python `3.15.2`.
+- **Reproducible command:**
+
+```bash
+# 1. Start quarrel-server (CUDA release build) against the Q4_K_M models directory
+cargo run --release --locked -p quarrel-server --features cuda -- \
+  --listen 127.0.0.1:18080 --models-dir "$QUARREL_MODEL_DIR" --cuda
+
+# 2. Run the streaming parity harness with P10-02 (<=20% slowdown) and P10-03 coherence gates
+python3 scripts/bench_compare.py \
+  --quarrel-url http://127.0.0.1:18080 \
+  --ollama-url http://127.0.0.1:11434 \
+  --model gemma-3-270m-it-q4_k_m \
+  --ollama-model gemma3-270m-q4km \
+  --max-tokens 64 --stream --warmup 1 --iterations 3 \
+  --max-slowdown-pct 20 --min-parity 0.70
+
+python3 scripts/bench_compare.py \
+  --quarrel-url http://127.0.0.1:18080 \
+  --ollama-url http://127.0.0.1:11434 \
+  --model smollm2-360m-q4_k_m \
+  --ollama-model smollm2-360m-q4km \
+  --max-tokens 64 --stream --warmup 1 --iterations 3 \
+  --max-slowdown-pct 20 --min-parity 0.70
+```
+
+| Model (`Q4_K_M`) | Mode | `quarrel-rs` Decode | Ollama Decode | Speedup | `quarrel-rs` TTFT | Ollama TTFT | Greedy Parity | Gate (`<=20%` / `>=0.70`) |
+|------------------|------|---------------------|---------------|---------|-------------------|-------------|---------------|---------------------------|
+| `gemma-3-270m-it-q4_k_m` | 3-iter median | **213.11 tok/s** | 137.51 tok/s | **1.55x** | **5.48 ms** | 17.74 ms | **0.933** (`1.0 / 1.0 / 0.80`) | PASS |
+| `smollm2-360m-q4_k_m` | 3-iter median | **140.80 tok/s** | 118.16 tok/s | **1.19x** | **6.90 ms** | 15.45 ms | **0.966** (`1.0 / 0.90 / 1.0`) | PASS |
+| `smollm2-360m-q4_k_m` | 1-iter cold prompt | **136.71 tok/s** | 114.34 tok/s | **1.20x** | **27.64 ms** | 39.29 ms | **0.966** (`1.0 / 0.90 / 1.0`) | PASS |
+
+Coherence notes (P10-03): on `"What is the capital of France?"`, both `gemma-3-270m-it-q4_k_m` and
+`smollm2-360m-q4_k_m` match Ollama verbatim (`exact_normalized = true`, score `1.0`); on
+`"Explain quantum computing in one sentence."` and `"Write a haiku about Rust."`, greedy outputs
+agree closely across both models (mean coherence parity `0.933` on Gemma 3 and `0.966` on SmolLM2),
+with `gemma_3_270m_gpu_forward_pass_matches_cpu_logits` and `smollm2_360m_chat_greedy_tokens`
+additionally gating CPU vs CUDA token parity in `quarrel-runtime`.
 
 Planned additions as the engine lands:
 
 - paged KV append/rollback throughput and allocation counts;
 - prefix-cache lookup latency at 1k/10k/100k tokens;
-- end-to-end TTFT and decode tokens/s for the reference backend;
 - first-token latency and steady-state RSS for a 4B Q8_0 model;
 - allocation assertions around the Arrow Flight decode path.
 

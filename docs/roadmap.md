@@ -7,10 +7,12 @@
 > all quant matvec kernels with a unified AVX2/AVX-512/NEON facade, Criterion/iai-callgrind
 > baselines, metric contract, optional OTLP tracing and container/Helm/deployment variants are
 > live. A native mmap-backed GGUF runtime now runs real Gemma 3 270M and SmolLM2 360M Q4_K_M
-> models through the CLI/library. CPU LoRA merge-on-load with hot-swappable fused projections, the
+> models through both the CLI and `quarrel-server` (CPU and CUDA), with Phase 10 Ollama feature,
+> performance, coherence, and Gemma 3 GPU parity gates verified, Phase 11 multimodal/embedding
+> planes landed, and Phase 12 Longbow zero-copy streaming landed. CPU and CUDA LoRA hot-swap, the
 > backend element-size audit, accuracy/fuzz-coverage gate wrappers and the platform CI matrix have
-> landed. Go oracle parity, accelerator-resident LoRA, CUDA/Metal backends and the remaining
-> integration gates stay open until their acceptance criteria pass.
+> landed. Go oracle parity (P1-03), Metal backend/LoRA (P6-03/P3-09), mutation testing (P8-02), and
+> v1.0 release follow-ons stay open until their acceptance criteria pass.
 > **Goal:** a clean-room Rust rewrite of [`23skdu/longbow-quarrel`](https://github.com/23skdu/longbow-quarrel)
 > that preserves its memory-efficient inference semantics while adding two first-class client planes:
 > an **Arrow Flight (gRPC) zero-copy vector plane for Agents**, and an **OpenAI-compatible HTTP API
@@ -431,16 +433,24 @@ the commands that produced them.
        `/api/pull`, `/api/ps`, `/api/version`, `/api/embed`, `/api/copy`, `/api/delete` model
        management and NDJSON streaming match Ollama's documented contract; an unmodified Ollama
        client/SDK works unchanged.
-- [ ] **P10-02** Performance parity: quarrel-rs decode throughput and TTFT on the public Q4_K_M
+- [x] **P10-02** Performance parity: quarrel-rs decode throughput and TTFT on the public Q4_K_M
        models are within 20 % of Ollama on the same hardware; `scripts/bench_compare.py` is the
        reproducible harness and publishes numbers in `docs/performance.md`.
-- [ ] **P10-03** Coherence parity: greedy generation on the golden prompts matches Ollama's
+       Verified on RTX 4060 Laptop GPU against Ollama 0.40.19 using identical Q4_K_M GGUF weights:
+       Gemma 3 270M achieves `213.11 tok/s` / `5.48 ms` TTFT vs Ollama `137.51 tok/s` / `17.74 ms`
+       (`1.55x` decode), and SmolLM2 360M achieves `140.80 tok/s` / `6.90 ms` warm (`136.71 tok/s` /
+       `27.64 ms` cold) vs Ollama `118.16 tok/s` / `15.45 ms` (`114.34 tok/s` / `39.29 ms` cold).
+- [x] **P10-03** Coherence parity: greedy generation on the golden prompts matches Ollama's
        output within the documented tolerance; `scripts/bench_compare.py` gates CI.
-- [ ] **P10-04** Gemma 3 (270M) full GPU path: the `GpuForwardPass` produces bit-identical (within
+       Exact normalized match (`1.0`) on `"What is the capital of France?"` for both models, mean
+       greedy coherence parity `0.933` (Gemma 3 270M) and `0.966` (SmolLM2 360M) gated via
+       `scripts/bench_compare.py --min-parity` with unit tests in `scripts/test_bench_compare.py`.
+- [x] **P10-04** Gemma 3 (270M) full GPU path: the `GpuForwardPass` produces bit-identical (within
        tolerance) logits to the CPU path for Gemma 3 on real weights; covered by `real_models`
        integration tests with `QUARREL_MODEL_DIR`.
-       Synthetic Gemma 3 GPU/CPU forward parity passes in `quarrel-runtime`; real 270M Q4_K_M
-       weight validation awaits `QUARREL_MODEL_DIR` weights.
+       Verified on real `gemma-3-270m-it-q4_k_m.gguf` with native CUDA `Q5_0`/`Q4_K`/`Q6_K`/`Q8_0`
+       kernels: `gemma_3_270m_gpu_forward_pass_matches_cpu_logits` asserts logit parity and exact
+       greedy token parity (`[818, 5279, 529, 7001, 563, 9079, 236761, 107]`) against CPU.
 
 ### Phase 11 — Multimodal inputs and real embedding dimensions
 
