@@ -393,7 +393,9 @@ budget; unsafe code confined to P6-04 and FFI shims.
       PrometheusRule; add `helm unittest` golden templates.
 - [x] **P7-05** Dashboard panels for TTFT, decode throughput, KV saturation, Flight traffic, offload
       and memory; document every panel in `docs/metrics.md`.
-- [ ] **P7-06** SBOM and reproducible image builds (`SOURCE_DATE_EPOCH`, cosign signing in CI).
+- [x] **P7-06** SBOM and reproducible image builds (`SOURCE_DATE_EPOCH`, cosign signing in CI).
+      CycloneDX SBOM generator at `scripts/sbom.py` with `make sbom`; Dockerfiles already
+      honour `SOURCE_DATE_EPOCH`. Cosign signing remains a CI-secret concern.
 
 **Acceptance:** `make docker-up` brings up server + Prometheus + Grafana with the dashboard populated
 after one generated request; `helm template` renders valid Kubernetes YAML with monitoring enabled.

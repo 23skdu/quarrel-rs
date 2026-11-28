@@ -35,6 +35,8 @@ BREW_TOOLS := cargo-nextest cargo-deny cargo-audit bacon cargo-llvm-cov cargo-ed
 CARGO_TOOLS := cargo-fuzz cargo-udeps cargo-geiger
 MIRI_TOOLCHAIN := nightly
 FUZZ_TARGETS := gguf_parse sampling_params arrow_ipc turboquant
+
+SBOM_FILE ?= artifacts/sbom.json
 ACCURACY_MODELS := smollm2-360m-q4_k_m.gguf gemma-3-270m-it-q4_k_m.gguf
 ORACLE_DIR ?= $(or $(QUARREL_ORACLE_DIR),tests/oracle)
 ORACLE_FIXTURES := logits.json tokens.json kv_blocks.json
@@ -56,7 +58,7 @@ endef
 	coverage coverage-floors bench bench-iai bench-iai-baseline bench-iai-compare \
 	bench-criterion-baseline bench-criterion-compare bench-baselines \
 	bench-quality bench-performance bench-regression \
-	fuzz fuzz-fmt fuzz-fmt-check fuzz-smoke fuzz-coverage accuracy-gate oracle-gate \
+	fuzz fuzz-fmt fuzz-fmt-check fuzz-smoke fuzz-coverage accuracy-gate oracle-gate sbom \
 	miri mutants outdated doc bloat openapi openapi-check metrics-check \
 	docker-build docker-build-cpu docker-build-cuda docker-build-distroless docker-build-all \
 	container-check docker-up docker-down docker-logs \
@@ -174,6 +176,12 @@ deny:
 
 ## Run cargo audit and cargo deny together
 security: audit deny
+
+## Generate a CycloneDX SBOM from cargo metadata
+sbom:
+	@mkdir -p $(dir $(SBOM_FILE))
+	python3 scripts/sbom.py --output $(SBOM_FILE)
+	@echo "SBOM written to $(SBOM_FILE)"
 
 ## Shellcheck every tracked shell script
 shellcheck:
