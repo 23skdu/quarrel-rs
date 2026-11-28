@@ -91,6 +91,54 @@ extern "C" __global__ void vadd(const float* a, const float* b, float* out, int 
         let out = stream.clone_dtoh(&d_out).map_err(CudaError::from)?;
         Ok(out)
     }
+
+    /// F32 matrix-vector product on the device: `out[i] = sum_j W[i*cols+j]*x[j]`.
+    pub fn matvec_f32(
+        &self,
+        weights: &[f32],
+        x: &[f32],
+        rows: usize,
+        cols: usize,
+    ) -> Result<Vec<f32>, CudaError> {
+        if weights.len() != rows * cols || x.len() != cols {
+            return Err(CudaError::Driver("shape mismatch".to_owned()));
+        }
+        let ptx = compile_ptx(
+            r#"
+extern "C" __global__ void matvec_f32(const float* w, const float* x, float* out, int rows, int cols) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < rows) {
+        float acc = 0.0f;
+        for (int j = 0; j < cols; j++) acc += w[i*cols + j] * x[j];
+        out[i] = acc;
+    }
+}
+"#,
+        )
+        .map_err(|e| CudaError::Compile(e.to_string()))?;
+        let module = self
+            .ctx
+            .load_module(ptx)
+            .map_err(|e| CudaError::Driver(e.to_string()))?;
+        let f = module
+            .load_function("matvec_f32")
+            .map_err(|e| CudaError::Driver(e.to_string()))?;
+        let stream = self.ctx.default_stream();
+        let d_w = stream.clone_htod(weights).map_err(CudaError::from)?;
+        let d_x = stream.clone_htod(x).map_err(CudaError::from)?;
+        let mut d_out = stream.alloc_zeros::<f32>(rows).map_err(CudaError::from)?;
+        let cfg = LaunchConfig::for_num_elems(rows as u32);
+        let mut launch = stream.launch_builder(&f);
+        launch.arg(&d_w);
+        launch.arg(&d_x);
+        launch.arg(&mut d_out);
+        let r = rows as i32;
+        let c = cols as i32;
+        launch.arg(&r);
+        launch.arg(&c);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        stream.clone_dtoh(&d_out).map_err(CudaError::from)
+    }
 }
 
 #[cfg(test)]
@@ -113,5 +161,29 @@ mod tests {
         let expected: Vec<f32> = a.iter().zip(&b).map(|(x, y)| x + y).collect();
         let got = handle.vector_add(&a, &b).unwrap();
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn matvec_f32_matches_cpu() {
+        let Ok(handle) = CudaDeviceHandle::new() else {
+            eprintln!("skipping CUDA test: no device");
+            return;
+        };
+        let rows = 32;
+        let cols = 64;
+        let weights: Vec<f32> = (0..rows * cols).map(|i| (i as f32 * 0.01) - 1.0).collect();
+        let x: Vec<f32> = (0..cols).map(|i| i as f32 * 0.1).collect();
+        let mut expected = vec![0.0f32; rows];
+        for i in 0..rows {
+            let mut s = 0.0f32;
+            for j in 0..cols {
+                s += weights[i * cols + j] * x[j];
+            }
+            expected[i] = s;
+        }
+        let got = handle.matvec_f32(&weights, &x, rows, cols).unwrap();
+        for (a, b) in expected.iter().zip(&got) {
+            assert!((a - b).abs() < 1e-3, "diff {}", (a - b).abs());
+        }
     }
 }
