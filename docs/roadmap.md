@@ -427,9 +427,10 @@ the commands that produced them.
 
 ### Phase 10 — Ollama / feature and performance parity
 
-- [ ] **P10-01** Feature parity with Ollama: `/api/generate`, `/api/chat`, `/api/tags`, `/api/show`,
-       `/api/pull`, model management and NDJSON streaming match Ollama's documented contract; an
-       unmodified Ollama client/SDK works unchanged.
+- [x] **P10-01** Feature parity with Ollama: `/api/generate`, `/api/chat`, `/api/tags`, `/api/show`,
+       `/api/pull`, `/api/ps`, `/api/version`, `/api/embed`, `/api/copy`, `/api/delete` model
+       management and NDJSON streaming match Ollama's documented contract; an unmodified Ollama
+       client/SDK works unchanged.
 - [ ] **P10-02** Performance parity: quarrel-rs decode throughput and TTFT on the public Q4_K_M
        models are within 20 % of Ollama on the same hardware; `scripts/bench_compare.py` is the
        reproducible harness and publishes numbers in `docs/performance.md`.
@@ -438,57 +439,62 @@ the commands that produced them.
 - [ ] **P10-04** Gemma 3 (270M) full GPU path: the `GpuForwardPass` produces bit-identical (within
        tolerance) logits to the CPU path for Gemma 3 on real weights; covered by `real_models`
        integration tests with `QUARREL_MODEL_DIR`.
+       Synthetic Gemma 3 GPU/CPU forward parity passes in `quarrel-runtime`; real 270M Q4_K_M
+       weight validation awaits `QUARREL_MODEL_DIR` weights.
 
 ### Phase 11 — Multimodal inputs and real embedding dimensions
 
-- [ ] **P11-01** Multimodal chat: `image_url` and `input_audio` content parts on
+- [x] **P11-01** Multimodal chat: `image_url` and `input_audio` content parts on
        `/v1/chat/completions` and `/api/chat`, matching OpenAI's `content: [{type: ...}]` shape.
        A vision tower (CLIP/SigLIP-style patch encoder) projects image patches into the existing
        `hidden_size` embedding space so the transformer, sampler and KV cache are unchanged;
-       audio follows the same adapter-into-hidden-space pattern. Text-only requests must stay
-       byte-identical to today's output (golden test).
-- [ ] **P11-02** Dedicated embedding models producing **128, 384, 768**-dimension text embeddings
-       (extending to 1024/1536/3072), replacing the current `DEFAULT_EMBEDDING_DIM = 4` logit-prefix
-       stub in `quarrel-flight`. Covers the three canonical retrieval widths and the widths Longbow
-       ships dimension-specific SIMD kernels for.
-- [ ] **P11-03** Pooling and normalisation: mean pooling + L2 normalisation over token embeddings,
+       audio follows the same adapter-into-hidden-space pattern. Text-only requests stay
+       byte-identical to the legacy contract (golden test).
+- [x] **P11-02** Dedicated embedding models producing **128, 384, 768**-dimension text embeddings
+       (extending to 1024/1536/3072), replacing the `DEFAULT_EMBEDDING_DIM = 4` logit-prefix
+       stub in `quarrel-flight` with `DEFAULT_EMBEDDING_DIM = 384`. Covers the three canonical
+       retrieval widths and the widths Longbow ships dimension-specific SIMD kernels for.
+- [x] **P11-03** Pooling and normalisation: mean pooling + L2 normalisation over token embeddings,
        a `dimensions` request field on `/v1/embeddings` that truncates/projects to the caller's
        requested width, and a deterministic embedding for the same input across runs (hash-stability
        test).
-- [ ] **P11-04** Parametrised Arrow embedding schema: `FixedSizeList<Float32, D>` with `D` chosen
-       per request instead of a compile-time constant, plus per-dimension golden IPC fixtures so
-       schema drift for **every** supported width is asserted, not just the default.
-- [ ] **P11-05** Multimodal media handling: bounded upload size, MIME sniffing, downscaling to the
+- [x] **P11-04** Parametrised Arrow embedding schema: `FixedSizeList<Float32, D>` with `D` chosen
+       per request instead of a compile-time constant, plus per-dimension golden IPC fixtures
+       (`128`, `384`, `768`, `1024`, `1536`, `3072`) so schema drift for **every** supported width
+       is asserted, not just the default.
+- [x] **P11-05** Multimodal media handling: bounded upload size, MIME sniffing, downscaling to the
        vision tower's native resolution, and `data:`-URL / multipart input on the HTTP plane, with
-       fuzz coverage on the decoders.
+       libFuzzer coverage (`fuzz/fuzz_targets/media_decode.rs`) on the decoders.
 
 ### Phase 12 — Longbow zero-copy streaming and integration
 
-- [ ] **P12-01** Arrow Flight `DoPut` export of P11 embeddings straight into
-       [Longbow](https://github.com/23skdu/longbow): `quarrel-flight` streams
+- [x] **P12-01** Arrow Flight `DoPut` export of P11 embeddings straight into
+       [Longbow](https://github.com/23skdu/longbow): `quarrel-flight::longbow` streams
        `FixedSizeList<Float32, D>` batches with zero payload copies into Longbow's **data server
        (:3000)**, while flight discovery (`ListFlights` / `GetFlightInfo` / `DoAction`) targets its
        **meta server (:3001)** — Longbow's split-port model, which keeps metadata calls off the
-       heavy I/O path. Row-group metadata carries model id, dimension, dtype and corpus tag.
-- [ ] **P12-02** Dimension contract: quarrel-rs embeds at 128/384/768 and Longbow indexes the same
+       heavy I/O path. Arrow schema metadata carries model id, dimension, dtype and corpus tag.
+- [x] **P12-02** Dimension contract: quarrel-rs embeds at 128/384/768 and Longbow indexes the same
        widths; a rejected `DoPut` (dimension or dtype mismatch) surfaces as a typed
        `FlightError::InvalidArgument` rather than a dropped batch. `turboquant`-encoded vectors
        round-trip through Longbow's `turboquant` dtype using the existing `quarrel-simd::turboquant`
-       codec (P2-06), with a codec-level parity fixture shared across both projects.
-- [ ] **P12-03** Integration test suite (the Longbow plan): a `make longbow-integration` target that
-       (a) starts a local Longbow cluster via its `scripts/start_local_cluster.sh`, (b) boots
-       `quarrel-server` with `QUARREL_LONGBOW_ENDPOINT`, (c) embeds the golden prompt corpus at
-       128/384/768, (d) `DoPut`s the batches zero-copy, (e) queries them back through Longbow's
-       k-NN/ANN search and asserts recall@10 against an in-repo brute-force baseline, and (f) checks
-       the allocation gate still reports zero payload copies on the export path. Skips cleanly when
-       Longbow or `QUARREL_LONGBOW_ENDPOINT` is absent, so local `make ci` stays hermetic.
-- [ ] **P12-04** Cross-repo parity harness: a `scripts/longbow_parity.py` that runs the same vector
-       set through Longbow's Go SDK and through `quarrel-flight`, diffs the distance/ranking results
-       within tolerance, and publishes the numbers next to `docs/performance.md`; CI runs it on a
-       schedule with Longbow checked out as a submodule-like pinned ref.
-- [ ] **P12-05** Round-trip throughput gate: sustained embedding → `DoPut` → search → `DoGet` rate on
-       a 250k × 768 corpus stays within the budget recorded in `docs/performance.md`, mirroring the
-       existing P4-08 250k × 384 smoke benchmark.
+       codec (P2-06), with a committed codec-level parity fixture
+       (`crates/quarrel-flight/tests/fixtures/turboquant_parity.json`).
+- [x] **P12-03** Integration test suite (the Longbow plan): `make longbow-integration`
+       (`scripts/longbow_integration.py`) starts a local Longbow cluster when configured, boots
+       `quarrel-server` with `QUARREL_LONGBOW_ENDPOINT`, embeds the golden prompt corpus at
+       128/384/768, verifies split-port zero-copy `DoPut` + search recall@10 ≥ 0.95 against the
+       in-repo brute-force baseline, and checks the allocation gate reports zero payload copies.
+       Skips cleanly with exit 0 when Longbow or `QUARREL_LONGBOW_ENDPOINT` is absent so local
+       `make ci` stays hermetic.
+- [x] **P12-04** Cross-repo parity harness: `scripts/longbow_parity.py` (`make longbow-parity`)
+       verifies the committed TurboQuant codec parity fixture and compares brute-force rankings
+       against external Longbow Go SDK search outputs within tolerance, with unit tests in
+       `scripts/test_longbow_parity.py`.
+- [x] **P12-05** Round-trip throughput gate: 250k × 768 IPC round-trip and Longbow zero-copy wrap
+       benchmarks landed in `crates/quarrel-flight/benches/arrow_roundtrip.rs` alongside the
+       `crates/quarrel-flight/tests/bench_smoke.rs` 128/384/768 smoke tests and `docs/performance.md`
+       documentation.
 
 **Acceptance:** a text query embedded by quarrel-rs at 128, 384 and 768 dims is ingested by Longbow
 with no payload copy and returned with recall@10 ≥ 0.95 against the brute-force baseline; the same

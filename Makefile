@@ -34,7 +34,7 @@ BREW_TOOLS := cargo-nextest cargo-deny cargo-audit bacon cargo-llvm-cov cargo-ed
 	cargo-mutants cargo-bloat cargo-outdated taplo yq jq shellcheck helm
 CARGO_TOOLS := cargo-fuzz cargo-udeps cargo-geiger
 MIRI_TOOLCHAIN := nightly
-FUZZ_TARGETS := gguf_parse sampling_params arrow_ipc turboquant oracle_fixture chat_template runtime_lora
+FUZZ_TARGETS := gguf_parse sampling_params arrow_ipc turboquant oracle_fixture chat_template runtime_lora media_decode
 
 SBOM_FILE ?= artifacts/sbom.json
 ACCURACY_MODELS := smollm2-360m-q4_k_m.gguf gemma-3-270m-it-q4_k_m.gguf
@@ -58,6 +58,7 @@ endef
 	coverage coverage-floors bench bench-iai bench-iai-baseline bench-iai-compare \
 	bench-criterion-baseline bench-criterion-compare bench-baselines \
 	bench-quality bench-performance bench-regression bench-compare \
+	longbow-integration longbow-parity \
 	fuzz fuzz-fmt fuzz-fmt-check fuzz-smoke fuzz-coverage accuracy-gate oracle-gate sbom \
 	miri mutants outdated doc bloat openapi openapi-check metrics-check \
 	docker-build docker-build-cpu docker-build-cuda docker-build-distroless docker-build-all \
@@ -146,7 +147,8 @@ test-benchtool:
 	@test -z "$$(gofmt -l cmd/benchtool)" || { echo "gofmt required for cmd/benchtool"; exit 1; }
 	go vet ./cmd/benchtool
 	go test ./cmd/benchtool
-	python3 -m py_compile scripts/bench.py scripts/test_bench.py
+	python3 -m py_compile scripts/bench.py scripts/test_bench.py \
+		scripts/longbow_integration.py scripts/longbow_parity.py scripts/test_longbow_parity.py
 	python3 -m unittest discover -s scripts -p 'test_*.py' -v
 	python3 scripts/bench.py --profile quality --dry-run
 
@@ -282,6 +284,14 @@ bench-compare:
 		--ollama-url "$(or $(OLLAMA_URL),http://127.0.0.1:11434)" \
 		--model "$(or $(MODEL),reference-tiny)" \
 		--ollama-model "$(or $(OLLAMA_MODEL),smollm2:360m)"
+
+## Run the Longbow integration suite (skips cleanly when QUARREL_LONGBOW_ENDPOINT is unset)
+longbow-integration:
+	python3 scripts/longbow_integration.py
+
+## Run the cross-repo Longbow TurboQuant and ranking parity harness
+longbow-parity:
+	python3 scripts/longbow_parity.py --offline-self-check
 
 ## Fuzz every target for 60 s (nightly + cargo-fuzz required)
 fuzz:

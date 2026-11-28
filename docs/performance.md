@@ -155,7 +155,8 @@ assertions; refresh them only on an idle, documented machine and review the diff
 | GGUF quant kernels | `cargo bench -p quarrel-gguf --bench quant` | ns/dot | Q8_0 and Q4_0 scalar kernels |
 | SIMD kernels | `cargo bench -p quarrel-simd --bench kernels` | ns/op | dispatched dot/softmax at 16/256/4096 |
 | Sampler | `cargo bench -p quarrel-engine --bench sampler` | µs/sample | top-k/top-p/repetition paths |
-| Arrow Flight round-trip | `cargo bench -p quarrel-flight --bench arrow_roundtrip` | ms/batch | 250k x 384 IPC encode/decode and borrowed slice read |
+| Arrow Flight round-trip | `cargo bench -p quarrel-flight --bench arrow_roundtrip` | ms/batch | 250k x 384 (P4-08) and 250k x 768 (P12-05) IPC encode/decode, borrowed slice read, and Longbow zero-copy wrap |
+| Longbow parity & integration | `make longbow-parity` / `make longbow-integration` | recall@10 / pass | Cross-repo TurboQuant codec parity (`turboquant_parity.json`), split-port `:3000`/`:3001` DoPut/search recall@10 ≥ 0.95, and allocation gate |
 | iai-callgrind hot kernels | `make bench-iai` | instructions/cycles | deterministic SIMD dot/softmax at 256/4096 |
 | Release build | `make build-release` | seconds | Catches dependency and LTO regressions |
 | OpenAPI generation | `quarrel-server --print-openapi` | milliseconds | Catches DTO/schema bloat |
