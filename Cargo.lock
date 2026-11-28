@@ -2053,6 +2053,7 @@ name = "quarrel-backend-cuda"
 version = "0.1.0"
 dependencies = [
  "cudarc",
+ "quarrel-gguf",
  "quarrel-simd",
  "thiserror",
 ]
