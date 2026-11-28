@@ -4,17 +4,33 @@ services:
   quarrel:
     build:
       context: .
-      dockerfile: Dockerfile
-    image: quarrel-rs:local
+      dockerfile: ${QUARREL_DOCKERFILE:-Dockerfile}
+      args:
+        VERSION: ${VERSION:-dev}
+        REVISION: ${REVISION:-unknown}
+        SOURCE_DATE_EPOCH: ${SOURCE_DATE_EPOCH:-0}
+    image: ${QUARREL_IMAGE:-quarrel-rs:local}
     container_name: quarrel
     command: ["--listen", "0.0.0.0:8080", "--models-dir", "/models"]
     environment:
-      QUARREL_LOG_JSON: "false"
-      RUST_LOG: "info,quarrel_server=debug"
+      QUARREL_LOG_JSON: "${QUARREL_LOG_JSON:-false}"
+      QUARREL_API_KEY: "${QUARREL_API_KEY:-}"
+      RUST_LOG: "${RUST_LOG:-info,quarrel_server=debug}"
     ports:
-      - "8080:8080"
+      - "${QUARREL_BIND_HOST:-127.0.0.1}:8080:8080"
     volumes:
       - ./models:/models:ro
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 1g
+    networks:
+      - quarrel-net
     healthcheck:
       test: ["CMD", "curl", "--fail", "--silent", "--show-error", "http://127.0.0.1:8080/healthz"]
       interval: 10s
@@ -35,7 +51,24 @@ services:
       - ./deploy/prometheus/alerts:/etc/prometheus/alerts:ro
       - prometheus-data:/prometheus
     ports:
-      - "9090:9090"
+      - "${QUARREL_BIND_HOST:-127.0.0.1}:9090:9090"
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 512m
+    networks:
+      - quarrel-net
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://127.0.0.1:9090/-/healthy"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
     depends_on:
       quarrel:
         condition: service_healthy
@@ -45,9 +78,10 @@ services:
     image: grafana/grafana:13.2.3
     container_name: quarrel-grafana
     environment:
-      GF_SECURITY_ADMIN_USER: admin
-      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_SECURITY_ADMIN_USER: "${GRAFANA_ADMIN_USER:-admin}"
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD:-changeme-local-only}"
       GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
       GF_INSTALL_PLUGINS: ""
     volumes:
       - ./grafana/datasources:/etc/grafana/provisioning/datasources:ro
@@ -55,10 +89,29 @@ services:
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
       - grafana-data:/var/lib/grafana
     ports:
-      - "3000:3000"
+      - "${QUARREL_BIND_HOST:-127.0.0.1}:3000:3000"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 512m
+    networks:
+      - quarrel-net
+    healthcheck:
+      test: ["CMD-SHELL", "wget --quiet --tries=1 --spider http://127.0.0.1:3000/api/health || exit 1"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
     depends_on:
-      - prometheus
+      prometheus:
+        condition: service_healthy
     restart: unless-stopped
+
+networks:
+  quarrel-net:
+    driver: bridge
 
 volumes:
   prometheus-data:

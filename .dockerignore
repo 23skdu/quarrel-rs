@@ -1,14 +1,35 @@
-.git
-.github
-target
-**/target
-models/*
-!models/.gitkeep
-*.gguf
-*.safetensors
-*.bin
-.env
-.env.local
-coverage
-*.profraw
-tmp
+# Allowlist-first Docker build context: exclude everything by default so test
+# artifacts, fuzz corpora, models, docs, charts, scripts and secrets can never
+# enter the build context or leak into image layers.
+*
+
+# Rust workspace manifests and source crates required by `cargo build --locked`
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!crates/
+
+# Strip build, test, fuzz, coverage and security-sensitive files inside crates/
+crates/**/target
+crates/**/tests
+crates/**/examples
+crates/**/snapshots
+**/*.snap
+**/*.snap.new
+**/*.rs.bk
+**/*.gguf
+**/*.ggml
+**/*.safetensors
+**/*.bin
+**/*.profraw
+**/*.profdata
+**/*.log
+**/*.pem
+**/*.key
+**/*.crt
+**/*.p12
+**/*.pfx
+**/.env
+**/.env.*
+**/__pycache__
+**/*.py[cod]

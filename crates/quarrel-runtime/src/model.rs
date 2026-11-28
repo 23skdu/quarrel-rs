@@ -485,20 +485,35 @@ impl Model {
         Ok(f(&mut registry))
     }
 
+    #[cfg(feature = "cuda")]
+    pub(crate) fn lora_revision(&self) -> Result<u64, RuntimeError> {
+        self.read_lora(LoraRegistry::revision)
+    }
+
+    pub(crate) fn merged_lora_weight(
+        &self,
+        name: &str,
+    ) -> Result<Option<Arc<[f32]>>, RuntimeError> {
+        self.read_lora(|registry| registry.merged_weight(name))
+    }
+
+    pub(crate) fn lm_head_tensor_name(&self) -> &'static str {
+        if self.mmap.tensor("output.weight").is_ok() {
+            "output.weight"
+        } else if self.mmap.tensor("lm_head.weight").is_ok() {
+            "lm_head.weight"
+        } else {
+            "token_embd.weight"
+        }
+    }
+
     pub(crate) fn project_with_lora(
         &self,
         name: &str,
         input: &[f32],
         out: &mut [f32],
     ) -> Result<bool, RuntimeError> {
-        let weights = {
-            let registry = self.lora.read().map_err(|_| RuntimeError::Lora {
-                target: name.to_owned(),
-                reason: "LoRA registry lock is poisoned".to_owned(),
-            })?;
-            registry.merged_weight(name)
-        };
-        let Some(weights) = weights else {
+        let Some(weights) = self.merged_lora_weight(name)? else {
             return Ok(false);
         };
         matvec_f32_values(&weights, input, out)?;

@@ -39,6 +39,14 @@ struct Args {
     /// Print generated token ids to stderr.
     #[arg(long)]
     ids: bool,
+
+    /// Execute using the CUDA GPU-resident forward pass (requires `--features cuda`).
+    #[arg(long)]
+    cuda: bool,
+
+    /// Number of transformer layers to offload to CUDA (`-ngl`; defaults to all layers with `--cuda`).
+    #[arg(long, short = 'n')]
+    gpu_layers: Option<usize>,
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -61,11 +69,42 @@ fn main() -> Result<(), Box<dyn Error>> {
         seed: args.seed,
         ..GenerationOptions::default()
     };
-    let mut session = InferenceSession::new(&model);
-    let tokens = generate(&mut session, &prompt, &options)?;
+
+    let tokens = if args.cuda || args.gpu_layers.is_some() {
+        run_cuda(&model, &prompt, &options, args.gpu_layers)?
+    } else {
+        let mut session = InferenceSession::new(&model);
+        generate(&mut session, &prompt, &options)?
+    };
     if args.ids {
         eprintln!("generated ids: {tokens:?}");
     }
     println!("{}", tokenizer.decode(&tokens));
     Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn run_cuda(
+    model: &Model,
+    prompt: &[u32],
+    options: &GenerationOptions,
+    gpu_layers: Option<usize>,
+) -> Result<Vec<u32>, Box<dyn Error>> {
+    let layers = gpu_layers.unwrap_or(model.config().block_count);
+    let mut session = quarrel_runtime::GpuForwardPass::with_gpu_layers(model, layers)?;
+    Ok(quarrel_runtime::generate_gpu(
+        &mut session,
+        prompt,
+        options,
+    )?)
+}
+
+#[cfg(not(feature = "cuda"))]
+fn run_cuda(
+    _model: &Model,
+    _prompt: &[u32],
+    _options: &GenerationOptions,
+    _gpu_layers: Option<usize>,
+) -> Result<Vec<u32>, Box<dyn Error>> {
+    Err("CUDA support was not compiled in; rebuild with `--features cuda`".into())
 }

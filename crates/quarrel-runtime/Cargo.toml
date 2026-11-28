@@ -9,10 +9,11 @@ repository.workspace = true
 authors.workspace = true
 
 [features]
-cuda = ["dep:quarrel-backend-cuda"]
+cuda = ["dep:half", "dep:quarrel-backend-cuda"]
 
 [dependencies]
 clap.workspace = true
+half = { workspace = true, optional = true }
 quarrel-gguf.workspace = true
 quarrel-simd.workspace = true
 quarrel-backend-cuda = { workspace = true, optional = true }

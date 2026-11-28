@@ -2,6 +2,9 @@
 
 use crate::error::RuntimeError;
 use crate::forward::InferenceSession;
+#[cfg(feature = "cuda")]
+use crate::gpu_forward::GpuForwardPass;
+
 /// Controls token generation after the prompt has been consumed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GenerationOptions {
@@ -54,7 +57,7 @@ impl GenerationOptions {
     }
 }
 
-/// Generate tokens from an already-encoded prompt.
+/// Generate tokens from an already-encoded prompt using a CPU/hybrid session.
 ///
 /// The prompt is fed through the model in order, then at most
 /// [`GenerationOptions::max_new_tokens`] tokens are sampled. The returned slice
@@ -68,25 +71,68 @@ pub fn generate(
     prompt: &[u32],
     options: &GenerationOptions,
 ) -> Result<Vec<u32>, RuntimeError> {
+    let context_length = session.model().config().context_length;
+    let eos_token = session.model().config().eos_token;
+    session.reset();
+    generate_with(
+        prompt,
+        options,
+        context_length,
+        eos_token,
+        |token, position| session.forward(token, position),
+    )
+}
+
+/// Generate tokens from an already-encoded prompt using a GPU-resident session.
+///
+/// # Errors
+///
+/// Propagates forward-pass, parameter and context-length errors.
+#[cfg(feature = "cuda")]
+pub fn generate_gpu(
+    session: &mut GpuForwardPass<'_>,
+    prompt: &[u32],
+    options: &GenerationOptions,
+) -> Result<Vec<u32>, RuntimeError> {
+    let context_length = session.model().config().context_length;
+    let eos_token = session.model().config().eos_token;
+    session.reset();
+    generate_with(
+        prompt,
+        options,
+        context_length,
+        eos_token,
+        |token, position| session.forward(token, position),
+    )
+}
+
+fn generate_with<F>(
+    prompt: &[u32],
+    options: &GenerationOptions,
+    context_length: usize,
+    eos_token: u32,
+    mut forward: F,
+) -> Result<Vec<u32>, RuntimeError>
+where
+    F: FnMut(u32, usize) -> Result<Vec<f32>, RuntimeError>,
+{
     options.validate()?;
     if prompt.is_empty() {
         return Err(RuntimeError::Generation(
             "prompt must contain at least one token".to_owned(),
         ));
     }
-    let config = session.model().config();
-    if prompt.len() > config.context_length {
+    if prompt.len() > context_length {
         return Err(RuntimeError::ContextLength {
             actual: prompt.len(),
-            limit: config.context_length,
+            limit: context_length,
         });
     }
-    session.reset();
 
     let mut position = 0;
     let mut logits = Vec::new();
     for &token in prompt {
-        logits = session.forward(token, position)?;
+        logits = forward(token, position)?;
         position += 1;
     }
 
@@ -94,14 +140,14 @@ pub fn generate(
     let mut generated = Vec::with_capacity(options.max_new_tokens);
     for _ in 0..options.max_new_tokens {
         let next = sample(&logits, options, &mut rng)?;
-        if options.stop_on_eos && next == config.eos_token {
+        if options.stop_on_eos && next == eos_token {
             break;
         }
         generated.push(next);
-        if position >= config.context_length {
+        if position >= context_length {
             break;
         }
-        logits = session.forward(next, position)?;
+        logits = forward(next, position)?;
         position += 1;
     }
     Ok(generated)
@@ -193,6 +239,104 @@ impl Rng {
     }
 
     fn next_f64(&mut self) -> f64 {
-        f64::from((self.next_u64() >> 11) as u32) / 2_097_152.0
+        ((self.next_u64() >> 11) as f64) / ((1u64 << 53) as f64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn options_validation_rejects_invalid_values() {
+        assert!(GenerationOptions::default().validate().is_ok());
+        for bad_temp in [-0.1, f32::NAN, f32::INFINITY] {
+            let opts = GenerationOptions {
+                temperature: bad_temp,
+                ..GenerationOptions::default()
+            };
+            assert!(opts.validate().is_err());
+        }
+        for bad_p in [-0.01, 1.01, f32::NAN, f32::NEG_INFINITY] {
+            let opts = GenerationOptions {
+                top_p: bad_p,
+                ..GenerationOptions::default()
+            };
+            assert!(opts.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn rng_next_f64_stays_in_unit_interval() {
+        let mut rng = Rng::new(42);
+        let mut saw_low = false;
+        let mut saw_high = false;
+        for _ in 0..1000 {
+            let v = rng.next_f64();
+            assert!((0.0..1.0).contains(&v), "out of unit interval: {v}");
+            if v < 0.25 {
+                saw_low = true;
+            }
+            if v > 0.75 {
+                saw_high = true;
+            }
+        }
+        assert!(saw_low && saw_high, "RNG should cover [0, 1)");
+    }
+
+    #[test]
+    fn sample_handles_greedy_top_k_top_p_and_errors() {
+        let mut rng = Rng::new(7);
+        let greedy = GenerationOptions::default();
+        // Tie breaks toward the lowest index.
+        assert_eq!(sample(&[1.0, 2.0, 2.0], &greedy, &mut rng).unwrap(), 1);
+        assert!(sample(&[], &greedy, &mut rng).is_err());
+        assert!(sample(&[1.0, f32::NAN], &greedy, &mut rng).is_err());
+        assert!(sample(&[f32::INFINITY, 0.0], &greedy, &mut rng).is_err());
+
+        // top_k = 1 always selects argmax even with temperature > 0.
+        let top1 = GenerationOptions {
+            temperature: 1.5,
+            top_k: 1,
+            ..GenerationOptions::default()
+        };
+        for _ in 0..16 {
+            assert_eq!(sample(&[0.1, 3.0, 0.2], &top1, &mut rng).unwrap(), 1);
+        }
+
+        // top_p small keeps only the dominant token.
+        let low_p = GenerationOptions {
+            temperature: 0.5,
+            top_p: 0.1,
+            ..GenerationOptions::default()
+        };
+        assert_eq!(sample(&[-5.0, 10.0, -5.0], &low_p, &mut rng).unwrap(), 1);
+    }
+
+    #[test]
+    fn generate_with_respects_eos_context_limit_and_empty_prompt() {
+        let opts = GenerationOptions {
+            max_new_tokens: 10,
+            stop_on_eos: true,
+            ..GenerationOptions::default()
+        };
+        // Empty prompt rejected.
+        assert!(generate_with(&[], &opts, 8, 99, |_, _| Ok(vec![1.0])).is_err());
+        // Prompt exceeding context limit rejected.
+        assert!(matches!(
+            generate_with(&[1, 2, 3], &opts, 2, 99, |_, _| Ok(vec![1.0])),
+            Err(RuntimeError::ContextLength {
+                actual: 3,
+                limit: 2
+            })
+        ));
+        // Stops cleanly on EOS token (id 2).
+        let ids = generate_with(&[0], &opts, 8, 2, |_tok, pos| {
+            let mut logits = vec![0.0f32; 4];
+            logits[(pos + 1).min(2)] = 5.0;
+            Ok(logits)
+        })
+        .unwrap();
+        assert_eq!(ids, vec![1]);
     }
 }

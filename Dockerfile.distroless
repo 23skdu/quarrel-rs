@@ -1,12 +1,15 @@
 # syntax=docker/dockerfile:1.7
 
-# Minimal runtime image with no shell, package manager or curl. Health probing is delegated to the
-# orchestrator (Kubernetes probes / compose depends_on), which is the normal production path.
+# Minimal distroless runtime image with no shell, package manager or curl.
+# Health probing is delegated to the orchestrator (Kubernetes probes / compose),
+# keeping the runtime attack surface as small as possible.
 
 ARG RUST_VERSION=1.100.0
 
 # ---- builder -----------------------------------------------------------------
 FROM rust:${RUST_VERSION}-bookworm AS builder
+
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
 # aws-lc-sys (pulled in by rustls through the vendored Swagger UI) needs cmake.
 RUN apt-get update \
@@ -20,9 +23,15 @@ COPY crates ./crates
 ARG SOURCE_DATE_EPOCH=0
 ENV SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH} \
     CARGO_INCREMENTAL=0 \
+    CARGO_NET_RETRY=10 \
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 
-RUN cargo build --release --locked -p quarrel-server
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,target=/app/target,sharing=locked \
+    cargo build --release --locked -p quarrel-server \
+    && install -m 0555 /app/target/release/quarrel-server /usr/local/bin/quarrel \
+    && install -d -m 0755 -o 65532 -g 65532 /staging/models /staging/app
 
 # ---- runtime -----------------------------------------------------------------
 FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
@@ -40,14 +49,18 @@ LABEL org.opencontainers.image.title="quarrel-rs" \
       org.opencontainers.image.created="${SOURCE_DATE_EPOCH}"
 
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY --from=builder /app/target/release/quarrel-server /usr/local/bin/quarrel
+COPY --from=builder --chown=65532:65532 /staging/models /models
+COPY --from=builder --chown=65532:65532 /staging/app /app
+COPY --from=builder --chown=root:root --chmod=0555 /usr/local/bin/quarrel /usr/local/bin/quarrel
 
+WORKDIR /app
 USER 65532:65532
 ENV QUARREL_LISTEN=0.0.0.0:8080 \
     QUARREL_MODELS_DIR=/models \
     RUST_LOG=info
 
 EXPOSE 8080
+STOPSIGNAL SIGTERM
 HEALTHCHECK NONE
 
-ENTRYPOINT ["quarrel"]
+ENTRYPOINT ["/usr/local/bin/quarrel"]

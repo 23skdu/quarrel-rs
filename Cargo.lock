@@ -2053,6 +2053,7 @@ name = "quarrel-backend-cuda"
 version = "0.1.0"
 dependencies = [
  "cudarc",
+ "half",
  "quarrel-gguf",
  "quarrel-simd",
  "thiserror",
@@ -2145,6 +2146,7 @@ name = "quarrel-runtime"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "half",
  "quarrel-backend-cuda",
  "quarrel-gguf",
  "quarrel-simd",

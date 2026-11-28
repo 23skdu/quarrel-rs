@@ -13,5 +13,6 @@ cudarc = { version = "0.19", features = ["cuda-version-from-build-system", "nvrt
 thiserror.workspace = true
 
 [dev-dependencies]
+half.workspace = true
 quarrel-gguf.workspace = true
 quarrel-simd.workspace = true

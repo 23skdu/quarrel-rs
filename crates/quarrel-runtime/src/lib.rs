@@ -18,6 +18,8 @@ pub mod tokenizer;
 
 pub use error::RuntimeError;
 pub use forward::{InferenceSession, KvCache};
+#[cfg(feature = "cuda")]
+pub use generate::generate_gpu;
 pub use generate::{GenerationOptions, generate};
 #[cfg(feature = "cuda")]
 pub use gpu_forward::GpuForwardPass;

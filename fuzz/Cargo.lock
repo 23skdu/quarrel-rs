@@ -1344,6 +1344,8 @@ dependencies = [
  "quarrel-engine",
  "quarrel-flight",
  "quarrel-gguf",
+ "quarrel-oracle",
+ "quarrel-runtime",
  "quarrel-simd",
 ]
 
@@ -1357,6 +1359,26 @@ dependencies = [
  "memmap2",
  "quarrel-simd",
  "serde",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "quarrel-oracle"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "quarrel-runtime"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "quarrel-gguf",
+ "quarrel-simd",
  "thiserror",
  "tracing",
 ]

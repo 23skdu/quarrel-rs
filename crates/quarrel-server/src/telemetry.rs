@@ -395,11 +395,16 @@ mod tests {
             .unwrap();
         *request.headers_mut() = headers;
 
-        let response = app
-            .oneshot(request)
-            .with_subscriber(subscriber)
-            .await
-            .unwrap();
+        let response = async move {
+            // Re-evaluate cached callsite interest under this thread-local
+            // subscriber so parallel tests without a subscriber cannot leave
+            // `propagate_trace`'s `http.request` span cached as disabled.
+            tracing::callsite::rebuild_interest_cache();
+            app.oneshot(request).await
+        }
+        .with_subscriber(subscriber)
+        .await
+        .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
 
         provider.shutdown().unwrap();

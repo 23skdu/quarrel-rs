@@ -337,8 +337,8 @@ green for every supported quant; quantizer output reloads identically.
       with a fallback template.
 - [x] **P3-08** Speculative decoding with `min(1, p_target/p_draft)` acceptance and residual correction.
 - [ ] **P3-09** LoRA adapters: merge-on-load on CPU, hot-swappable fused projection on accelerators.
-      CPU merge-on-load and the hot-swappable fused-projection registry landed in `quarrel-runtime`;
-      accelerator-resident merging remains blocked by P6-01/P6-03.
+      CPU merge-on-load, the hot-swappable fused-projection registry, and CUDA GPU-resident LoRA
+      hot-swap landed in `quarrel-runtime`; Metal-resident merging remains blocked by P6-03.
 - [x] **P3-10** Engine health audit (NaN/Inf/flat logits) surfaced as metrics and warnings.
 - [x] **P3-11** Native mmap-backed GGUF runtime with Gemma 3 and SmolLM2 tokenizer, forward pass and
       deterministic greedy generation; validated against real Q4_K_M GGUFs.
@@ -376,9 +376,9 @@ schemas in `api/flight-schema.md`; allocator assertions show zero payload-copy a
 
 ### Phase 6 — Hardware backends
 
-- [ ] **P6-01** CUDA backend via `cudarc` (scaffold landed in `quarrel-backend-cuda`): dynamic `-ngl` layer split, host/device activation transfer,
-      paged KV in VRAM, FP16 weights / FP32 activations at the boundary.
-- [ ] **P6-02** CUDA kernel parity tests (CPU vs GPU) and VRAM ceiling assertions.
+- [x] **P6-01** CUDA backend via `cudarc` (`quarrel-backend-cuda` + `GpuForwardPass`): dynamic `-ngl` layer split, host/device activation transfer,
+      device-resident KV in VRAM, FP16/quantized weights / FP32 activations at the boundary, and `--cuda`/`--gpu-layers` CLI wiring.
+- [x] **P6-02** CUDA kernel parity tests (CPU vs GPU across F32/F16/Q4_K/Q8_0/Q4_0/Q6_K aligned and straddling rows, RMSNorm, head RMSNorm, NeoX/interleaved RoPE, SiLU/SwiGLU/GeGLU-tanh, sliding-window attention, synthetic Llama + Gemma 3 forward passes) and VRAM ceiling assertions.
 - [ ] **P6-03** Metal backend via `metal`, gated to `target_os = "macos"`, MSL kernels + tensor pool.
 - [x] **P6-04** AVX2 / AVX-512 / NEON kernels behind one runtime-dispatch facade; scalar fallback.
 - [x] **P6-05** Element-size audit table enforced by tests: CPU f32, CUDA weights f16/activations f32,

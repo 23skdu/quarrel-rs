@@ -180,6 +180,7 @@ impl LoraSet {
 pub(crate) struct LoraRegistry {
     sets: HashMap<String, Arc<LoraSet>>,
     active: Option<String>,
+    revision: u64,
 }
 
 impl LoraRegistry {
@@ -188,6 +189,7 @@ impl LoraRegistry {
         if self.active.is_none() {
             self.active = Some(name);
         }
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub(crate) fn activate(&mut self, name: &str) -> Result<(), RuntimeError> {
@@ -195,11 +197,18 @@ impl LoraRegistry {
             return Err(RuntimeError::UnknownLora(name.to_owned()));
         }
         self.active = Some(name.to_owned());
+        self.revision = self.revision.wrapping_add(1);
         Ok(())
     }
 
     pub(crate) fn deactivate(&mut self) {
         self.active = None;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    #[cfg(any(test, feature = "cuda"))]
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub(crate) fn installed(&self) -> Vec<String> {
@@ -302,8 +311,10 @@ mod tests {
         set.insert("blk.0.attn_q.weight".to_owned(), vec![1.0, 2.0]);
 
         let mut registry = LoraRegistry::default();
+        assert_eq!(registry.revision(), 0);
         assert!(registry.merged_weight("blk.0.attn_q.weight").is_none());
         registry.install("first".to_owned(), set);
+        assert_eq!(registry.revision(), 1);
         assert_eq!(registry.active_name(), Some("first"));
         assert_eq!(
             registry.merged_weight("blk.0.attn_q.weight").as_deref(),

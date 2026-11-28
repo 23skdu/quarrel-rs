@@ -8,14 +8,15 @@ built with `cargo build --release` (or the `make build-release` target) and live
 The OpenAI-compatible HTTP + Arrow Flight control plane.
 
 ```sh
-quarrel-server [--config config.toml] [--model-dir ./models]
+quarrel-server [--listen 0.0.0.0:8080] [--models-dir ./models] [--log-json] [--api-key SECRET]
 ```
 
-Environment variables (prefix `QUARREL_`): `QUARREL_MODEL_DIR`, `QUARREL_PORT` (default 8080),
-`QUARREL_AUTH_TOKEN`, `QUARREL_RATE_LIMIT`. See `crates/quarrel-core/src/config.rs` for the full
-surface.
+Environment variables (prefix `QUARREL_`): `QUARREL_LISTEN` (default `0.0.0.0:8080`),
+`QUARREL_MODELS_DIR` (default `./models`), `QUARREL_LOG_JSON` (default `false`),
+`QUARREL_API_KEY` (optional bearer token), and `QUARREL_PRINT_OPENAPI`. See
+`crates/quarrel-server/src/config.rs` and `crates/quarrel-core/src/config.rs` for the full surface.
 
-Endpoints: `/healthz`, `/readyz`, `/v1/models`, `/v1/chat/completions`, `/v1/completions`,
+Endpoints: `/`, `/healthz`, `/readyz`, `/v1/models`, `/v1/chat/completions`, `/v1/completions`,
 `/v1/embeddings`, `/openapi.json`, `/docs`, `/metrics`, `/api/generate`, `/api/chat`.
 
 ## `quarrel-generate`
@@ -23,7 +24,7 @@ Endpoints: `/healthz`, `/readyz`, `/v1/models`, `/v1/chat/completions`, `/v1/com
 Generate text from a real GGUF model using the native runtime.
 
 ```sh
-quarrel-generate /path/to/model.gguf "prompt text" [--chat] [--ids] [--max-new-tokens N] [--temperature T]
+quarrel-generate /path/to/model.gguf "prompt text" [--chat] [--ids] [--max-tokens N] [--temperature T] [--cuda] [--gpu-layers N]
 ```
 
 Examples:
@@ -33,9 +34,9 @@ cargo run --release -p quarrel-runtime --bin quarrel-generate -- \
   /path/to/SmolLM2-360M-Instruct-Q4_K_M.gguf \
   "What is the capital of France?" --chat --ids
 
-# With CUDA acceleration:
+# With CUDA GPU-resident acceleration (full offload or partial -n/--gpu-layers split):
 cargo run --release -p quarrel-runtime --bin quarrel-generate --features cuda -- \
-  /path/to/model.gguf "prompt" --chat
+  /path/to/model.gguf "prompt" --chat --cuda --gpu-layers 24
 ```
 
 ## `quarrel-tokens`
@@ -60,22 +61,23 @@ Build with `--features cuda` (requires the CUDA toolkit and `cudarc`):
 
 ```sh
 cargo build --release -p quarrel-runtime --features cuda
-cargo test -p quarrel-runtime --features cuda --test real_models
+cargo test -p quarrel-runtime --features cuda
+cargo test -p quarrel-backend-cuda
 ```
 
-At runtime, `InferenceSession::enable_cuda()` activates the device; `GpuForwardPass` provides a
-fully device-resident forward pass for the native runtime. When no device is available the runtime
-falls back to the CPU path transparently.
+At runtime, `InferenceSession::enable_cuda()` activates device projections, while `GpuForwardPass`
+provides a device-resident forward pass with dynamic `-ngl` layer offload (`with_gpu_layers`), VRAM
+budget enforcement (`with_config`), and hot-swappable GPU LoRA adapters. Pass `--cuda` (and
+optionally `--gpu-layers N`) to `quarrel-generate`.
 
 ## Common make targets
 
 - `make build` / `make build-release` — build the workspace.
 - `make test` — run all tests.
-- `make run` — start `quarrel-server` on :8080.
-- `make ci` — full local gate (fmt, clippy, tests, fuzz smoke, contracts).
+- `make run` — start `quarrel-server` on `:8080`.
+- `make ci` — full local gate (fmt, clippy, tests, security, OpenAPI, metrics, Helm, containers).
+- `make fuzz-smoke` — 5-second libFuzzer smoke run across every fuzz target.
 - `make sbom` — generate a CycloneDX SBOM at `artifacts/sbom.json`.
 - `make bench-compare` — run `scripts/bench_compare.py` (requires running servers).
 
 See `make help` for the complete list.
-EOF
-echo done

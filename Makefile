@@ -34,7 +34,7 @@ BREW_TOOLS := cargo-nextest cargo-deny cargo-audit bacon cargo-llvm-cov cargo-ed
 	cargo-mutants cargo-bloat cargo-outdated taplo yq jq shellcheck helm
 CARGO_TOOLS := cargo-fuzz cargo-udeps cargo-geiger
 MIRI_TOOLCHAIN := nightly
-FUZZ_TARGETS := gguf_parse sampling_params arrow_ipc turboquant
+FUZZ_TARGETS := gguf_parse sampling_params arrow_ipc turboquant oracle_fixture chat_template runtime_lora
 
 SBOM_FILE ?= artifacts/sbom.json
 ACCURACY_MODELS := smollm2-360m-q4_k_m.gguf gemma-3-270m-it-q4_k_m.gguf
@@ -57,7 +57,7 @@ endef
 	security shellcheck test-pythonsdk \
 	coverage coverage-floors bench bench-iai bench-iai-baseline bench-iai-compare \
 	bench-criterion-baseline bench-criterion-compare bench-baselines \
-	bench-quality bench-performance bench-regression \
+	bench-quality bench-performance bench-regression bench-compare \
 	fuzz fuzz-fmt fuzz-fmt-check fuzz-smoke fuzz-coverage accuracy-gate oracle-gate sbom \
 	miri mutants outdated doc bloat openapi openapi-check metrics-check \
 	docker-build docker-build-cpu docker-build-cuda docker-build-distroless docker-build-all \
@@ -274,6 +274,14 @@ bench-performance:
 ## Replay quality and performance gates for a release candidate
 bench-regression:
 	python3 scripts/bench.py --profile regression
+
+## Compare quarrel-rs against a running Ollama server (set QUARREL_URL, OLLAMA_URL, MODEL, OLLAMA_MODEL)
+bench-compare:
+	python3 scripts/bench_compare.py \
+		--quarrel-url "$(or $(QUARREL_URL),http://127.0.0.1:8080)" \
+		--ollama-url "$(or $(OLLAMA_URL),http://127.0.0.1:11434)" \
+		--model "$(or $(MODEL),reference-tiny)" \
+		--ollama-model "$(or $(OLLAMA_MODEL),smollm2:360m)"
 
 ## Fuzz every target for 60 s (nightly + cargo-fuzz required)
 fuzz:

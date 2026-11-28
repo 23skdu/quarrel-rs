@@ -18,6 +18,8 @@ quarrel-core = { path = "../crates/quarrel-core", version = "0.1.0" }
 quarrel-engine = { path = "../crates/quarrel-engine", version = "0.1.0" }
 quarrel-flight = { path = "../crates/quarrel-flight", version = "0.1.0" }
 quarrel-gguf = { path = "../crates/quarrel-gguf", version = "0.1.0" }
+quarrel-oracle = { path = "../crates/quarrel-oracle", version = "0.1.0" }
+quarrel-runtime = { path = "../crates/quarrel-runtime", version = "0.1.0" }
 quarrel-simd = { path = "../crates/quarrel-simd", version = "0.1.0" }
 
 [[bin]]
@@ -41,5 +43,23 @@ doc = false
 [[bin]]
 name = "turboquant"
 path = "fuzz_targets/turboquant.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "oracle_fixture"
+path = "fuzz_targets/oracle_fixture.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "chat_template"
+path = "fuzz_targets/chat_template.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "runtime_lora"
+path = "fuzz_targets/runtime_lora.rs"
 test = false
 doc = false

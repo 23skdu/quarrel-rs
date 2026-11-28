@@ -141,7 +141,7 @@ fn is_ollama_inference_path(path: &str) -> bool {
 }
 
 fn is_authorized(request: &Request, expected: Option<&str>) -> bool {
-    let Some(expected) = expected else {
+    let Some(expected) = expected.filter(|key| !key.is_empty()) else {
         return true;
     };
     bearer_token(request).is_some_and(|token| token == expected)
@@ -551,6 +551,7 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         assert!(is_authorized(&request, None));
+        assert!(is_authorized(&request, Some("")));
         assert!(!is_authorized(&request, Some("secret")));
 
         request = Request::builder()

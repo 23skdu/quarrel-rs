@@ -5,8 +5,10 @@
 //! the checks; without that variable both tests are skipped so the ordinary
 //! workspace test suite stays fast and offline.
 
+#[cfg(feature = "cuda")]
+use quarrel_runtime::GpuForwardPass;
 use quarrel_runtime::{
-    ChatMessage, GenerationOptions, GpuForwardPass, InferenceSession, LoraAdapter, Model, Tokenizer,
+    ChatMessage, GenerationOptions, InferenceSession, LoraAdapter, Model, Tokenizer,
 };
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -115,6 +117,59 @@ fn gpu_forward_pass_matches_cpu_logits() -> Result<(), Box<dyn Error>> {
         .unwrap()
         .0;
     assert_eq!(gpu_argmax, cpu_argmax, "argmax mismatch");
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn gemma_3_270m_gpu_forward_pass_matches_cpu_logits() -> Result<(), Box<dyn Error>> {
+    let Some(dir) = model_dir() else {
+        eprintln!("skipping Gemma 3 GPU parity test: QUARREL_MODEL_DIR not set");
+        return Ok(());
+    };
+    let path = dir.join("gemma-3-270m-it-q4_k_m.gguf");
+    if !path.exists() {
+        eprintln!(
+            "skipping Gemma 3 GPU parity test: {} absent",
+            path.display()
+        );
+        return Ok(());
+    }
+    let model = Model::open(&path)?;
+    let tokenizer = Tokenizer::from_header(model.header())?;
+    let prompt = tokenizer
+        .encode_chat(&[ChatMessage::new("user", "What is the capital of France?")])
+        .expect("encode");
+
+    let mut cpu_session = InferenceSession::new(&model);
+    let mut gpu = GpuForwardPass::new(&model).expect("gpu fwd");
+    let mut cpu_logits = Vec::new();
+    let mut gpu_logits = Vec::new();
+    for (pos, &tok) in prompt.iter().take(4).enumerate() {
+        cpu_logits = cpu_session.forward(tok, pos).expect("cpu fwd");
+        gpu_logits = gpu.forward(tok, pos).expect("gpu fwd");
+    }
+
+    assert_eq!(cpu_logits.len(), gpu_logits.len());
+    let gpu_argmax = gpu_logits
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .unwrap()
+        .0;
+    let cpu_argmax = cpu_logits
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .unwrap()
+        .0;
+    assert_eq!(gpu_argmax, cpu_argmax, "Gemma 3 argmax mismatch");
+    for (idx, (c, g)) in cpu_logits.iter().zip(&gpu_logits).enumerate() {
+        assert!(
+            (c - g).abs() < 5e-2,
+            "Gemma 3 logit[{idx}] diverged: cpu={c} gpu={g}"
+        );
+    }
     Ok(())
 }
 
