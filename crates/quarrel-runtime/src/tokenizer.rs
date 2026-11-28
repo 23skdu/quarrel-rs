@@ -3,7 +3,8 @@
 use crate::error::RuntimeError;
 use crate::model::optional_metadata_string;
 use quarrel_gguf::{GgufHeader, MetadataValue};
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
 
 /// Tokenizer family stored in GGUF metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,12 +41,14 @@ pub struct Tokenizer {
     tokens: Vec<String>,
     token_ids: HashMap<String, u32>,
     scores: Vec<f32>,
+    has_scores: bool,
     merges: HashMap<(String, String), usize>,
     specials: Vec<(String, u32)>,
     bos: u32,
     eos: u32,
     unknown: u32,
     add_bos: bool,
+    add_space_prefix: bool,
     byte_to_char: HashMap<u8, char>,
     char_to_byte: HashMap<char, u8>,
 }
@@ -85,8 +88,8 @@ impl Tokenizer {
                 )));
             }
         };
-        let scores = match optional_floats(header, "tokenizer.ggml.scores")? {
-            Some(scores) if scores.len() == tokens.len() => scores,
+        let (scores, has_scores) = match optional_floats(header, "tokenizer.ggml.scores")? {
+            Some(scores) if scores.len() == tokens.len() => (scores, true),
             Some(scores) => {
                 return Err(RuntimeError::Tokenizer(format!(
                     "scores array has {} entries, expected {}",
@@ -94,7 +97,7 @@ impl Tokenizer {
                     tokens.len()
                 )));
             }
-            None => vec![0.0; tokens.len()],
+            None => (vec![0.0; tokens.len()], false),
         };
         let types = match optional_u8s(header, "tokenizer.ggml.token_type")? {
             Some(types) if types.len() == tokens.len() => types,
@@ -141,17 +144,21 @@ impl Tokenizer {
             .or_else(|| token_ids.get("<unk>").copied())
             .unwrap_or(0);
         let add_bos = optional_bool(header, "tokenizer.ggml.add_bos_token")?.unwrap_or(false);
+        let add_space_prefix =
+            optional_bool(header, "tokenizer.ggml.add_space_prefix")?.unwrap_or(true);
         Ok(Self {
             kind,
             tokens,
             token_ids,
             scores,
+            has_scores,
             merges,
             specials,
             bos,
             eos,
             unknown,
             add_bos,
+            add_space_prefix,
             byte_to_char,
             char_to_byte,
         })
@@ -296,28 +303,193 @@ impl Tokenizer {
                 }
             }
             TokenizerKind::Spm => {
-                for piece in spm_pretokenize(text) {
-                    let target = if piece.chars().all(char::is_whitespace) {
-                        piece.replace(' ', "▁")
+                let mut escaped = String::with_capacity(text.len() + 3);
+                if self.add_space_prefix
+                    && out.is_empty()
+                    && !text.starts_with(' ')
+                    && !text.starts_with('\n')
+                {
+                    escaped.push('▁');
+                }
+                for ch in text.chars() {
+                    if ch == ' ' {
+                        escaped.push('▁');
                     } else {
-                        format!("▁{piece}")
-                    };
-                    if let Some(id) = self.longest_token(&target) {
-                        out.push(id);
-                        continue;
+                        escaped.push(ch);
                     }
-                    if let Some(id) = self.longest_token(&piece) {
-                        out.push(id);
-                        continue;
-                    }
-                    self.encode_byte_fallback(piece.as_bytes(), out)?;
+                }
+                if self.has_scores {
+                    self.encode_spm_bpe(&escaped, out)?;
+                } else {
+                    self.encode_spm_greedy(&escaped, out)?;
                 }
             }
         }
         Ok(())
     }
 
-    fn longest_token(&self, text: &str) -> Option<u32> {
+    /// Exact llama.cpp SentencePiece score-priority merge segmentation.
+    fn encode_spm_bpe(&self, text: &str, out: &mut Vec<u32>) -> Result<(), RuntimeError> {
+        #[derive(Clone, Copy)]
+        struct Symbol {
+            start: usize,
+            end: usize,
+            prev: Option<usize>,
+            next: Option<usize>,
+        }
+
+        #[derive(Clone, Copy)]
+        struct Bigram {
+            score: f32,
+            left: usize,
+            right: usize,
+            merged_len: usize,
+        }
+
+        impl PartialEq for Bigram {
+            fn eq(&self, other: &Self) -> bool {
+                self.score.to_bits() == other.score.to_bits()
+                    && self.left == other.left
+                    && self.right == other.right
+                    && self.merged_len == other.merged_len
+            }
+        }
+
+        impl Eq for Bigram {}
+
+        impl PartialOrd for Bigram {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        impl Ord for Bigram {
+            fn cmp(&self, other: &Self) -> Ordering {
+                self.score
+                    .total_cmp(&other.score)
+                    .then_with(|| other.left.cmp(&self.left))
+            }
+        }
+
+        let mut symbols: Vec<Symbol> = Vec::new();
+        let mut pos = 0;
+        while pos < text.len() {
+            let ch = text[pos..]
+                .chars()
+                .next()
+                .ok_or_else(|| RuntimeError::Tokenizer("invalid UTF-8 boundary".to_owned()))?;
+            let idx = symbols.len();
+            let next_pos = pos + ch.len_utf8();
+            symbols.push(Symbol {
+                start: pos,
+                end: next_pos,
+                prev: idx.checked_sub(1),
+                next: (next_pos < text.len()).then_some(idx + 1),
+            });
+            pos = next_pos;
+        }
+        if symbols.is_empty() {
+            return Ok(());
+        }
+
+        let push_bigram =
+            |heap: &mut BinaryHeap<Bigram>, symbols: &[Symbol], left: usize, right: usize| {
+                let l = symbols[left];
+                let r = symbols[right];
+                if l.end == l.start || r.end == r.start {
+                    return;
+                }
+                let slice = &text[l.start..r.end];
+                if let Some(&id) = self.token_ids.get(slice) {
+                    let score = self.scores.get(id as usize).copied().unwrap_or(0.0);
+                    heap.push(Bigram {
+                        score,
+                        left,
+                        right,
+                        merged_len: r.end - l.start,
+                    });
+                }
+            };
+
+        let mut heap = BinaryHeap::new();
+        for idx in 0..symbols.len().saturating_sub(1) {
+            push_bigram(&mut heap, &symbols, idx, idx + 1);
+        }
+
+        while let Some(bigram) = heap.pop() {
+            let left = symbols[bigram.left];
+            let right = symbols[bigram.right];
+            if left.end == left.start
+                || right.end == right.start
+                || left.next != Some(bigram.right)
+                || (right.end - left.start) != bigram.merged_len
+            {
+                continue;
+            }
+            symbols[bigram.left].end = right.end;
+            symbols[bigram.left].next = right.next;
+            symbols[bigram.right].end = right.start;
+            if let Some(next_idx) = right.next {
+                symbols[next_idx].prev = Some(bigram.left);
+                push_bigram(&mut heap, &symbols, bigram.left, next_idx);
+            }
+            if let Some(prev_idx) = left.prev {
+                push_bigram(&mut heap, &symbols, prev_idx, bigram.left);
+            }
+        }
+
+        let mut cursor = Some(0usize);
+        while let Some(idx) = cursor {
+            let sym = symbols[idx];
+            cursor = sym.next;
+            if sym.end <= sym.start {
+                continue;
+            }
+            let piece = &text[sym.start..sym.end];
+            if let Some(&id) = self.token_ids.get(piece) {
+                out.push(id);
+            } else {
+                // Re-encode unmapped piece via byte fallback (restore '▁' -> ' ' if needed).
+                for ch in piece.chars() {
+                    if ch == '▁' {
+                        self.encode_byte_fallback(b" ", out)?;
+                    } else {
+                        let mut buf = [0u8; 4];
+                        let encoded = ch.encode_utf8(&mut buf);
+                        self.encode_byte_fallback(encoded.as_bytes(), out)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Fallback greedy longest-prefix segmentation for synthetic GGUFs without SPM scores.
+    fn encode_spm_greedy(&self, text: &str, out: &mut Vec<u32>) -> Result<(), RuntimeError> {
+        let mut pos = 0;
+        while pos < text.len() {
+            if let Some((len, id)) = self.longest_token_prefix(&text[pos..]) {
+                out.push(id);
+                pos += len;
+                continue;
+            }
+            let ch = text[pos..]
+                .chars()
+                .next()
+                .ok_or_else(|| RuntimeError::Tokenizer("invalid UTF-8 boundary".to_owned()))?;
+            if ch == '▁' {
+                self.encode_byte_fallback(b" ", out)?;
+            } else {
+                let mut buf = [0u8; 4];
+                let encoded = ch.encode_utf8(&mut buf);
+                self.encode_byte_fallback(encoded.as_bytes(), out)?;
+            }
+            pos += ch.len_utf8();
+        }
+        Ok(())
+    }
+
+    fn longest_token_prefix(&self, text: &str) -> Option<(usize, u32)> {
         let mut end = text.len();
         let mut best: Option<(usize, f32, u32)> = None;
         while end > 0 {
@@ -335,7 +507,7 @@ impl Tokenizer {
             }
             end -= 1;
         }
-        best.map(|(_, _, id)| id)
+        best.map(|(len, _, id)| (len, id))
     }
 
     fn encode_byte_fallback(&self, bytes: &[u8], out: &mut Vec<u32>) -> Result<(), RuntimeError> {
@@ -494,34 +666,6 @@ fn char_class(ch: char) -> PieceClass {
     }
 }
 
-fn spm_pretokenize(text: &str) -> Vec<String> {
-    let chars: Vec<char> = text.chars().collect();
-    let mut pieces = Vec::new();
-    let mut pos = 0;
-    while pos < chars.len() {
-        let mut end = pos + 1;
-        if chars[pos].is_whitespace() {
-            while end < chars.len() && chars[end].is_whitespace() {
-                end += 1;
-            }
-        } else if chars[pos].is_alphabetic() {
-            while end < chars.len() && chars[end].is_alphabetic() {
-                end += 1;
-            }
-        } else if chars[pos].is_numeric() {
-            // SentencePiece tokenizes numeric runs one digit at a time.
-        } else {
-            while end < chars.len() && !chars[end].is_whitespace() && !chars[end].is_alphanumeric()
-            {
-                end += 1;
-            }
-        }
-        pieces.push(chars[pos..end].iter().collect());
-        pos = end;
-    }
-    pieces
-}
-
 fn bpe_merge(piece: &str, merges: &HashMap<(String, String), usize>) -> Vec<String> {
     let mut parts: Vec<String> = piece.chars().map(|ch| ch.to_string()).collect();
     loop {
@@ -669,5 +813,115 @@ fn optional_bool(header: &GgufHeader, key: &str) -> Result<Option<bool>, Runtime
             key: key.to_owned(),
             reason: format!("expected bool, found {other:?}"),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quarrel_gguf::{GgufHeader, GgufVersion};
+    use std::collections::BTreeMap;
+
+    fn spm_header(add_space_prefix: bool) -> GgufHeader {
+        let mut metadata = BTreeMap::new();
+        let vocab = [
+            "<unk>",
+            "<bos>",
+            "<eos>",
+            "<start_of_turn>",
+            "<end_of_turn>",
+            "\n",
+            "u",
+            "s",
+            "e",
+            "r",
+            "us",
+            "use",
+            "user",
+            "m",
+            "o",
+            "d",
+            "l",
+            "mo",
+            "mod",
+            "mode",
+            "model",
+            "W",
+            "i",
+            "t",
+            "Wr",
+            "Wri",
+            "Writ",
+            "Write",
+            "▁",
+            "a",
+            "▁a",
+            "h",
+            "k",
+            "▁h",
+            "▁ha",
+            "▁hai",
+            "ku",
+            ".",
+        ];
+        let scores: Vec<MetadataValue> = (0..vocab.len())
+            .map(|i| MetadataValue::Float32(i as f32))
+            .collect();
+        let types: Vec<MetadataValue> = (0..vocab.len())
+            .map(|i| MetadataValue::Int32(if i < 5 { 3 } else { 1 }))
+            .collect();
+        metadata.insert(
+            "tokenizer.ggml.model".to_owned(),
+            MetadataValue::String("llama".to_owned()),
+        );
+        metadata.insert(
+            "tokenizer.ggml.tokens".to_owned(),
+            MetadataValue::Array(
+                vocab
+                    .iter()
+                    .map(|s| MetadataValue::String((*s).to_owned()))
+                    .collect(),
+            ),
+        );
+        metadata.insert(
+            "tokenizer.ggml.scores".to_owned(),
+            MetadataValue::Array(scores),
+        );
+        metadata.insert(
+            "tokenizer.ggml.token_type".to_owned(),
+            MetadataValue::Array(types),
+        );
+        metadata.insert(
+            "tokenizer.ggml.bos_token_id".to_owned(),
+            MetadataValue::Uint32(1),
+        );
+        metadata.insert(
+            "tokenizer.ggml.eos_token_id".to_owned(),
+            MetadataValue::Uint32(2),
+        );
+        metadata.insert(
+            "tokenizer.ggml.add_space_prefix".to_owned(),
+            MetadataValue::Bool(add_space_prefix),
+        );
+        GgufHeader {
+            version: GgufVersion::V3,
+            tensor_count: 0,
+            metadata,
+            tensors: Vec::new(),
+            data_offset: 0,
+        }
+    }
+
+    #[test]
+    fn spm_bpe_preserves_multi_subword_tokens_and_spacing() {
+        let tok = Tokenizer::from_header(&spm_header(false)).unwrap();
+        let ids = tok
+            .encode_chat(&[ChatMessage::new("user", "Write a haiku.")])
+            .unwrap();
+        let decoded = tok.decode(&ids);
+        assert_eq!(
+            decoded,
+            "<bos><start_of_turn>user\nWrite a haiku.<end_of_turn>\n<start_of_turn>model\n"
+        );
     }
 }

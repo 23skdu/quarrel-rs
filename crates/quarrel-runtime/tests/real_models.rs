@@ -67,10 +67,10 @@ fn gemma_3_270m_chat_greedy_tokens() {
     let (ids, text) = generate(&path, 12);
     assert_eq!(
         ids,
-        [818, 5279, 529, 7001, 563, 9079, 236761],
+        [818, 5279, 529, 7001, 563, 9079, 236761, 107],
         "greedy Gemma 3 token ids"
     );
-    assert_eq!(text, "The capital of France is Paris.");
+    assert_eq!(text, "The capital of France is Paris.\n");
 }
 
 #[cfg(feature = "cuda")]
@@ -184,12 +184,12 @@ fn gemma_3_270m_gpu_forward_pass_matches_cpu_logits() -> Result<(), Box<dyn Erro
     );
     assert_eq!(
         gpu_tokens,
-        [818, 5279, 529, 7001, 563, 9079, 236761],
+        [818, 5279, 529, 7001, 563, 9079, 236761, 107],
         "Gemma 3 GPU golden token ids"
     );
     assert_eq!(
         tokenizer.decode(&gpu_tokens),
-        "The capital of France is Paris."
+        "The capital of France is Paris.\n"
     );
     Ok(())
 }
