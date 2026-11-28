@@ -308,6 +308,79 @@ extern "C" __global__ void matvec_q8_0(const unsigned char* w, const float* x, f
         unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
         stream.clone_dtoh(&d_out).map_err(CudaError::from)
     }
+
+    /// Q4_0 matrix-vector product on the device.
+    pub fn matvec_q4_0(
+        &self,
+        weights: &[u8],
+        x: &[f32],
+        rows: usize,
+        cols: usize,
+    ) -> Result<Vec<f32>, CudaError> {
+        // Q4_0: 18 bytes per 32 values: f16 scale + 16 bytes of nibbles.
+        let blocks_per_row = cols / 32;
+        let row_bytes = blocks_per_row * 18;
+        if weights.len() != rows * row_bytes || x.len() != cols {
+            return Err(CudaError::Driver("shape mismatch".to_owned()));
+        }
+        let ptx = compile_ptx(
+            r#"
+__device__ float f16_to_f32(unsigned short h) {
+    unsigned int sign = (h & 0x8000) << 16;
+    int exp = (h >> 10) & 0x1f;
+    unsigned int mant = h & 0x3ff;
+    unsigned int f;
+    if (exp == 0) {
+        if (mant == 0) { f = sign; }
+        else { exp = 1; while ((mant & 0x400) == 0) { mant <<= 1; exp--; } mant &= 0x3ff; f = sign | ((exp + 127 - 15) << 23) | (mant << 13); }
+    } else if (exp == 31) { f = sign | 0x7f800000 | (mant << 13); }
+    else { f = sign | ((exp + 127 - 15) << 23) | (mant << 13); }
+    float r; memcpy(&r, &f, sizeof(r)); return r;
+}
+extern "C" __global__ void matvec_q4_0(const unsigned char* w, const float* x, float* out, int rows, int cols, int bpr) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows) return;
+    float acc = 0.0f;
+    for (int b = 0; b < bpr; b++) {
+        const unsigned char* block = w + (i * bpr + b) * 18;
+        float d = f16_to_f32(*(const unsigned short*)block);
+        const unsigned char* qs = block + 2;
+        for (int j = 0; j < 32; j++) {
+            int q = (j % 2 == 0) ? (qs[j/2] & 0x0f) : (qs[j/2] >> 4);
+            float wval = d * (float)(q - 8);
+            acc += wval * x[b * 32 + j];
+        }
+    }
+    out[i] = acc;
+}
+"#,
+        )
+        .map_err(|e| CudaError::Compile(e.to_string()))?;
+        let module = self
+            .ctx
+            .load_module(ptx)
+            .map_err(|e| CudaError::Driver(e.to_string()))?;
+        let f = module
+            .load_function("matvec_q4_0")
+            .map_err(|e| CudaError::Driver(e.to_string()))?;
+        let stream = self.ctx.default_stream();
+        let d_w = stream.clone_htod(weights).map_err(CudaError::from)?;
+        let d_x = stream.clone_htod(x).map_err(CudaError::from)?;
+        let mut d_out = stream.alloc_zeros::<f32>(rows).map_err(CudaError::from)?;
+        let cfg = LaunchConfig::for_num_elems(rows as u32);
+        let mut launch = stream.launch_builder(&f);
+        launch.arg(&d_w);
+        launch.arg(&d_x);
+        launch.arg(&mut d_out);
+        let r = rows as i32;
+        let c = cols as i32;
+        let bpr = blocks_per_row as i32;
+        launch.arg(&r);
+        launch.arg(&c);
+        launch.arg(&bpr);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        stream.clone_dtoh(&d_out).map_err(CudaError::from)
+    }
 }
 
 #[cfg(test)]
@@ -378,6 +451,31 @@ mod tests {
         let gpu_out = handle.matvec_q8_0(&bytes, &x, rows, cols).unwrap();
         for (a, b) in cpu_out.iter().zip(&gpu_out) {
             assert!((a - b).abs() < 1e-2, "diff {}", (a - b).abs());
+        }
+    }
+
+    #[test]
+    fn matvec_q4_0_matches_cpu() {
+        let Ok(handle) = CudaDeviceHandle::new() else {
+            eprintln!("skipping CUDA test: no device");
+            return;
+        };
+        use quarrel_gguf::matvec::matvec_q4_0 as cpu;
+        let cols = 32;
+        let rows = 4;
+        // Build valid Q4_0 blocks: f16 scale=1.0, all nibbles 0 (value -8).
+        let mut bytes = Vec::new();
+        for _ in 0..rows {
+            // f16 1.0 = 0x3C00
+            bytes.extend_from_slice(&0x3C00u16.to_le_bytes());
+            bytes.extend_from_slice(&[0u8; 16]);
+        }
+        let x: Vec<f32> = (0..cols).map(|i| (i as f32) * 0.05).collect();
+        let mut cpu_out = vec![0.0f32; rows];
+        cpu(&bytes, &x, &mut cpu_out).unwrap();
+        let gpu_out = handle.matvec_q4_0(&bytes, &x, rows, cols).unwrap();
+        for (a, b) in cpu_out.iter().zip(&gpu_out) {
+            assert!((a - b).abs() < 1e-3, "diff {}", (a - b).abs());
         }
     }
 
