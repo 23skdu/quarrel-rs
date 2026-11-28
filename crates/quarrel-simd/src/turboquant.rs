@@ -464,6 +464,108 @@ mod tests {
     }
 
     #[test]
+    fn turbo_quant_type_as_str_is_exact() {
+        assert_eq!(TurboQuantType::Two.as_str(), "turboquant2");
+        assert_eq!(TurboQuantType::Four.as_str(), "turboquant4");
+        assert_eq!(TurboQuantType::Eight.as_str(), "turboquant8");
+    }
+
+    #[test]
+    fn polar_quant_variant_matches_polar_quant() {
+        let input = vec![1.0f32, 2.0, -3.0, 4.0];
+        let rot = vec![];
+        let a = polar_quant(&input, &rot, 4, 4).unwrap();
+        let b = polar_quant_variant(&input, &rot, 4, TurboQuantType::Four).unwrap();
+        assert_eq!(a, b);
+        // non-constant output
+        assert!(!b.0.is_empty());
+    }
+
+    #[test]
+    fn polar_quant_with_rotation_matrix_exact() {
+        let input = vec![1.0f32, 2.0, -3.0, 4.0];
+        let rot = vec![
+            0.0f32, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        let (q, scale, residual) = polar_quant(&input, &rot, 4, 4).unwrap();
+        assert_eq!(q, vec![3, 2, -5, 7]);
+        assert!((scale - 0.5714286).abs() < 1e-6);
+        assert_eq!(residual, vec![-0.1428572, 0.28571415, -0.14285707, 0.0]);
+        // zero input => scale 1.0
+        let (q0, s0, _) = polar_quant(&[0.0f32; 4], &rot, 4, 4).unwrap();
+        assert_eq!(q0, vec![0, 0, 0, 0]);
+        assert_eq!(s0, 1.0);
+    }
+
+    #[test]
+    fn exact_golden_values_kill_arithmetic_mutants() {
+        let input = vec![1.0f32, 2.0, -3.0, 4.0, 0.5, -1.5, 2.5, -0.25];
+        let rot = vec![]; // no matrix => identity
+        let (q, scale, residual) = polar_quant(&input, &rot, 8, 4).unwrap();
+        assert_eq!(q, vec![2, 3, -5, 7, 1, -3, 4, 0]);
+        assert!((scale - 0.5714286).abs() < 1e-6);
+        assert_eq!(
+            residual,
+            vec![
+                -0.1428572,
+                0.28571415,
+                -0.14285707,
+                0.0,
+                -0.0714286,
+                0.21428585,
+                0.21428561,
+                -0.25
+            ]
+        );
+        let sign = vec![
+            1.0f32, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0,
+            -1.0,
+        ];
+        let (jq, jscale) = qjl_transform(&residual, &sign, 2, 8).unwrap();
+        assert_eq!(jq, vec![-1, -1]);
+        assert!((jscale - 0.39285725).abs() < 1e-6);
+        let recon = dequantize_turbo_quant(&q, scale, &rot, 8).unwrap();
+        assert_eq!(
+            recon,
+            vec![
+                1.1428572, 1.7142859, -2.857143, 4.0, 0.5714286, -1.7142859, 2.2857144, 0.0
+            ]
+        );
+    }
+
+    #[test]
+    fn qjl_transform_exact_golden() {
+        let residual = vec![1.0f32, -2.0, 0.5, -0.25, 3.0, -1.0, 0.75, -1.5];
+        let sign: Vec<f32> = (0..16)
+            .map(|i| if i % 3 == 0 { -1.0 } else { 1.0 })
+            .collect();
+        let (q, scale) = qjl_transform(&residual, &sign, 2, 8).unwrap();
+        assert_eq!(q, vec![-1, 1]);
+        assert!((scale - 2.0615528).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dequantize_short_rotation_skips_inverse() {
+        let q = vec![3i8, 2, -5, 7];
+        let scale = 0.5714286f32;
+        // 10 elements: short of n*n=16, so no inverse rotation is applied.
+        let rot = vec![0.0f32; 10];
+        let r = dequantize_turbo_quant(&q, scale, &rot, 4).unwrap();
+        assert_eq!(r, vec![1.7142859, 1.1428572, -2.857143, 4.0]);
+    }
+
+    #[test]
+    fn dequantize_with_rotation_matrix_exact() {
+        let q = vec![3i8, 2, -5, 7];
+        let scale = 0.5714286f32;
+        let rot = vec![
+            0.0f32, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        let r = dequantize_turbo_quant(&q, scale, &rot, 4).unwrap();
+        assert_eq!(r, vec![1.1428572, 1.7142859, -2.857143, 4.0]);
+    }
+
+    #[test]
     fn bits_below_two_clamped() {
         let input = vec![1.0f32; 4];
         let (a, _, _) = polar_quant(&input, &[], 4, 1).unwrap();
