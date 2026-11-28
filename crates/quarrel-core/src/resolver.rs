@@ -912,6 +912,54 @@ mod tests {
     }
 
     #[test]
+    fn fuzzy_helper_char_subsequence_exact() {
+        assert_eq!(
+            char_subsequence("mis-ins", "mistral-7b-instruct"),
+            Some((7, 0))
+        );
+        assert_eq!(char_subsequence("abc", "axbxc"), Some((2, 0)));
+        assert_eq!(char_subsequence("", "abc"), None);
+        assert_eq!(char_subsequence("abcd", "abc"), None);
+        // single char
+        assert_eq!(char_subsequence("z", "abcz"), Some((0, 3)));
+    }
+
+    #[test]
+    fn fuzzy_helper_tokens_and_matches_are_exact() {
+        assert_eq!(tokens("a-b--c-"), vec!["a", "b", "c"]);
+        assert_eq!(tokens(""), Vec::<&str>::new());
+        assert_eq!(tokens("---"), Vec::<&str>::new());
+        assert!(token_matches("ab", "abc"));
+        assert!(token_matches("abc", "ab"));
+        assert!(!token_matches("ab", "xab"));
+        assert!(!token_matches("xab", "ab"));
+    }
+
+    #[test]
+    fn fuzzy_helper_token_subsequence_exact() {
+        let q = vec!["mis", "ins"];
+        let c = vec!["mistral", "7b", "instruct"];
+        // "mis" matches "mistral" (prefix), "ins" matches "instruct" (prefix)
+        assert_eq!(token_subsequence(&q, &c), Some((1, 0)));
+
+        // no match for second -> None
+        let q2 = vec!["mis", "zzz"];
+        assert_eq!(token_subsequence(&q2, &c), None);
+
+        // query longer than candidate -> None
+        let q3 = vec!["a", "b", "c", "d"];
+        assert_eq!(token_subsequence(&q3, &c), None);
+
+        // empty query -> None
+        assert_eq!(token_subsequence(&[], &c), None);
+
+        // exact alignment with zero gap
+        let q4 = vec!["a", "b"];
+        let c4 = vec!["a", "b"];
+        assert_eq!(token_subsequence(&q4, &c4), Some((0, 0)));
+    }
+
+    #[test]
     fn fuzzy_ties_are_rejected_when_the_best_rank_is_shared() {
         let temp = TempDir::new("fuzzy-tie");
         temp.write("mistral-7b-instruct.gguf");
