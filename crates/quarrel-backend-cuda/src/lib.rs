@@ -114,6 +114,49 @@ extern "C" __global__ void mv_f32(const float* w, const float* x, float* out, in
         Ok(d_out)
     }
 
+    /// Device-resident RMSNorm: returns x / rms * w.
+    pub fn rmsnorm_dev(
+        &self,
+        x: &CudaSlice<f32>,
+        w: &CudaSlice<f32>,
+        eps: f32,
+        n: usize,
+    ) -> Result<CudaSlice<f32>, CudaError> {
+        let ptx = r#"
+extern "C" __global__ void rmsnorm_d(const float* xin, const float* w, float* xout, int n, float eps) {
+    __shared__ float ssum;
+    if (threadIdx.x == 0) ssum = 0.0f;
+    __syncthreads();
+    float local = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) local += xin[i] * xin[i];
+    atomicAdd(&ssum, local);
+    __syncthreads();
+    float rms = sqrtf(ssum / (float)n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) xout[i] = xin[i] / rms * w[i];
+}
+"#;
+        let module = self.load_ptx_cached("rmsnorm_d", ptx)?;
+        let f = module
+            .load_function("rmsnorm_d")
+            .map_err(|e| CudaError::Driver(e.to_string()))?;
+        let stream = self.ctx.default_stream();
+        let mut d_out = stream.alloc_zeros::<f32>(n).map_err(CudaError::from)?;
+        let cfg = LaunchConfig {
+            grid_dim: (1, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut launch = stream.launch_builder(&f);
+        launch.arg(x);
+        launch.arg(w);
+        launch.arg(&mut d_out);
+        let ni = n as i32;
+        launch.arg(&ni);
+        launch.arg(&eps);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        Ok(d_out)
+    }
+
     /// Run a vector-add kernel: `out[i] = a[i] + b[i]`.
     pub fn vector_add(&self, a: &[f32], b: &[f32]) -> Result<Vec<f32>, CudaError> {
         if a.len() != b.len() {
