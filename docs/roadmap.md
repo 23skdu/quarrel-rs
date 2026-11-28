@@ -534,7 +534,7 @@ acceptance criteria, §6 testing strategy, §7 metrics contract, and `docs/gates
 
 #### Remediation steps
 
-- [ ] **P13-01** Wire all 22 unemitted §7 Prometheus metrics and fix build/RSS telemetry (`GAP-02`):
+- [x] **P13-01** Wire all 22 unemitted §7 Prometheus metrics and fix build/RSS telemetry (`GAP-02`):
       emit `quarrel_inference_tokens_total`, `quarrel_inference_duration_seconds`,
       `quarrel_time_to_first_token_seconds`, `quarrel_decode_tokens_per_second`,
       `quarrel_model_load_duration_seconds`, `quarrel_model_weights_bytes`,

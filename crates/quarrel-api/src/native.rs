@@ -220,6 +220,8 @@ impl NativeRuntimePool {
 }
 
 fn spawn_worker(path: &Path, config: NativeRuntimeConfig) -> Option<ModelWorker> {
+    let load_started = std::time::Instant::now();
+    let weights_bytes = std::fs::metadata(path).map_or(0, |meta| meta.len());
     let model = match Model::open(path) {
         Ok(model) => model,
         Err(error) => {
@@ -255,7 +257,23 @@ fn spawn_worker(path: &Path, config: NativeRuntimeConfig) -> Option<ModelWorker>
     let spawn_result = std::thread::Builder::new()
         .name(thread_name)
         .spawn(move || {
-            let (mut session, vram_bytes) = init_session(&model, config, &model_name);
+            let (mut session, vram_bytes, gpu_layers, cpu_layers, kv_capacity) =
+                init_session(&model, config, &model_name);
+            let load_elapsed = load_started.elapsed();
+            metrics::histogram!("quarrel_model_load_duration_seconds", "model" => model_name.clone())
+                .record(load_elapsed.as_secs_f64());
+            metrics::gauge!("quarrel_model_weights_bytes", "model" => model_name.clone())
+                .set(weights_bytes as f64);
+            metrics::gauge!("quarrel_gpu_layers_active", "model" => model_name.clone())
+                .set(gpu_layers as f64);
+            metrics::gauge!("quarrel_cpu_layers_active", "model" => model_name.clone())
+                .set(cpu_layers as f64);
+            metrics::gauge!(
+                "quarrel_kv_cache_blocks_capacity",
+                "model" => model_name.clone(),
+                "pool" => "native"
+            )
+            .set(kv_capacity as f64);
             let _ = ready_tx.send(vram_bytes);
             while let Ok(job) = rx.recv() {
                 match job {
@@ -265,8 +283,14 @@ fn spawn_worker(path: &Path, config: NativeRuntimeConfig) -> Option<ModelWorker>
                         stops,
                         reply,
                     } => {
-                        let result =
-                            run_complete(&mut session, &tokenizer, &input, &options, &stops);
+                        let result = run_complete(
+                            &mut session,
+                            &tokenizer,
+                            &model_name,
+                            &input,
+                            &options,
+                            &stops,
+                        );
                         let _ = reply.send(result);
                     }
                     WorkerJob::Stream {
@@ -275,7 +299,15 @@ fn spawn_worker(path: &Path, config: NativeRuntimeConfig) -> Option<ModelWorker>
                         stops,
                         events,
                     } => {
-                        run_stream(&mut session, &tokenizer, &input, &options, &stops, &events);
+                        run_stream(
+                            &mut session,
+                            &tokenizer,
+                            &model_name,
+                            &input,
+                            &options,
+                            &stops,
+                            &events,
+                        );
                     }
                 }
             }
@@ -295,20 +327,44 @@ fn init_session<'a>(
     model: &'a Model,
     config: NativeRuntimeConfig,
     model_name: &str,
-) -> (ActiveSession<'a>, u64) {
+) -> (ActiveSession<'a>, u64, usize, usize, usize) {
+    let total_layers = model.config().block_count;
     if config.use_cuda {
-        let ngl = config.gpu_layers.unwrap_or(model.config().block_count);
+        let ngl = config.gpu_layers.unwrap_or(total_layers);
+        let offload_started = std::time::Instant::now();
         match quarrel_runtime::GpuForwardPass::with_gpu_layers(model, ngl) {
             Ok(gpu) => {
+                let offload_elapsed = offload_started.elapsed();
                 let vram = gpu.vram_allocated_bytes();
+                let gpu_layers = gpu.offload_plan().gpu_layers();
+                let cpu_layers = gpu.offload_plan().cpu_layers();
+                let kv_capacity = model.config().context_length.min(4096);
+                if gpu_layers > 0 {
+                    metrics::counter!(
+                        "quarrel_layer_offload_transfers_total",
+                        "direction" => "host_to_device"
+                    )
+                    .increment(gpu_layers as u64);
+                    metrics::histogram!(
+                        "quarrel_layer_offload_duration_seconds",
+                        "direction" => "host_to_device"
+                    )
+                    .record(offload_elapsed.as_secs_f64());
+                }
                 info!(
                     model = model_name,
-                    gpu_layers = gpu.offload_plan().gpu_layers(),
-                    cpu_layers = gpu.offload_plan().cpu_layers(),
+                    gpu_layers,
+                    cpu_layers,
                     vram_bytes = vram,
                     "loaded native GGUF model on CUDA"
                 );
-                return (ActiveSession::Gpu(Box::new(gpu)), vram);
+                return (
+                    ActiveSession::Gpu(Box::new(gpu)),
+                    vram,
+                    gpu_layers,
+                    cpu_layers,
+                    kv_capacity,
+                );
             }
             Err(error) => {
                 warn!(
@@ -320,7 +376,13 @@ fn init_session<'a>(
         }
     }
     info!(model = model_name, "loaded native GGUF model on CPU");
-    (ActiveSession::Cpu(InferenceSession::new(model)), 0)
+    (
+        ActiveSession::Cpu(InferenceSession::new(model)),
+        0,
+        0,
+        total_layers,
+        model.config().context_length,
+    )
 }
 
 #[cfg(not(feature = "cuda"))]
@@ -328,9 +390,16 @@ fn init_session<'a>(
     model: &'a Model,
     _config: NativeRuntimeConfig,
     model_name: &str,
-) -> (ActiveSession<'a>, u64) {
+) -> (ActiveSession<'a>, u64, usize, usize, usize) {
+    let total_layers = model.config().block_count;
     info!(model = model_name, "loaded native GGUF model on CPU");
-    (ActiveSession::Cpu(InferenceSession::new(model)), 0)
+    (
+        ActiveSession::Cpu(InferenceSession::new(model)),
+        0,
+        0,
+        total_layers,
+        model.config().context_length,
+    )
 }
 
 fn encode_input(tokenizer: &Tokenizer, input: &NativeInput) -> Result<Vec<u32>, ApiError> {
@@ -381,10 +450,12 @@ where
 fn run_complete(
     session: &mut ActiveSession<'_>,
     tokenizer: &Tokenizer,
+    model_name: &str,
     input: &NativeInput,
     options: &GenerationOptions,
     stops: &[String],
 ) -> Result<NativeGeneration, ApiError> {
+    let started = std::time::Instant::now();
     let prompt_ids = encode_input(tokenizer, input)?;
     let prompt_tokens = prompt_ids.len() as u32;
     let active_stops: Vec<&str> = stops
@@ -394,8 +465,12 @@ fn run_complete(
         .collect();
     let mut generated_ids = Vec::with_capacity(options.max_new_tokens);
     let mut stopped_by_string = false;
+    let mut first_token_at: Option<std::time::Instant> = None;
 
     let _ = run_session_stream(session, &prompt_ids, options, |token| {
+        if first_token_at.is_none() {
+            first_token_at = Some(std::time::Instant::now());
+        }
         generated_ids.push(token);
         if active_stops.is_empty() {
             return true;
@@ -418,6 +493,14 @@ fn run_complete(
     } else {
         "length"
     };
+    record_native_inference_metrics(
+        model_name,
+        prompt_tokens,
+        generated_ids.len() as u32,
+        started,
+        first_token_at,
+        stopped_by_string,
+    );
     Ok(NativeGeneration {
         text,
         prompt_tokens,
@@ -429,11 +512,13 @@ fn run_complete(
 fn run_stream(
     session: &mut ActiveSession<'_>,
     tokenizer: &Tokenizer,
+    model_name: &str,
     input: &NativeInput,
     options: &GenerationOptions,
     stops: &[String],
     events: &tokio_mpsc::Sender<NativeStreamItem>,
 ) {
+    let started = std::time::Instant::now();
     let prompt_ids = match encode_input(tokenizer, input) {
         Ok(ids) => ids,
         Err(error) => {
@@ -453,8 +538,12 @@ fn run_stream(
     let mut emitted_len = 0usize;
     let mut stopped_by_string = false;
     let mut client_closed = false;
+    let mut first_token_at: Option<std::time::Instant> = None;
 
     let run_result = run_session_stream(session, &prompt_ids, options, |token| {
+        if first_token_at.is_none() {
+            first_token_at = Some(std::time::Instant::now());
+        }
         generated_ids.push(token);
         let decoded = tokenizer.decode(&generated_ids);
         if let Some(stop_idx) = earliest_stop(&decoded, &active_stops) {
@@ -489,10 +578,20 @@ fn run_stream(
     });
 
     if client_closed {
+        record_native_inference_metrics(
+            model_name,
+            prompt_tokens,
+            generated_ids.len() as u32,
+            started,
+            first_token_at,
+            stopped_by_string,
+        );
         return;
     }
 
     if let Err(error) = run_result {
+        metrics::counter!("quarrel_engine_errors_total", "code" => "native_runtime_error")
+            .increment(1);
         let _ = events.blocking_send(NativeStreamItem::Error(error.to_string()));
         return;
     }
@@ -514,11 +613,83 @@ fn run_stream(
     } else {
         "length"
     };
+    record_native_inference_metrics(
+        model_name,
+        prompt_tokens,
+        generated_ids.len() as u32,
+        started,
+        first_token_at,
+        stopped_by_string,
+    );
     let _ = events.blocking_send(NativeStreamItem::Done {
         prompt_tokens,
         completion_tokens: generated_ids.len() as u32,
         finish_reason,
     });
+}
+
+fn record_native_inference_metrics(
+    model_name: &str,
+    prompt_tokens: u32,
+    completion_tokens: u32,
+    started: std::time::Instant,
+    first_token_at: Option<std::time::Instant>,
+    stopped_by_string: bool,
+) {
+    let total = started.elapsed();
+    let ttft = first_token_at.map_or(total, |ts| ts.saturating_duration_since(started));
+    let model = model_name.to_owned();
+    if prompt_tokens > 0 {
+        metrics::counter!(
+            "quarrel_inference_tokens_total",
+            "model" => model.clone(),
+            "operation" => "prefill"
+        )
+        .increment(u64::from(prompt_tokens));
+    }
+    if completion_tokens > 0 {
+        metrics::counter!(
+            "quarrel_inference_tokens_total",
+            "model" => model.clone(),
+            "operation" => "decode"
+        )
+        .increment(u64::from(completion_tokens));
+        let decode_secs = total
+            .saturating_sub(ttft)
+            .as_secs_f64()
+            .max(total.as_secs_f64().max(1e-6));
+        metrics::gauge!("quarrel_decode_tokens_per_second", "model" => model.clone())
+            .set(f64::from(completion_tokens) / decode_secs);
+    }
+    metrics::histogram!(
+        "quarrel_inference_duration_seconds",
+        "model" => model.clone(),
+        "operation" => "total"
+    )
+    .record(total.as_secs_f64());
+    metrics::histogram!("quarrel_time_to_first_token_seconds", "model" => model.clone())
+        .record(ttft.as_secs_f64());
+    let kv_tokens = u64::from(prompt_tokens) + u64::from(completion_tokens);
+    metrics::gauge!(
+        "quarrel_kv_cache_blocks_used",
+        "model" => model.clone(),
+        "pool" => "native"
+    )
+    .set(kv_tokens as f64);
+    metrics::counter!(
+        "quarrel_kv_cache_lookups_total",
+        "model" => model.clone(),
+        "pool" => "native"
+    )
+    .increment(1);
+    if stopped_by_string {
+        metrics::counter!(
+            "quarrel_sampling_rejections_total",
+            "model" => model,
+            "reason" => "stop_sequence"
+        )
+        .increment(1);
+    }
 }
 
 fn earliest_stop(text: &str, stops: &[&str]) -> Option<usize> {

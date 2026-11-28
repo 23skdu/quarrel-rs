@@ -283,7 +283,8 @@ impl IntoResponse for HtmlPage {
     tag = "system",
     responses((status = 200, description = "Process is alive", body = HealthResponse))
 )]
-async fn healthz() -> Json<HealthResponse> {
+async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
+    state.metrics.record_health_check("healthz", "ok");
     Json(HealthResponse::ok())
 }
 
@@ -299,14 +300,22 @@ async fn healthz() -> Json<HealthResponse> {
 )]
 async fn readyz(State(state): State<AppState>) -> Result<Json<ReadyResponse>, ApiError> {
     if !state.config.models_dir.is_dir() {
+        state.metrics.record_health_check("readyz", "unavailable");
         return Err(ApiError::Unavailable(format!(
             "models directory {:?} does not exist",
             state.config.models_dir
         )));
     }
-    Ok(Json(ReadyResponse::new(
-        !state.service.models()?.data.is_empty(),
-    )))
+    match state.service.models() {
+        Ok(models) => {
+            state.metrics.record_health_check("readyz", "ok");
+            Ok(Json(ReadyResponse::new(!models.data.is_empty())))
+        }
+        Err(error) => {
+            state.metrics.record_health_check("readyz", "unavailable");
+            Err(error)
+        }
+    }
 }
 
 /// Unknown routes return an OpenAI-shaped 404 instead of axum's plain-text default.

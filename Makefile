@@ -390,17 +390,29 @@ openapi-check:
 	rm -f "$$tmp"
 	@echo "OpenAPI contract is current"
 
-## Check that metric names in code, alerts and the dashboard agree
+## Check that all 27 §7 metric names agree across code, alerts, dashboard, Helm chart, and live emission tests
 metrics-check:
-	@for metric in quarrel_requests_total quarrel_request_duration_seconds \
-		quarrel_build_info quarrel_process_resident_bytes quarrel_engine_errors_total; do \
+	@for metric in \
+		quarrel_build_info quarrel_requests_total quarrel_request_duration_seconds \
+		quarrel_inference_tokens_total quarrel_inference_duration_seconds \
+		quarrel_time_to_first_token_seconds quarrel_decode_tokens_per_second \
+		quarrel_model_load_duration_seconds quarrel_model_weights_bytes \
+		quarrel_gpu_layers_active quarrel_cpu_layers_active \
+		quarrel_layer_offload_transfers_total quarrel_layer_offload_duration_seconds \
+		quarrel_kv_cache_blocks_used quarrel_kv_cache_blocks_capacity \
+		quarrel_kv_cache_lookups_total quarrel_kv_cache_hits_total quarrel_kv_cache_evictions_total \
+		quarrel_speculative_tokens_total quarrel_sampling_rejections_total \
+		quarrel_flight_batches_total quarrel_flight_bytes_total quarrel_flight_batch_duration_seconds \
+		quarrel_sse_streams_active quarrel_process_resident_bytes \
+		quarrel_engine_errors_total quarrel_health_checks_total; do \
 		grep -q "$$metric" crates/quarrel-server/src/metrics.rs || { echo "missing in code: $$metric"; exit 1; }; \
 		grep -q "$$metric" grafana/dashboards/quarrel-overview.json || { echo "missing in dashboard: $$metric"; exit 1; }; \
 	done
 	@grep -q 'quarrel_requests_total' deploy/prometheus/alerts/quarrel.rules.yml
 	@cmp grafana/dashboards/quarrel-overview.json helm/quarrel/files/quarrel-overview.json \
 		|| { echo "Grafana dashboard drift: copy grafana/dashboards/quarrel-overview.json into helm/quarrel/files/"; exit 1; }
-	@echo "metric names agree across code, alerts, dashboard and Helm chart"
+	$(CARGO) test --locked -p quarrel-server --lib metrics::tests
+	@echo "all 27 section-7 metrics agree and emit cleanly"
 
 ## Build the CPU container image (default)
 docker-build: docker-build-cpu

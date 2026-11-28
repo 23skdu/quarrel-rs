@@ -391,6 +391,36 @@ fn deterministic_seed(request_id: &str) -> u64 {
     hash
 }
 
+fn record_flight_metrics(
+    method: &'static str,
+    status: &'static str,
+    bytes_in: u64,
+    bytes_out: u64,
+    elapsed: std::time::Duration,
+) {
+    metrics::counter!("quarrel_flight_batches_total",
+        "method" => method,
+        "status" => status,
+    )
+    .increment(1);
+    if bytes_in > 0 {
+        metrics::counter!("quarrel_flight_bytes_total",
+            "method" => method,
+            "direction" => "in",
+        )
+        .increment(bytes_in);
+    }
+    if bytes_out > 0 {
+        metrics::counter!("quarrel_flight_bytes_total",
+            "method" => method,
+            "direction" => "out",
+        )
+        .increment(bytes_out);
+    }
+    metrics::histogram!("quarrel_flight_batch_duration_seconds", "method" => method)
+        .record(elapsed.as_secs_f64());
+}
+
 #[tonic::async_trait]
 impl FlightService for QuarrelFlightService {
     type HandshakeStream = HandshakeStream;
@@ -453,13 +483,28 @@ impl FlightService for QuarrelFlightService {
         &self,
         request: Request<Ticket>,
     ) -> Result<Response<Self::DoGetStream>, Status> {
-        let request_id = String::from_utf8(request.into_inner().ticket.to_vec())
-            .map_err(|_| Status::invalid_argument("ticket must be a UTF-8 request id"))?;
-        let state = self
-            .lock_requests()
-            .get(&request_id)
-            .cloned()
-            .ok_or_else(|| Status::not_found(format!("unknown request: {request_id}")))?;
+        let started = std::time::Instant::now();
+        let ticket_bytes = request.get_ref().ticket.len() as u64;
+        let request_id = match String::from_utf8(request.into_inner().ticket.to_vec()) {
+            Ok(id) => id,
+            Err(_) => {
+                record_flight_metrics("do_get", "error", ticket_bytes, 0, started.elapsed());
+                return Err(Status::invalid_argument(
+                    "ticket must be a UTF-8 request id",
+                ));
+            }
+        };
+        let Some(state) = self.lock_requests().get(&request_id).cloned() else {
+            record_flight_metrics("do_get", "error", ticket_bytes, 0, started.elapsed());
+            return Err(Status::not_found(format!("unknown request: {request_id}")));
+        };
+
+        let out_bytes: u64 = state
+            .batches
+            .iter()
+            .map(|batch| batch.get_array_memory_size() as u64)
+            .sum();
+        record_flight_metrics("do_get", "ok", ticket_bytes, out_bytes, started.elapsed());
 
         // Move the batch vector into a RecordBatchStream; Arrow payload buffers
         // stay shared and are not copied before the Flight encoder sees them.
@@ -475,31 +520,62 @@ impl FlightService for QuarrelFlightService {
         &self,
         request: Request<tonic::Streaming<FlightData>>,
     ) -> Result<Response<Self::DoPutStream>, Status> {
+        let started = std::time::Instant::now();
         let mut inbound = request.into_inner();
         let mut frames = Vec::new();
+        let mut bytes_in: u64 = 0;
         while let Some(frame) = inbound.message().await? {
+            bytes_in += (frame.data_header.len() + frame.data_body.len()) as u64;
             frames.push(frame);
         }
-        let descriptor = frames
+        let Some(descriptor) = frames
             .first()
             .and_then(|frame| frame.flight_descriptor.clone())
-            .ok_or_else(|| Status::invalid_argument("DoPut stream has no descriptor"))?;
+        else {
+            record_flight_metrics("do_put", "error", bytes_in, 0, started.elapsed());
+            return Err(Status::invalid_argument("DoPut stream has no descriptor"));
+        };
         let path = descriptor.path.first().map(String::as_str);
         let enqueued = match path {
             None | Some(GENERATE_PATH) => {
-                let batches = utils::flight_data_to_batches(&frames)
-                    .map_err(|err| FlightError::Transport(err.to_string()))?;
-                self.enqueue_generate(batches)?
+                let batches = match utils::flight_data_to_batches(&frames) {
+                    Ok(batches) => batches,
+                    Err(err) => {
+                        record_flight_metrics("do_put", "error", bytes_in, 0, started.elapsed());
+                        return Err(FlightError::Transport(err.to_string()).into());
+                    }
+                };
+                match self.enqueue_generate(batches) {
+                    Ok(ids) => ids,
+                    Err(status) => {
+                        record_flight_metrics("do_put", "error", bytes_in, 0, started.elapsed());
+                        return Err(status);
+                    }
+                }
             }
             Some(EMBED_PATH) => {
                 let descriptor_dim = match descriptor.path.get(1) {
                     Some(raw) => {
-                        let parsed = raw.parse::<usize>().map_err(|_| {
-                            Status::invalid_argument(format!(
+                        let Ok(parsed) = raw.parse::<usize>() else {
+                            record_flight_metrics(
+                                "do_put",
+                                "error",
+                                bytes_in,
+                                0,
+                                started.elapsed(),
+                            );
+                            return Err(Status::invalid_argument(format!(
                                 "invalid embedding dimension in descriptor: {raw}"
-                            ))
-                        })?;
+                            )));
+                        };
                         if parsed == 0 || parsed > MAX_EMBEDDING_DIM {
+                            record_flight_metrics(
+                                "do_put",
+                                "error",
+                                bytes_in,
+                                0,
+                                started.elapsed(),
+                            );
                             return Err(Status::invalid_argument(format!(
                                 "embedding dimension must be between 1 and {MAX_EMBEDDING_DIM}, got {parsed}"
                             )));
@@ -508,11 +584,23 @@ impl FlightService for QuarrelFlightService {
                     }
                     None => None,
                 };
-                let batches = utils::flight_data_to_batches(&frames)
-                    .map_err(|err| FlightError::Transport(err.to_string()))?;
-                self.enqueue_embed(batches, descriptor_dim)?
+                let batches = match utils::flight_data_to_batches(&frames) {
+                    Ok(batches) => batches,
+                    Err(err) => {
+                        record_flight_metrics("do_put", "error", bytes_in, 0, started.elapsed());
+                        return Err(FlightError::Transport(err.to_string()).into());
+                    }
+                };
+                match self.enqueue_embed(batches, descriptor_dim) {
+                    Ok(ids) => ids,
+                    Err(status) => {
+                        record_flight_metrics("do_put", "error", bytes_in, 0, started.elapsed());
+                        return Err(status);
+                    }
+                }
             }
             Some(other) => {
+                record_flight_metrics("do_put", "error", bytes_in, 0, started.elapsed());
                 return Err(Status::unimplemented(format!(
                     "unsupported descriptor: {other}"
                 )));
@@ -520,6 +608,13 @@ impl FlightService for QuarrelFlightService {
         };
 
         let metadata = enqueued.join(",");
+        record_flight_metrics(
+            "do_put",
+            "ok",
+            bytes_in,
+            metadata.len() as u64,
+            started.elapsed(),
+        );
         let results = async_stream::stream! {
             yield Ok::<PutResult, Status>(PutResult {
                 app_metadata: Bytes::from(metadata),
@@ -539,14 +634,24 @@ impl FlightService for QuarrelFlightService {
         &self,
         request: Request<Action>,
     ) -> Result<Response<Self::DoActionStream>, Status> {
+        let started = std::time::Instant::now();
         let action = request.into_inner();
+        let bytes_in = action.body.len() as u64;
         if action.r#type != HEALTH_ACTION {
+            record_flight_metrics("do_action", "error", bytes_in, 0, started.elapsed());
             return Err(Status::invalid_argument(format!(
                 "unknown action: {}",
                 action.r#type
             )));
         }
         let body = Bytes::from(self.health_json());
+        record_flight_metrics(
+            "do_action",
+            "ok",
+            bytes_in,
+            body.len() as u64,
+            started.elapsed(),
+        );
         Ok(Response::new(Box::pin(stream::once(async move {
             Ok(arrow_flight::Result { body })
         }))))

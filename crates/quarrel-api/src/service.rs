@@ -235,6 +235,14 @@ impl InferenceService {
             &tokenizer::decode(&token_ids_of(&tokens)),
             request.stop.as_ref(),
         );
+        if text.stopped {
+            metrics::counter!(
+                "quarrel_sampling_rejections_total",
+                "model" => model.as_str().to_owned(),
+                "reason" => "stop_sequence"
+            )
+            .increment(1);
+        }
         let finish_reason = finish_reason(tokens.len(), request.max_tokens, text.stopped);
         let usage = Usage::new(encode_prompt(&prompt)?.len() as u32, tokens.len() as u32);
 
@@ -389,7 +397,7 @@ impl InferenceService {
         }
         let events = self.chat_events(request)?;
         let (receiver, _producer) = spawn_events(events, self.chunk_delay, self.heartbeat);
-        Ok(sse_from_receiver(receiver))
+        Ok(sse_from_receiver(receiver, request.model.clone()))
     }
 
     /// Returns the payloads of the SSE stream as strings, with `[DONE]` as the final entry.
@@ -464,6 +472,7 @@ impl InferenceService {
             ollama_lines(events, OllamaLineKind::Generate)?,
             self.chunk_delay,
             self.heartbeat,
+            request.model.clone(),
         ))
     }
 
@@ -485,6 +494,7 @@ impl InferenceService {
             ollama_lines(events, OllamaLineKind::Chat)?,
             self.chunk_delay,
             self.heartbeat,
+            request.model.clone(),
         ))
     }
 
@@ -617,7 +627,12 @@ impl InferenceService {
             lines.push(StreamEvent::Data(encoded));
         }
         lines.push(StreamEvent::Done);
-        Ok(ndjson_stream(lines, self.chunk_delay, self.heartbeat))
+        Ok(ndjson_stream(
+            lines,
+            self.chunk_delay,
+            self.heartbeat,
+            request.name.clone(),
+        ))
     }
 
     /// Lists loaded/ready models in Ollama's `GET /api/ps` shape (P10-01).
@@ -868,7 +883,8 @@ impl InferenceService {
             }
         });
 
-        Ok(Some(sse_from_receiver(rx)))
+        let stream = sse_from_receiver(rx, model.as_str().to_owned());
+        Ok(Some(stream))
     }
 
     fn try_native_ollama_stream(
@@ -914,10 +930,11 @@ impl InferenceService {
         };
 
         let model_name = model.as_str().to_owned();
+        let stream_guard = ActiveStreamGuard::new(model_name.clone());
         let created_at = format_timestamp(self.created_at);
         let stream = futures::stream::unfold(
-            (native_rx, model_name, created_at, kind, false),
-            |(mut rx, model_name, created_at, kind, finished)| async move {
+            (native_rx, model_name, created_at, kind, false, stream_guard),
+            |(mut rx, model_name, created_at, kind, finished, stream_guard)| async move {
                 if finished {
                     return None;
                 }
@@ -952,7 +969,7 @@ impl InferenceService {
                             if let Ok(encoded) = line {
                                 return Some((
                                     Ok(Bytes::from(format!("{encoded}\n"))),
-                                    (rx, model_name, created_at, kind, false),
+                                    (rx, model_name, created_at, kind, false, stream_guard),
                                 ));
                             }
                         }
@@ -988,7 +1005,7 @@ impl InferenceService {
                             if let Ok(encoded) = line {
                                 return Some((
                                     Ok(Bytes::from(format!("{encoded}\n"))),
-                                    (rx, model_name, created_at, kind, true),
+                                    (rx, model_name, created_at, kind, true, stream_guard),
                                 ));
                             }
                             return None;
@@ -1027,6 +1044,14 @@ impl InferenceService {
             &tokenizer::decode(&token_ids_of(&tokens)),
             request.stop.as_ref(),
         );
+        if text.stopped {
+            metrics::counter!(
+                "quarrel_sampling_rejections_total",
+                "model" => model.as_str().to_owned(),
+                "reason" => "stop_sequence"
+            )
+            .increment(1);
+        }
         let finish_reason = finish_reason(tokens.len(), request.max_tokens, text.stopped);
         let id = self.request_id(
             CHAT_ID_PREFIX,
@@ -1302,14 +1327,45 @@ impl InferenceService {
             other => ApiError::Unavailable(other.to_string()),
         })?;
         let limit = engine_request.params.max_tokens as usize;
-        generate(
+        let started = std::time::Instant::now();
+        let tokens = generate(
             &self.backend,
             &engine_request.token_ids,
             &engine_request.params,
             seed,
             limit,
         )
-        .map_err(|error| map_engine_error(&error))
+        .map_err(|error| map_engine_error(&error))?;
+        let elapsed = started.elapsed();
+        let model_label = model.as_str().to_owned();
+        if !ids.is_empty() {
+            metrics::counter!(
+                "quarrel_inference_tokens_total",
+                "model" => model_label.clone(),
+                "operation" => "prefill"
+            )
+            .increment(ids.len() as u64);
+        }
+        if !tokens.is_empty() {
+            metrics::counter!(
+                "quarrel_inference_tokens_total",
+                "model" => model_label.clone(),
+                "operation" => "decode"
+            )
+            .increment(tokens.len() as u64);
+            let secs = elapsed.as_secs_f64().max(1e-6);
+            metrics::gauge!("quarrel_decode_tokens_per_second", "model" => model_label.clone())
+                .set(tokens.len() as f64 / secs);
+        }
+        metrics::histogram!(
+            "quarrel_inference_duration_seconds",
+            "model" => model_label.clone(),
+            "operation" => "total"
+        )
+        .record(elapsed.as_secs_f64());
+        metrics::histogram!("quarrel_time_to_first_token_seconds", "model" => model_label)
+            .record(elapsed.as_secs_f64());
+        Ok(tokens)
     }
 
     fn request_id(
@@ -1984,19 +2040,38 @@ fn ollama_chat_chunk(chunk: &ChatCompletionChunk) -> Result<OllamaChatResponse, 
     })
 }
 
+struct ActiveStreamGuard {
+    model: String,
+}
+
+impl ActiveStreamGuard {
+    fn new(model: String) -> Self {
+        metrics::gauge!("quarrel_sse_streams_active", "model" => model.clone()).increment(1.0);
+        Self { model }
+    }
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        metrics::gauge!("quarrel_sse_streams_active", "model" => self.model.clone()).decrement(1.0);
+    }
+}
+
 /// Reuses the bounded SSE producer to pace Ollama lines, dropping internal markers and heartbeats.
 fn ndjson_stream(
     lines: Vec<StreamEvent>,
     chunk_delay: Duration,
     heartbeat: Duration,
+    model: String,
 ) -> OllamaEventStream {
     let (receiver, _producer) = spawn_events(lines, chunk_delay, heartbeat);
-    let stream = futures::stream::unfold(receiver, |mut receiver| async move {
+    let guard = ActiveStreamGuard::new(model);
+    let stream = futures::stream::unfold((receiver, guard), |(mut receiver, guard)| async move {
         loop {
             let event = receiver.recv().await?;
             if let StreamEvent::Data(line) = event {
                 let bytes = Bytes::from(format!("{line}\n"));
-                return Some((Ok(bytes), receiver));
+                return Some((Ok(bytes), (receiver, guard)));
             }
         }
     });
@@ -2053,16 +2128,20 @@ fn spawn_events(
     (rx, task)
 }
 
-fn sse_from_receiver(rx: mpsc::Receiver<StreamEvent>) -> ChatEventSse {
-    let stream = Box::pin(futures::stream::unfold(rx, |mut rx| async move {
-        let event = rx.recv().await?;
-        let event = match event {
-            StreamEvent::Data(data) => Event::default().data(data),
-            StreamEvent::Done => Event::default().data("[DONE]"),
-            StreamEvent::Heartbeat => Event::DEFAULT_KEEP_ALIVE,
-        };
-        Some((Ok::<Event, Infallible>(event), rx))
-    }));
+fn sse_from_receiver(rx: mpsc::Receiver<StreamEvent>, model: String) -> ChatEventSse {
+    let guard = ActiveStreamGuard::new(model);
+    let stream = Box::pin(futures::stream::unfold(
+        (rx, guard),
+        |(mut rx, guard)| async move {
+            let event = rx.recv().await?;
+            let event = match event {
+                StreamEvent::Data(data) => Event::default().data(data),
+                StreamEvent::Done => Event::default().data("[DONE]"),
+                StreamEvent::Heartbeat => Event::DEFAULT_KEEP_ALIVE,
+            };
+            Some((Ok::<Event, Infallible>(event), (rx, guard)))
+        },
+    ));
     Sse::new(stream)
 }
 

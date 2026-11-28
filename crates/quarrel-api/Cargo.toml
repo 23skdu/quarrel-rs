@@ -17,6 +17,7 @@ cuda = ["quarrel-runtime/cuda"]
 axum.workspace = true
 clap.workspace = true
 futures.workspace = true
+metrics.workspace = true
 quarrel-core.workspace = true
 quarrel-engine.workspace = true
 quarrel-runtime.workspace = true

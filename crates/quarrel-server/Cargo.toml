@@ -30,6 +30,7 @@ opentelemetry = { workspace = true, optional = true }
 opentelemetry-otlp = { workspace = true, optional = true }
 opentelemetry_sdk = { workspace = true, optional = true }
 quarrel-api.workspace = true
+quarrel-flight.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
