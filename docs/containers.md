@@ -4,12 +4,22 @@ Three Dockerfiles share one pinned Rust toolchain (`1.100.0`) and the committed 
 
 | Dockerfile | Base | Use |
 |------------|------|-----|
-| `Dockerfile` | `rust:1.100.0-bookworm` → `debian:bookworm-slim` | Default CPU image used by `docker compose` and `make docker-build` |
-| `Dockerfile.cuda` | `nvidia/cuda:12.8.1-devel-ubuntu22.04` → `nvidia/cuda:12.8.1-runtime-ubuntu22.04` | Deployment target prepared for the Phase 6 GPU backend |
-| `Dockerfile.distroless` | `rust:1.100.0-bookworm` → `gcr.io/distroless/cc-debian12:nonroot` | Minimal runtime with no shell or package manager |
+| `Dockerfile` | `rust:1.100.0-bookworm` → `debian:bookworm-slim` | Default CPU image (`quarrel` server with native mmap GGUF CPU runtime) used by `docker compose` and `make docker-build` |
+| `Dockerfile.cuda` | `nvidia/cuda:12.8.1-devel-ubuntu22.04` → `nvidia/cuda:12.8.1-runtime-ubuntu22.04` | CUDA-enabled image (`quarrel` server and `quarrel-generate` both compiled with `--features cuda`) |
+| `Dockerfile.distroless` | `rust:1.100.0-bookworm` → `gcr.io/distroless/cc-debian12:nonroot` | Minimal CPU runtime with no shell or package manager |
 
-> The CUDA image currently ships the same deterministic CPU reference backend as the other
-> variants. It is a deployment target, not a GPU-parity claim; the P6 parity gates remain open.
+## Published release images
+
+Release images are published to GitHub Container Registry (`ghcr.io/23skdu/quarrel-rs`):
+
+```bash
+# CPU release image
+docker pull ghcr.io/23skdu/quarrel-rs:0.1.0-cpu
+docker pull ghcr.io/23skdu/quarrel-rs:0.1.0
+
+# CUDA release image (requires NVIDIA Container Toolkit / `--gpus all`)
+docker pull ghcr.io/23skdu/quarrel-rs:0.1.0-cuda
+```
 
 ## Build
 

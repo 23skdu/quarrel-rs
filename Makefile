@@ -408,7 +408,7 @@ docker-build: docker-build-cpu
 docker-build-cpu:
 	$(DOCKER) build $(DOCKER_BUILD_ARGS) -t $(IMAGE) -f Dockerfile .
 
-## Build the CUDA-base container image (GPU kernels land in Phase 6)
+## Build the CUDA-enabled container image (`quarrel` and `quarrel-generate` with `--features cuda`)
 docker-build-cuda:
 	$(DOCKER) build $(DOCKER_BUILD_ARGS) --build-arg CUDA_VERSION=$(CUDA_VERSION) \
 		-t $(IMAGE)-cuda -f Dockerfile.cuda .

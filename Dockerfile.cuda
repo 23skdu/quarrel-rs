@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1.7
 
 # CUDA-enabled image with both the control plane (`quarrel`) and the native
-# CUDA-accelerated generator (`quarrel-generate`, compiled with `--features cuda`).
+# CUDA-accelerated generator (`quarrel-generate`), both compiled with
+# `--features cuda` so HTTP inference and CLI generation offload layers to GPU.
 
 ARG RUST_VERSION=1.100.0
 ARG CUDA_VERSION=12.8.1
@@ -38,7 +39,7 @@ COPY crates ./crates
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/app/target,sharing=locked \
-    cargo build --release --locked -p quarrel-server \
+    cargo build --release --locked -p quarrel-server --features cuda \
     && cargo build --release --locked -p quarrel-runtime --bin quarrel-generate --features cuda \
     && install -m 0555 /app/target/release/quarrel-server /usr/local/bin/quarrel \
     && install -m 0555 /app/target/release/quarrel-generate /usr/local/bin/quarrel-generate
