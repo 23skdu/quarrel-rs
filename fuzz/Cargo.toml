@@ -14,6 +14,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+quarrel-api = { path = "../crates/quarrel-api", version = "0.1.0" }
 quarrel-core = { path = "../crates/quarrel-core", version = "0.1.0" }
 quarrel-engine = { path = "../crates/quarrel-engine", version = "0.1.0" }
 quarrel-flight = { path = "../crates/quarrel-flight", version = "0.1.0" }
@@ -61,5 +62,11 @@ doc = false
 [[bin]]
 name = "runtime_lora"
 path = "fuzz_targets/runtime_lora.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "media_decode"
+path = "fuzz_targets/media_decode.rs"
 test = false
 doc = false
