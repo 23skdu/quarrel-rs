@@ -59,7 +59,25 @@ QUARREL_MODEL_DIR=/path/to/models \
 ```
 
 It asserts the exact greedy ids and decoded text for both models. Missing files skip the test with a
-message rather than failing. Use release mode (`--release`) for faster local iteration.
+message rather than failing. Use release mode (`--release`) for faster local iteration. The strict
+wrapper `make accuracy-gate` requires both files to be present and runs the same test in release mode.
+
+## CPU LoRA adapters
+
+`LoraAdapter` stores a validated low-rank update (`alpha / rank` scaling) for one GGUF projection.
+`Model::install_lora` dequantizes that projection once, merges `B · A` into an owned F32 buffer and
+stores it behind an `Arc<RwLock<_>>`; every later `InferenceSession` reads the active buffer through
+a short lock and still performs one matvec per projection. `activate_lora`, `deactivate_lora`,
+`installed_lora_sets` and `active_lora` support atomic hot swaps while generation is running.
+
+An adapter is built with `LoraAdapter::new(target, rank, alpha, a, b)`, where `a` is row-major
+`[rank, in_features]` and `b` is row-major `[out_features, rank]`. Install a named set with
+`Model::install_lora`, then select it with `Model::activate_lora`; `deactivate_lora` restores the base
+weights. Both matrices must be finite and the target tensor shape is checked against the model before
+any merge is stored.
+
+This is the CPU merge-on-load path from P3-09. Accelerator-resident fused projections still depend on
+the CUDA/Metal backends (P6-01/P6-03) and are not claimed here.
 
 ## Implementation notes
 

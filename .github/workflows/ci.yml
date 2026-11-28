@@ -79,3 +79,38 @@ jobs:
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
       - run: make fuzz-smoke
+
+  matrix:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: stable linux x86_64
+            os: ubuntu-latest
+            toolchain: stable
+            command: make test
+          - name: msrv linux x86_64
+            os: ubuntu-latest
+            toolchain: '1.100.0'
+            command: make test
+          - name: stable linux aarch64
+            os: ubuntu-24.04-arm
+            toolchain: stable
+            command: make test
+          - name: stable macos arm64
+            os: macos-14
+            toolchain: stable
+            command: make test
+          - name: cuda definition
+            os: ubuntu-latest
+            toolchain: stable
+            command: make container-check
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+      - uses: Swatinem/rust-cache@v2
+      - run: ${{ matrix.command }}

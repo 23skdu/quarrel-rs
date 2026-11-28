@@ -14,7 +14,10 @@ use half::f16;
 const Q8_0_BLOCK_BYTES: usize = 34;
 const Q4_0_BLOCK_BYTES: usize = 18;
 const Q5_0_BLOCK_BYTES: usize = 22;
+const Q2_K_BLOCK_BYTES: usize = 84;
+const Q3_K_BLOCK_BYTES: usize = 110;
 const Q4_K_BLOCK_BYTES: usize = 144;
+const Q5_K_BLOCK_BYTES: usize = 176;
 const Q6_K_BLOCK_BYTES: usize = 210;
 const BLOCK_ELEMENTS: usize = 32;
 const K_BLOCK_ELEMENTS: usize = 256;
@@ -309,6 +312,78 @@ pub fn dequantize_q6_k(bytes: &[u8], out: &mut [f32]) -> Result<(), GgufError> {
     }
     debug_assert_eq!(blocks, bytes.len() / Q6_K_BLOCK_BYTES);
     Ok(())
+}
+
+/// Dequantize Q2_K blocks (84 bytes each, 256 values per block) into `out`.
+pub fn dequantize_q2_k(bytes: &[u8], out: &mut [f32]) -> Result<(), GgufError> {
+    let blocks = check_blocks_with(bytes, Q2_K_BLOCK_BYTES, K_BLOCK_ELEMENTS, out.len())?;
+    for (block, chunk) in bytes
+        .as_chunks::<Q2_K_BLOCK_BYTES>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<K_BLOCK_ELEMENTS>().0)
+    {
+        crate::matvec::decode_q2_k(block, 0, chunk)?;
+    }
+    debug_assert_eq!(blocks, bytes.len() / Q2_K_BLOCK_BYTES);
+    Ok(())
+}
+
+/// Dequantize Q3_K blocks (110 bytes each, 256 values per block) into `out`.
+pub fn dequantize_q3_k(bytes: &[u8], out: &mut [f32]) -> Result<(), GgufError> {
+    let blocks = check_blocks_with(bytes, Q3_K_BLOCK_BYTES, K_BLOCK_ELEMENTS, out.len())?;
+    for (block, chunk) in bytes
+        .as_chunks::<Q3_K_BLOCK_BYTES>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<K_BLOCK_ELEMENTS>().0)
+    {
+        crate::matvec::decode_q3_k(block, 0, chunk)?;
+    }
+    debug_assert_eq!(blocks, bytes.len() / Q3_K_BLOCK_BYTES);
+    Ok(())
+}
+
+/// Dequantize Q5_K blocks (176 bytes each, 256 values per block) into `out`.
+pub fn dequantize_q5_k(bytes: &[u8], out: &mut [f32]) -> Result<(), GgufError> {
+    let blocks = check_blocks_with(bytes, Q5_K_BLOCK_BYTES, K_BLOCK_ELEMENTS, out.len())?;
+    for (block, chunk) in bytes
+        .as_chunks::<Q5_K_BLOCK_BYTES>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<K_BLOCK_ELEMENTS>().0)
+    {
+        crate::matvec::decode_q5_k(block, 0, chunk)?;
+    }
+    debug_assert_eq!(blocks, bytes.len() / Q5_K_BLOCK_BYTES);
+    Ok(())
+}
+
+/// Dequantize any tensor supported by the runtime into a caller-provided F32 buffer.
+///
+/// This is the whole-tensor counterpart of [`embedding_lookup`]. It is intended
+/// for small, load-time transformations such as LoRA weight merging; inference
+/// continues to use zero-copy kernels and never calls it on large weight tensors.
+///
+/// # Errors
+///
+/// Returns a typed error for unsupported dtypes, malformed block lengths or an
+/// output buffer that is too small.
+pub fn dequantize(bytes: &[u8], dtype: DType, out: &mut [f32]) -> Result<(), GgufError> {
+    match dtype {
+        DType::F32 => dequantize_f32(bytes, out),
+        DType::F16 => dequantize_f16(bytes, out),
+        DType::BF16 => dequantize_bf16(bytes, out),
+        DType::Q8_0 => dequantize_q8_0(bytes, out),
+        DType::Q4_0 => dequantize_q4_0(bytes, out),
+        DType::Q5_0 => dequantize_q5_0(bytes, out),
+        DType::Q2_K => dequantize_q2_k(bytes, out),
+        DType::Q3_K => dequantize_q3_k(bytes, out),
+        DType::Q4_K => dequantize_q4_k(bytes, out),
+        DType::Q5_K => dequantize_q5_k(bytes, out),
+        DType::Q6_K => dequantize_q6_k(bytes, out),
+        other => Err(GgufError::UnsupportedDType(other)),
+    }
 }
 
 fn check_quant_input(values: &[f32], block_elements: usize) -> Result<(), GgufError> {
@@ -797,10 +872,11 @@ mod tests {
             out
         };
         let mut decoded = [0.0f32; K_BLOCK_ELEMENTS];
-        let mut out = [0.0f32; 1];
-        let input = [1.0f32; K_BLOCK_ELEMENTS];
-        crate::matvec::matvec_q2_k(&q2, &input, &mut out).unwrap();
-        assert!(out[0].is_finite());
+        dequantize_q2_k(&q2, &mut decoded).unwrap();
+        assert!(decoded.iter().all(|value| value.is_finite()));
+        assert!(decoded.iter().any(|&value| value != 0.0));
+        assert!(dequantize_q2_k(&q2[..83], &mut decoded).is_err());
+        assert!(dequantize_q2_k(&q2, &mut decoded[..8]).is_err());
 
         let hmask = [0xa5u8; 32];
         let q3_scales = [0x81u8; 12];
@@ -811,9 +887,11 @@ mod tests {
             out.extend_from_slice(&f16::from_f32(0.5).to_le_bytes());
             out
         };
-        // Q3_K has no public dequantizer; the matvec kernel shares its decoder.
-        crate::matvec::matvec_q3_k(&q3, &input, &mut out).unwrap();
-        assert!(out[0].is_finite());
+        dequantize_q3_k(&q3, &mut decoded).unwrap();
+        assert!(decoded.iter().all(|value| value.is_finite()));
+        assert!(decoded.iter().any(|&value| value != 0.0));
+        assert!(dequantize_q3_k(&q3[..109], &mut decoded).is_err());
+        assert!(dequantize_q3_k(&q3, &mut decoded[..8]).is_err());
 
         let mut k_scales = [0x26u8; 12];
         k_scales[0] = 2;
@@ -838,8 +916,11 @@ mod tests {
             out.extend_from_slice(&k_qs);
             out
         };
-        crate::matvec::matvec_q5_k(&q5k, &input, &mut out).unwrap();
-        assert!(out[0].is_finite());
+        dequantize_q5_k(&q5k, &mut decoded).unwrap();
+        assert!(decoded.iter().all(|value| value.is_finite()));
+        assert!(decoded.iter().any(|&value| value != 0.0));
+        assert!(dequantize_q5_k(&q5k[..175], &mut decoded).is_err());
+        assert!(dequantize_q5_k(&q5k, &mut decoded[..8]).is_err());
 
         let mut ql = [0x21u8; 128];
         ql[64] = 0x43;
@@ -856,6 +937,34 @@ mod tests {
         assert!(dequantize_q6_k(&bad_q6k, &mut decoded).is_err());
         assert!(dequantize_q6_k(&q6k[..209], &mut decoded).is_err());
         assert!(dequantize_q6_k(&q6k, &mut decoded[..8]).is_err());
+    }
+
+    #[test]
+    fn dequantize_dispatches_every_supported_dtype() {
+        let mut out = [0.0f32; K_BLOCK_ELEMENTS];
+        for (dtype, bytes) in [
+            (DType::F32, vec![0u8; 4 * K_BLOCK_ELEMENTS]),
+            (DType::F16, vec![0u8; 2 * K_BLOCK_ELEMENTS]),
+            (DType::BF16, vec![0u8; 2 * K_BLOCK_ELEMENTS]),
+            (DType::Q8_0, vec![0u8; 8 * Q8_0_BLOCK_BYTES]),
+            (DType::Q4_0, vec![0u8; 8 * Q4_0_BLOCK_BYTES]),
+            (DType::Q5_0, vec![0u8; 8 * Q5_0_BLOCK_BYTES]),
+            (DType::Q2_K, vec![0u8; Q2_K_BLOCK_BYTES]),
+            (DType::Q3_K, vec![0u8; Q3_K_BLOCK_BYTES]),
+            (DType::Q4_K, vec![0u8; Q4_K_BLOCK_BYTES]),
+            (DType::Q5_K, vec![0u8; Q5_K_BLOCK_BYTES]),
+            (DType::Q6_K, vec![0u8; Q6_K_BLOCK_BYTES]),
+        ] {
+            dequantize(&bytes, dtype, &mut out).unwrap();
+            assert!(
+                out.iter().all(|value| value.is_finite()),
+                "non-finite output for {dtype:?}"
+            );
+        }
+        assert!(matches!(
+            dequantize(&[], DType::Unknown(3), &mut out),
+            Err(GgufError::UnsupportedDType(DType::Unknown(3)))
+        ));
     }
 
     #[test]

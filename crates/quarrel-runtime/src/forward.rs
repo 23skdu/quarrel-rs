@@ -167,6 +167,10 @@ impl<'a> InferenceSession<'a> {
     }
 
     fn project(&self, name: &str, rows: usize, input: &[f32]) -> Result<Vec<f32>, RuntimeError> {
+        let mut out = vec![0.0f32; rows];
+        if self.model.project_with_lora(name, input, &mut out)? {
+            return Ok(out);
+        }
         let tensor = self.model.tensor(name)?;
         // GGUF stores 2-D weights with the innermost (input) dimension first.
         let expected = vec![input.len() as u64, rows as u64];
@@ -177,7 +181,6 @@ impl<'a> InferenceSession<'a> {
                 expected,
             });
         }
-        let mut out = vec![0.0f32; rows];
         matvec(tensor.dtype(), tensor.as_bytes(), input, &mut out)?;
         Ok(out)
     }

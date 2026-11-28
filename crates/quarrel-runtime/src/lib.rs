@@ -10,11 +10,13 @@
 pub mod error;
 pub mod forward;
 pub mod generate;
+pub mod lora;
 pub mod model;
 pub mod tokenizer;
 
 pub use error::RuntimeError;
 pub use forward::{InferenceSession, KvCache};
 pub use generate::{GenerationOptions, generate};
+pub use lora::LoraAdapter;
 pub use model::{Architecture, Model, ModelConfig, RopeType};
 pub use tokenizer::{ChatMessage, Tokenizer, TokenizerKind};

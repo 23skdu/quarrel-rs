@@ -5,7 +5,10 @@
 //! the checks; without that variable both tests are skipped so the ordinary
 //! workspace test suite stays fast and offline.
 
-use quarrel_runtime::{ChatMessage, GenerationOptions, InferenceSession, Model, Tokenizer};
+use quarrel_runtime::{
+    ChatMessage, GenerationOptions, InferenceSession, LoraAdapter, Model, Tokenizer,
+};
+use std::error::Error;
 use std::path::{Path, PathBuf};
 
 fn model_dir() -> Option<PathBuf> {
@@ -66,4 +69,54 @@ fn gemma_3_270m_chat_greedy_tokens() {
         "greedy Gemma 3 token ids"
     );
     assert_eq!(text, "The capital of France is Paris.");
+}
+
+#[test]
+fn lora_zero_update_installs_and_swaps_on_a_real_model() -> Result<(), Box<dyn Error>> {
+    let Some(dir) = model_dir() else {
+        eprintln!("skipping LoRA real-model test: QUARREL_MODEL_DIR is not set");
+        return Ok(());
+    };
+    let path = dir.join("smollm2-360m-q4_k_m.gguf");
+    if !path.exists() {
+        eprintln!(
+            "skipping LoRA real-model test: {} is absent",
+            path.display()
+        );
+        return Ok(());
+    }
+
+    let model = Model::open(&path)?;
+    let target = model
+        .header()
+        .tensors
+        .iter()
+        .find(|descriptor| descriptor.name.contains("blk.0.attn_q.weight"))
+        .ok_or("SmolLM2 GGUF has no block-0 attention query projection")?;
+    let shape = &target.shape;
+    if shape.len() != 2 {
+        return Err(format!("{} has shape {shape:?}, expected 2-D", target.name).into());
+    }
+    let in_features = usize::try_from(shape[0])?;
+    let out_features = usize::try_from(shape[1])?;
+    let adapter = LoraAdapter::new(
+        target.name.clone(),
+        1,
+        1.0,
+        vec![0.0; in_features],
+        vec![0.0; out_features],
+    )?;
+
+    model.install_lora("zero", vec![adapter])?;
+    assert_eq!(model.active_lora()?.as_deref(), Some("zero"));
+    assert_eq!(model.installed_lora_sets()?, ["zero"]);
+
+    model.install_lora("other", Vec::new())?;
+    model.activate_lora("other")?;
+    assert_eq!(model.active_lora()?.as_deref(), Some("other"));
+    assert_eq!(model.installed_lora_sets()?, ["other", "zero"]);
+
+    model.deactivate_lora()?;
+    assert_eq!(model.active_lora()?, None);
+    Ok(())
 }

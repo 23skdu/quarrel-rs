@@ -1,10 +1,15 @@
 //! Model configuration and mmap-backed tensor access for supported GGUFs.
 
 use crate::error::RuntimeError;
-use quarrel_gguf::quant::{dequantize_bf16, dequantize_f16, dequantize_f32, embedding_lookup};
+use crate::lora::{LoraAdapter, LoraRegistry, LoraSet};
+use quarrel_gguf::matvec::matvec_f32_values;
+use quarrel_gguf::quant::{
+    dequantize, dequantize_bf16, dequantize_f16, dequantize_f32, embedding_lookup,
+};
 use quarrel_gguf::{DType, GgufMmap};
 use quarrel_gguf::{GgufHeader, MetadataValue};
 use std::path::Path;
+use std::sync::{Arc, RwLock};
 
 /// RoPE coordinate convention used by a model family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -282,6 +287,7 @@ pub struct Model {
     config: ModelConfig,
     output_norm: Vec<f32>,
     layer_norms: Vec<LayerNorms>,
+    lora: Arc<RwLock<LoraRegistry>>,
 }
 
 impl Model {
@@ -355,6 +361,7 @@ impl Model {
             config,
             output_norm,
             layer_norms,
+            lora: Arc::new(RwLock::new(LoraRegistry::default())),
         })
     }
 
@@ -368,6 +375,134 @@ impl Model {
     #[must_use]
     pub fn header(&self) -> &GgufHeader {
         self.mmap.header()
+    }
+
+    /// Install a named set of LoRA adapters, merging each into an owned F32 weight.
+    ///
+    /// The base tensor is dequantized once here; subsequent forward passes use
+    /// the merged buffer directly. Installing a new set under the same name
+    /// replaces it atomically, and installing the first set activates it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a target tensor is missing or has the wrong shape,
+    /// when dequantization fails, or when the registry lock is poisoned.
+    pub fn install_lora(
+        &self,
+        name: impl Into<String>,
+        adapters: Vec<LoraAdapter>,
+    ) -> Result<(), RuntimeError> {
+        let name = name.into();
+        let mut set = LoraSet::default();
+        for adapter in adapters {
+            let target = adapter.target().to_owned();
+            let expected_len = adapter
+                .in_features()
+                .checked_mul(adapter.out_features())
+                .ok_or_else(|| RuntimeError::Lora {
+                    target: target.clone(),
+                    reason: "adapter geometry overflows usize".to_owned(),
+                })?;
+            if expected_len == 0 {
+                return Err(RuntimeError::Lora {
+                    target,
+                    reason: "adapter geometry must be non-empty".to_owned(),
+                });
+            }
+            let tensor = self.tensor(&target)?;
+            let expected = vec![adapter.in_features() as u64, adapter.out_features() as u64];
+            if tensor.shape() != expected {
+                return Err(RuntimeError::TensorShape {
+                    name: target,
+                    shape: tensor.shape().to_vec(),
+                    expected,
+                });
+            }
+            let mut base = vec![0.0f32; expected_len];
+            dequantize(tensor.as_bytes(), tensor.dtype(), &mut base)?;
+            let merged = adapter.merge(&base)?;
+            set.insert(target, merged);
+        }
+        self.write_lora(|registry| registry.install(name, set))
+    }
+
+    /// Activate a previously installed LoRA set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::UnknownLora`] when `name` was never installed, or
+    /// a lock error if the registry is poisoned.
+    pub fn activate_lora(&self, name: &str) -> Result<(), RuntimeError> {
+        self.write_lora(|registry| registry.activate(name))?
+    }
+
+    /// Deactivate the active LoRA set, restoring the unmerged base weights.
+    ///
+    /// # Errors
+    ///
+    /// Returns a lock error if the registry is poisoned.
+    pub fn deactivate_lora(&self) -> Result<(), RuntimeError> {
+        self.write_lora(|registry| registry.deactivate())
+    }
+
+    /// Names of all installed LoRA sets, in sorted order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a lock error if the registry is poisoned.
+    pub fn installed_lora_sets(&self) -> Result<Vec<String>, RuntimeError> {
+        self.read_lora(LoraRegistry::installed)
+    }
+
+    /// Name of the active LoRA set, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns a lock error if the registry is poisoned.
+    pub fn active_lora(&self) -> Result<Option<String>, RuntimeError> {
+        self.read_lora(|registry| registry.active_name().map(str::to_owned))
+    }
+
+    fn read_lora<F, T>(&self, f: F) -> Result<T, RuntimeError>
+    where
+        F: FnOnce(&LoraRegistry) -> T,
+    {
+        let registry = self.lora.read().map_err(|_| RuntimeError::Lora {
+            target: "<registry>".to_owned(),
+            reason: "LoRA registry lock is poisoned".to_owned(),
+        })?;
+        Ok(f(&registry))
+    }
+
+    fn write_lora<F, T>(&self, f: F) -> Result<T, RuntimeError>
+    where
+        F: FnOnce(&mut LoraRegistry) -> T,
+    {
+        let mut registry = self.lora.write().map_err(|_| RuntimeError::Lora {
+            target: "<registry>".to_owned(),
+            reason: "LoRA registry lock is poisoned".to_owned(),
+        })?;
+        Ok(f(&mut registry))
+    }
+
+    pub(crate) fn project_with_lora(
+        &self,
+        name: &str,
+        input: &[f32],
+        out: &mut [f32],
+    ) -> Result<bool, RuntimeError> {
+        let weights = {
+            let registry = self.lora.read().map_err(|_| RuntimeError::Lora {
+                target: name.to_owned(),
+                reason: "LoRA registry lock is poisoned".to_owned(),
+            })?;
+            registry.merged_weight(name)
+        };
+        let Some(weights) = weights else {
+            return Ok(false);
+        };
+        matvec_f32_values(&weights, input, out)?;
+        Ok(true)
     }
 
     /// Dequantize one token embedding row into `out`.

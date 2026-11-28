@@ -237,6 +237,19 @@ auto mode selects AVX-512F, AVX2/FMA, SSE2, NEON or scalar once per process.
 table for every entry above, while `matvec_model_row_widths` checks numerical parity against a
 dequantized oracle for non-multiple row widths and K-quant blocks that straddle rows.
 
+### 3.4 Element-size audit
+
+`quarrel-core::element_size` is the machine-readable precision contract enforced by unit tests:
+
+| Backend | Weights | Activations | Positions | Block tables |
+|---------|---------|-------------|-----------|--------------|
+| CPU | F32 | F32 | F32 | F32 |
+| CUDA | F16 | F32 | F32 | F32 |
+| Metal | F16 | F16 | F32 | F32 |
+
+Positions and paged-KV block tables are addressing metadata and stay F32 on every backend. The table
+covers P6-05; CUDA/Metal *kernel parity* still depends on those backends landing (P6-01/P6-03).
+
 ## 4. Switching models
 
 Switching is an **atomic registry swap**, not an in-place mutation. In-flight requests finish or are

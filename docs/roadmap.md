@@ -7,7 +7,9 @@
 > all quant matvec kernels with a unified AVX2/AVX-512/NEON facade, Criterion/iai-callgrind
 > baselines, metric contract, optional OTLP tracing and container/Helm/deployment variants are
 > live. A native mmap-backed GGUF runtime now runs real Gemma 3 270M and SmolLM2 360M Q4_K_M
-> models through the CLI/library. Go oracle parity, CUDA/Metal backends, LoRA and the remaining
+> models through the CLI/library. CPU LoRA merge-on-load with hot-swappable fused projections, the
+> backend element-size audit, accuracy/fuzz-coverage gate wrappers and the platform CI matrix have
+> landed. Go oracle parity, accelerator-resident LoRA, CUDA/Metal backends and the remaining
 > integration gates stay open until their acceptance criteria pass.
 > **Goal:** a clean-room Rust rewrite of [`23skdu/longbow-quarrel`](https://github.com/23skdu/longbow-quarrel)
 > that preserves its memory-efficient inference semantics while adding two first-class client planes:
@@ -328,6 +330,8 @@ green for every supported quant; quantizer output reloads identically.
       with a fallback template.
 - [x] **P3-08** Speculative decoding with `min(1, p_target/p_draft)` acceptance and residual correction.
 - [ ] **P3-09** LoRA adapters: merge-on-load on CPU, hot-swappable fused projection on accelerators.
+      CPU merge-on-load and the hot-swappable fused-projection registry landed in `quarrel-runtime`;
+      accelerator-resident merging remains blocked by P6-01/P6-03.
 - [x] **P3-10** Engine health audit (NaN/Inf/flat logits) surfaced as metrics and warnings.
 - [x] **P3-11** Native mmap-backed GGUF runtime with Gemma 3 and SmolLM2 tokenizer, forward pass and
       deterministic greedy generation; validated against real Q4_K_M GGUFs.
@@ -370,7 +374,7 @@ schemas in `api/flight-schema.md`; allocator assertions show zero payload-copy a
 - [ ] **P6-02** CUDA kernel parity tests (CPU vs GPU) and VRAM ceiling assertions.
 - [ ] **P6-03** Metal backend via `metal`, gated to `target_os = "macos"`, MSL kernels + tensor pool.
 - [x] **P6-04** AVX2 / AVX-512 / NEON kernels behind one runtime-dispatch facade; scalar fallback.
-- [ ] **P6-05** Element-size audit table enforced by tests: CPU f32, CUDA weights f16/activations f32,
+- [x] **P6-05** Element-size audit table enforced by tests: CPU f32, CUDA weights f16/activations f32,
       Metal f16; positions and block tables f32 everywhere.
 
 **Acceptance:** CPU/CUDA/Metal parity gates green; a 24-layer offload stays within the configured VRAM
@@ -393,11 +397,13 @@ after one generated request; `helm template` renders valid Kubernetes YAML with 
 
 ### Phase 8 — Correctness and performance gates
 
-- [ ] **P8-01** `make accuracy-gate`, `make oracle-gate`, `make fuzz-coverage` (from Go roadmap) ported.
+- [x] **P8-01** `make accuracy-gate`, `make oracle-gate`, `make fuzz-coverage` (from Go roadmap) ported.
+      `oracle-gate` is a fail-fast fixture presence check; parity remains blocked by P1-03.
 - [ ] **P8-02** `cargo mutants` on `quarrel-core`, `quarrel-simd` and the sampler: no surviving mutants.
 - [x] **P8-03** Allocation gate: zero allocations in decode and Flight payload paths after warm-up.
 - [x] **P8-04** Leak gate: 16 load/search/close cycles with < 5 MB heap growth.
-- [ ] **P8-05** CI matrix: stable + MSRV, linux x86_64, linux aarch64, macOS arm64, CUDA job.
+- [x] **P8-05** CI matrix: stable + MSRV, linux x86_64, linux aarch64, macOS arm64, CUDA job.
+      The workflow is committed; remote execution remains advisory because local `make ci` is authoritative.
 - [x] **P8-06** Pre-commit hook enforced in CI by running `make precommit`.
 
 **Acceptance:** all gates in §8.1 green for two consecutive PRs; performance numbers committed with

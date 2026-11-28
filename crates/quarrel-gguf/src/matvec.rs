@@ -339,6 +339,42 @@ pub fn matvec_f32(weights: &[u8], input: &[f32], out: &mut [f32]) -> Result<(), 
     matvec_uniform(weights, input, out, 4, decode_f32)
 }
 
+/// Matrix–vector product with already-decoded F32 weights in `[out, in]` order.
+///
+/// This mirrors [`matvec_f32`] for callers that merge small adapters into an
+/// owned F32 buffer at load time. The byte-oriented kernels remain the fast path
+/// for mmap-backed model weights.
+///
+/// # Errors
+///
+/// Returns a typed error for a wrong buffer length, empty dimensions or a
+/// non-finite input/weight value.
+pub fn matvec_f32_values(weights: &[f32], input: &[f32], out: &mut [f32]) -> Result<(), GgufError> {
+    if input.is_empty() || out.is_empty() {
+        return Err(GgufError::InvalidQuantArgument(
+            "matvec requires a non-empty input and output".to_owned(),
+        ));
+    }
+    let rows = out.len();
+    let cols = input.len();
+    let expected = rows.checked_mul(cols).ok_or(GgufError::Overflow)?;
+    if weights.len() != expected {
+        return Err(GgufError::InvalidMatvecShape {
+            expected,
+            actual: weights.len(),
+            rows,
+            cols,
+        });
+    }
+    check_finite(input, "input", 0)?;
+    out.fill(0.0);
+    for (row_index, (row, dst)) in weights.chunks_exact(cols).zip(out.iter_mut()).enumerate() {
+        check_finite(row, "weights", row_index * cols)?;
+        *dst = dot_f32(row, input).map_err(|_| internal_dot_error())?;
+    }
+    Ok(())
+}
+
 /// Matrix–vector product with little-endian binary16 weights.
 pub fn matvec_f16(weights: &[u8], input: &[f32], out: &mut [f32]) -> Result<(), GgufError> {
     matvec_uniform(weights, input, out, 2, decode_f16)
@@ -419,7 +455,11 @@ fn matvec_k(
 }
 
 /// Q2_K: 16 packed scale/min pairs, 64 bytes of 2-bit quants, then `d`/`dmin`.
-fn decode_q2_k(block: &[u8], base: usize, decoded: &mut [f32; QK_K]) -> Result<(), GgufError> {
+pub(crate) fn decode_q2_k(
+    block: &[u8],
+    base: usize,
+    decoded: &mut [f32; QK_K],
+) -> Result<(), GgufError> {
     let scales = &block[..16];
     let qs = &block[16..80];
     let d = decode_f16_scale(&block[80..82], base)?;
@@ -455,7 +495,11 @@ fn unpack_q3_scales(packed: &[u8]) -> [i16; 16] {
 }
 
 /// Q3_K: 32 sign bits, 64 bytes of low 2-bit quants, 12 packed scales, then `d`.
-fn decode_q3_k(block: &[u8], base: usize, decoded: &mut [f32; QK_K]) -> Result<(), GgufError> {
+pub(crate) fn decode_q3_k(
+    block: &[u8],
+    base: usize,
+    decoded: &mut [f32; QK_K],
+) -> Result<(), GgufError> {
     let hmask = &block[..32];
     let qs = &block[32..96];
     let scales = unpack_q3_scales(&block[96..108]);
@@ -512,7 +556,11 @@ pub(crate) fn decode_q4_k(
 }
 
 /// Q5_K: `d`/`dmin`, twelve packed scale/min bytes, 32 high bits, low nibbles.
-fn decode_q5_k(block: &[u8], base: usize, decoded: &mut [f32; QK_K]) -> Result<(), GgufError> {
+pub(crate) fn decode_q5_k(
+    block: &[u8],
+    base: usize,
+    decoded: &mut [f32; QK_K],
+) -> Result<(), GgufError> {
     let d = decode_f16_scale(&block[..2], base)?;
     let dmin = decode_f16_scale(&block[2..4], base)?;
     let packed = &block[4..16];
@@ -736,6 +784,27 @@ mod tests {
 
     fn f32_bytes(values: &[f32]) -> Vec<u8> {
         values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn matvec_f32_values_matches_the_byte_kernel_and_validates_inputs() {
+        let weights = [1.0f32, 2.0, -3.0, 4.0];
+        let input = [0.5f32, -1.5];
+        let mut expected = [0.0f32; 2];
+        matvec_f32(&f32_bytes(&weights), &input, &mut expected).unwrap();
+
+        let mut actual = [1.0f32; 2];
+        matvec_f32_values(&weights, &input, &mut actual).unwrap();
+        assert_eq!(actual, expected);
+
+        assert!(matches!(
+            matvec_f32_values(&weights[..3], &input, &mut actual),
+            Err(GgufError::InvalidMatvecShape { .. })
+        ));
+        assert!(matvec_f32_values(&weights, &[], &mut actual).is_err());
+        assert!(matvec_f32_values(&weights, &input, &mut []).is_err());
+        assert!(matvec_f32_values(&[f32::NAN, 2.0, 3.0, 4.0], &input, &mut actual).is_err());
+        assert!(matvec_f32_values(&weights, &[f32::INFINITY, 1.0], &mut actual).is_err());
     }
 
     fn f16_bytes(values: &[f32]) -> Vec<u8> {

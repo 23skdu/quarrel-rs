@@ -9,11 +9,13 @@
 //! * [`config`] — command-line/environment/JSON configuration.
 //! * [`chat_template`] — a small, dependency-free Jinja subset for rendering prompts.
 //! * [`resolver`] — filesystem discovery and resolution of GGUF models.
+//! * [`element_size`] — backend element-width contracts enforced by tests.
 
 #![deny(missing_docs)]
 
 pub mod chat_template;
 pub mod config;
+pub mod element_size;
 pub mod resolver;
 
 use std::{fmt, str::FromStr};
@@ -54,6 +56,10 @@ pub enum CoreError {
     /// A chat template could not be parsed or rendered.
     #[error("chat template: {0}")]
     Template(String),
+
+    /// A backend buffer declared the wrong element width.
+    #[error("element-size audit: {0}")]
+    ElementSizeAudit(String),
 }
 
 /// An opaque identifier that correlates a generation request with its streamed responses.

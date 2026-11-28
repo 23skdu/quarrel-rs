@@ -35,6 +35,9 @@ BREW_TOOLS := cargo-nextest cargo-deny cargo-audit bacon cargo-llvm-cov cargo-ed
 CARGO_TOOLS := cargo-fuzz cargo-udeps cargo-geiger
 MIRI_TOOLCHAIN := nightly
 FUZZ_TARGETS := gguf_parse sampling_params arrow_ipc
+ACCURACY_MODELS := smollm2-360m-q4_k_m.gguf gemma-3-270m-it-q4_k_m.gguf
+ORACLE_DIR ?= $(or $(QUARREL_ORACLE_DIR),tests/oracle)
+ORACLE_FIXTURES := logits.json tokens.json kv_blocks.json
 REQUIRED_TOOLS := cargo rustfmt helm docker shellcheck
 
 OPENAPI_FILE := api/openapi.json
@@ -53,8 +56,8 @@ endef
 	coverage coverage-floors bench bench-iai bench-iai-baseline bench-iai-compare \
 	bench-criterion-baseline bench-criterion-compare bench-baselines \
 	bench-quality bench-performance bench-regression \
-	fuzz fuzz-fmt fuzz-fmt-check fuzz-smoke fuzz-coverage miri mutants outdated doc bloat openapi \
-	openapi-check metrics-check \
+	fuzz fuzz-fmt fuzz-fmt-check fuzz-smoke fuzz-coverage accuracy-gate oracle-gate \
+	miri mutants outdated doc bloat openapi openapi-check metrics-check \
 	docker-build docker-build-cpu docker-build-cuda docker-build-distroless docker-build-all \
 	container-check docker-up docker-down docker-logs \
 	helm-lint helm-template links ci clean distclean
@@ -284,6 +287,32 @@ fuzz-coverage:
 		echo "==> fuzz coverage for $$target"; \
 		$(CARGO) fuzz coverage $$target; \
 	done
+
+## Replay real Q4_K_M greedy goldens; requires QUARREL_MODEL_DIR with both models
+accuracy-gate:
+	@test -n "$(QUARREL_MODEL_DIR)" || { \
+		echo "accuracy-gate requires QUARREL_MODEL_DIR with the two Q4_K_M GGUFs"; exit 1; \
+	}
+	@for model in $(ACCURACY_MODELS); do \
+		test -s "$(QUARREL_MODEL_DIR)/$$model" || { \
+			echo "accuracy-gate missing model: $(QUARREL_MODEL_DIR)/$$model"; exit 1; \
+		}; \
+	done
+	$(CARGO) test --release --locked -p quarrel-runtime --test real_models -- --nocapture
+
+## Check that recorded Go oracle fixtures exist; parity harness stays blocked by P1-03
+oracle-gate:
+	@missing=0; \
+	for fixture in $(ORACLE_FIXTURES); do \
+		if [ ! -s "$(ORACLE_DIR)/$$fixture" ]; then \
+			echo "oracle-gate missing fixture: $(ORACLE_DIR)/$$fixture"; missing=1; \
+		fi; \
+	done; \
+	if [ $$missing -ne 0 ]; then \
+		echo "Go oracle gate is blocked until recorded logits/tokens/KV fixtures land (P1-03)."; \
+		exit 1; \
+	fi; \
+	echo "Go oracle fixtures are present; parity comparison is tracked by P1-03"
 
 ## Apply rustfmt to the excluded fuzz crate with the pinned stable toolchain
 fuzz-fmt:

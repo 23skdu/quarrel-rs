@@ -69,4 +69,17 @@ pub enum RuntimeError {
     /// Generation parameters were inconsistent.
     #[error("invalid generation parameters: {0}")]
     Generation(String),
+
+    /// A LoRA adapter was malformed or incompatible with its target tensor.
+    #[error("invalid LoRA adapter for {target:?}: {reason}")]
+    Lora {
+        /// Target tensor name from the adapter descriptor.
+        target: String,
+        /// Reason the adapter was rejected.
+        reason: String,
+    },
+
+    /// A named LoRA adapter set was not installed.
+    #[error("LoRA adapter set {0:?} is not installed")]
+    UnknownLora(String),
 }

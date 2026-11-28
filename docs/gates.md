@@ -42,7 +42,7 @@ wrong, fix the hook.
 
 ## 3. Pull-request gates
 
-The committed convenience workflow `.github/workflows/ci.yml` has five jobs:
+The committed convenience workflow `.github/workflows/ci.yml` has six jobs:
 
 | Job | Steps | Rationale |
 |-----|-------|-----------|
@@ -51,6 +51,7 @@ The committed convenience workflow `.github/workflows/ci.yml` has five jobs:
 | `containers` | `make container-check` | All three Dockerfile variants stay lint-clean without building them |
 | `tooling` | `make test-benchtool`, benchtool dry-run | The Go/Python test tooling itself is tested like any other code |
 | `fuzz` | `make fuzz-smoke` on nightly with `cargo-fuzz` | Parser/sampler/Arrow decoders survive malformed input |
+| `matrix` | stable + MSRV on Linux x86_64, stable on Linux aarch64 and macOS arm64, plus the CUDA container definition | Source and deployment artefacts stay portable across supported platforms |
 
 The table describes the committed workflow, which is a convenience when remote CI is enabled; the
 local `make ci` sequence below is authoritative here and now also includes `make test-pythonsdk`.
@@ -116,6 +117,13 @@ contract bump and regenerated fixtures, not a test edit that blindly accepts new
 Coverage is a floor, not a goal: a well-tested parser still needs property and fuzz tests. The HTML
 report is written to `target/llvm-cov/html/index.html`.
 
+### 3.6 Platform matrix
+
+The `matrix` workflow job runs the workspace tests with the pinned MSRV (`1.100.0`) and stable on
+Linux x86_64, plus stable on Linux aarch64 and macOS arm64. A separate CUDA leg validates the CUDA
+Dockerfile definition; it does not claim GPU kernel parity (P6-01/P6-02 remain open). Remote workflow
+results are advisory here: local `make ci` is still the authoritative evidence.
+
 ## 4. Deep quality gates
 
 These are not required for every commit, but are required before a release tag.
@@ -132,12 +140,17 @@ These are not required for every commit, but are required before a release tag.
 | Bench replay | `make bench-regression` | Go benchtool replays quality + performance profiles with baseline comparison |
 | Allocation | `make allocation-gate` | Zero payload-copy allocations in decode/Flight paths after warm-up |
 | Leak | `make leak-gate` | 16 load/search/close cycles with < 5 MB heap growth |
-| Oracle | `make oracle-gate` | Recorded Go logits/tokens/KV bytes within tolerance |
-| Accuracy | `make accuracy-gate` | Golden generation suite parity report |
+| Oracle | `make oracle-gate` | Presence check for recorded Go logits/tokens/KV fixtures; parity remains blocked by P1-03 until those fixtures exist |
+| Accuracy | `make accuracy-gate` | Replays the real Q4_K_M greedy goldens from `QUARREL_MODEL_DIR` in release mode |
 
 The fuzz targets live in the root `fuzz/` crate and are excluded from the main workspace. Each
 target exposes a small safe parsing/decoding entry point from its library crate, so fuzzing exercises
 production code rather than a copy of it.
+
+`make accuracy-gate` fails fast unless `QUARREL_MODEL_DIR` contains both public Q4_K_M GGUFs named
+in `Makefile`; model binaries are never committed. `make oracle-gate` fails fast with a blocked
+message until `tests/oracle/logits.json`, `tokens.json` and `kv_blocks.json` are recorded from the
+Go engine, so a missing fixture can never be mistaken for a green parity run.
 
 `make bench-iai`, `make bench-iai-baseline` and `make bench-iai-compare` are deliberately absent
 from `make ci` and all test targets: they need valgrind plus `iai-callgrind-runner 0.16.1`, and
@@ -174,6 +187,9 @@ make coverage-floors    # enforce roadmap coverage floors
 make coverage           # HTML coverage report
 make fuzz               # 60 s per fuzz target
 make fuzz-smoke         # 5 s per fuzz target
+make fuzz-coverage      # corpus coverage per fuzz target
+make accuracy-gate      # real-model goldens (QUARREL_MODEL_DIR required)
+make oracle-gate        # blocked until Go fixtures are recorded
 make security           # audit + deny
 make openapi-check      # API contract drift
 make metrics-check      # metric-name drift
