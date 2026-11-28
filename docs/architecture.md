@@ -41,7 +41,7 @@ flowchart TB
 
     subgraph Backends["Execution backends"]
         Cpu["quarrel-backend-cpu ✅<br/>batch CPU forward pass"]
-        Cuda["quarrel-backend-cuda ⏳<br/>feature-gated"]
+        Cuda["quarrel-backend-cuda ✅<br/>device discovery, matvec (F32/Q4_K/Q8_0/Q4_0/Q6_K), RMSNorm, RoPE, SiLU, attention; GPU-resident forward pass"]
         Metal["quarrel-backend-metal ⏳<br/>macOS only"]
     end
 
