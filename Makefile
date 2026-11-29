@@ -475,7 +475,7 @@ helm-unittest:
 
 ## Print useful project links
 links:
-	@echo "upstream:   https://github.com/23skdu/longbow-quarrel"
+	@echo "upstream:   https://github.com/23skdu/quarrel"
 	@echo "roadmap:    https://github.com/23skdu/quarrel-rs/blob/main/docs/roadmap.md"
 	@echo "api docs:   http://localhost:8080/docs"
 	@echo "metrics:    http://localhost:8080/metrics"

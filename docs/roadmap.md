@@ -14,11 +14,11 @@
 > landed. Go oracle parity (P1-03), Metal backend/LoRA (P6-03/P3-09), mutation testing (P8-02),
 > v1.0 release follow-ons (P9-01), and the **Phase 13** codebase gap-closure plan (`GAP-01`–`GAP-09`,
 > `P13-01`–`P13-08`) stay open until their acceptance criteria pass.
-> **Goal:** a clean-room Rust rewrite of [`23skdu/longbow-quarrel`](https://github.com/23skdu/longbow-quarrel)
+> **Goal:** a clean-room Rust rewrite of [`23skdu/quarrel`](https://github.com/23skdu/quarrel)
 > that preserves its memory-efficient inference semantics while adding two first-class client planes:
 > an **Arrow Flight (gRPC) zero-copy vector plane for Agents**, and an **OpenAI-compatible HTTP API
 > with a generated OpenAPI contract and browser UI**.
-> **Reference:** upstream v0.3.0 architecture, feature matrix and gates ([upstream docs](https://github.com/23skdu/longbow-quarrel/tree/main/docs)).
+> **Reference:** upstream v0.3.0 architecture, feature matrix and gates ([upstream docs](https://github.com/23skdu/quarrel/tree/main/docs)).
 > This document is the single source of truth for *what is not finished yet*. When an item lands,
 > tick it and move the detail to the commit that closed it. Do not delete completed rows.
 
@@ -544,8 +544,8 @@ acceptance criteria, §6 testing strategy, §7 metrics contract, and `docs/gates
       `commit` label and real Flight `arrow_schema` hash to `quarrel_build_info`; add macOS
       `mach_task_basic_info` RSS support; extend `make metrics-check` to assert every §7 metric is
       recorded by live instrumentation, not only declared as a constant.
-- [ ] **P13-02** Mount Arrow Flight in `quarrel-server` and back it with `quarrel-runtime` (`GAP-01`):
-      add `--flight-listen` (`QUARREL_FLIGHT_LISTEN`, default `0.0.0.0:9090`) to `quarrel-server`,
+- [x] **P13-02** Mount Arrow Flight in `quarrel-server` and back it with `quarrel-runtime` (`GAP-01`):
+      add `--flight-listen` (`QUARREL_FLIGHT_LISTEN`, default `0.0.0.0:50051`) to `quarrel-server`,
       serve `QuarrelFlightService` alongside axum sharing the native GGUF/CUDA runtime pool, add
       `/quarrel/v1/kv/blocks` Flight support matching `kv_blocks_schema`, wire `--longbow-endpoint` /
       `--longbow-meta-endpoint` into live embedding export via `quarrel-flight::longbow`, and expose
@@ -782,8 +782,8 @@ make bench-performance
 make ci
 ```
 
-**Links:** [upstream repository](https://github.com/23skdu/longbow-quarrel) ·
-[upstream architecture](https://github.com/23skdu/longbow-quarrel/blob/main/docs/architecture.md) ·
+**Links:** [upstream repository](https://github.com/23skdu/quarrel) ·
+[upstream architecture](https://github.com/23skdu/quarrel/blob/main/docs/architecture.md) ·
 [Arrow Flight RPC](https://arrow.apache.org/docs/format/Flight.html) ·
 [OpenAI API reference](https://platform.openai.com/docs/api-reference) ·
 [OpenAPI 3.1](https://spec.openapis.org/oas/v3.1.0) ·

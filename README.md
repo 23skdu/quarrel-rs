@@ -1,7 +1,7 @@
 # quarrel-rs
 
 Apache Arrow based inference engine in Rust — a clean-room rewrite of
-[longbow-quarrel](https://github.com/23skdu/longbow-quarrel).
+[quarrel](https://github.com/23skdu/quarrel).
 
 > **Status: Phase 0 complete; Phases 1–7 landing incrementally.** The OpenAI-compatible HTTP plane,
 > embedded WebUI, Ollama shims, generated OpenAPI contract, Prometheus registry, Arrow Flight
@@ -126,7 +126,7 @@ docs/testplan.md         master test plan and benchtool usage
 - [Test plan](docs/testplan.md)
 - [Arrow Flight contract](api/flight-schema.md)
 - [Python Flight SDK](pythonsdk/README.md)
-- [Upstream Go engine](https://github.com/23skdu/longbow-quarrel)
+- [Upstream Go engine](https://github.com/23skdu/quarrel)
 - [Rust API guidelines](https://rust-lang.github.io/api-guidelines/)
 
 ## License
