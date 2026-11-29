@@ -19,22 +19,27 @@ otel = [
     "dep:opentelemetry-otlp",
     "dep:opentelemetry_sdk",
     "dep:tracing-opentelemetry",
+    "quarrel-flight/otel",
 ]
 
 [dependencies]
 axum.workspace = true
 clap.workspace = true
+futures.workspace = true
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
 opentelemetry = { workspace = true, optional = true }
 opentelemetry-otlp = { workspace = true, optional = true }
 opentelemetry_sdk = { workspace = true, optional = true }
 quarrel-api.workspace = true
+quarrel-core.workspace = true
 quarrel-flight.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-stream = { workspace = true, features = ["net"] }
+tonic.workspace = true
 tower-http = { workspace = true, features = ["limit"] }
 tracing.workspace = true
 tracing-opentelemetry = { workspace = true, optional = true }
@@ -42,4 +47,7 @@ tracing-subscriber.workspace = true
 utoipa.workspace = true
 
 [dev-dependencies]
+arrow-flight.workspace = true
+bytes.workspace = true
+quarrel-gguf.workspace = true
 tower = { workspace = true, features = ["util"] }

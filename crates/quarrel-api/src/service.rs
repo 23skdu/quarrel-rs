@@ -107,6 +107,60 @@ impl InferenceService {
         self
     }
 
+    /// Attempts token-ID generation on a real GGUF model via the shared native runtime pool.
+    ///
+    /// Used by the Arrow Flight gRPC server mounted inside `quarrel-server` so Flight requests
+    /// share the same warm CPU/CUDA model workers as HTTP requests. Returns `Ok(None)` when the
+    /// requested model is not found in `models_dir` or is a contract-test stub GGUF so the caller
+    /// can fall back cleanly to `ReferenceBackend`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::BadRequest`] when `token_ids` is empty or contains negative ids, or
+    /// [`ApiError::Engine`] when native runtime execution fails.
+    pub fn generate_native_tokens(
+        &self,
+        model: &str,
+        token_ids: &[i32],
+        params: &SamplingParams,
+        seed: u64,
+        max_tokens: usize,
+    ) -> Result<Option<Vec<Token>>, ApiError> {
+        if token_ids.is_empty() {
+            return Err(ApiError::BadRequest(
+                "prompt token_ids must not be empty".to_owned(),
+            ));
+        }
+        let Ok(path) = self.resolve_model_path(model) else {
+            return Ok(None);
+        };
+        let prompt_u32: Vec<u32> = token_ids
+            .iter()
+            .map(|&id| {
+                u32::try_from(id).map_err(|_| {
+                    ApiError::BadRequest(format!("token id must be non-negative, got {id}"))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut options = native_options(params, Some(seed));
+        options.max_new_tokens = options.max_new_tokens.min(max_tokens.max(1));
+        let Some(output) = self.native.generate(
+            &path,
+            NativeInput::TokenIds(prompt_u32),
+            options,
+            Vec::new(),
+        )?
+        else {
+            return Ok(None);
+        };
+        let tokens = output
+            .token_ids
+            .into_iter()
+            .map(|id| Token::new(id as i32, 0.0))
+            .collect();
+        Ok(Some(tokens))
+    }
+
     /// Overrides the timestamp written to responses; useful for reproducible contract fixtures.
     #[must_use]
     pub const fn with_created_at(mut self, created_at: u64) -> Self {

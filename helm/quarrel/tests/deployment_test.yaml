@@ -25,6 +25,9 @@ tests:
           path: spec.template.spec.containers[0].ports[0].containerPort
           value: 8080
       - equal:
+          path: spec.template.spec.containers[0].ports[1].containerPort
+          value: 50051
+      - equal:
           path: spec.template.spec.containers[0].livenessProbe.httpGet.path
           value: /healthz
       - equal:

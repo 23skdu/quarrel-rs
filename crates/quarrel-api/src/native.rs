@@ -52,6 +52,8 @@ pub(crate) enum NativeInput {
     Chat(Vec<RuntimeChatMessage>),
     /// Raw text prompt (used by `/v1/completions`).
     RawPrompt(String),
+    /// Pre-tokenized prompt token IDs (used by Arrow Flight `/quarrel/v1/generate`).
+    TokenIds(Vec<u32>),
 }
 
 /// Completed non-streaming generation from a native GGUF model.
@@ -59,6 +61,8 @@ pub(crate) enum NativeInput {
 pub(crate) struct NativeGeneration {
     /// Decoded assistant output (already truncated at the first matching stop sequence).
     pub text: String,
+    /// Generated token IDs before string stop truncation.
+    pub token_ids: Vec<u32>,
     /// Number of encoded prompt tokens.
     pub prompt_tokens: u32,
     /// Number of generated tokens emitted by the model.
@@ -419,6 +423,7 @@ fn encode_input(tokenizer: &Tokenizer, input: &NativeInput) -> Result<Vec<u32>, 
             );
             ids
         }
+        NativeInput::TokenIds(ids) => ids.clone(),
     };
     if tokens.is_empty() {
         return Err(ApiError::BadRequest(
@@ -503,6 +508,7 @@ fn run_complete(
     );
     Ok(NativeGeneration {
         text,
+        token_ids: generated_ids.clone(),
         prompt_tokens,
         completion_tokens: generated_ids.len() as u32,
         finish_reason,

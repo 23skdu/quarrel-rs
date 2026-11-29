@@ -11,13 +11,20 @@ services:
         SOURCE_DATE_EPOCH: ${SOURCE_DATE_EPOCH:-0}
     image: ${QUARREL_IMAGE:-quarrel-rs:local}
     container_name: quarrel
-    command: ["--listen", "0.0.0.0:8080", "--models-dir", "/models"]
+    command:
+      - "--listen"
+      - "0.0.0.0:8080"
+      - "--flight-listen"
+      - "0.0.0.0:50051"
+      - "--models-dir"
+      - "/models"
     environment:
       QUARREL_LOG_JSON: "${QUARREL_LOG_JSON:-false}"
       QUARREL_API_KEY: "${QUARREL_API_KEY:-}"
       RUST_LOG: "${RUST_LOG:-info,quarrel_server=debug}"
     ports:
       - "${QUARREL_BIND_HOST:-127.0.0.1}:8080:8080"
+      - "${QUARREL_BIND_HOST:-127.0.0.1}:50051:50051"
     volumes:
       - ./models:/models:ro
     read_only: true

@@ -81,12 +81,13 @@ COPY --from=builder --chown=root:root --chmod=0555 /usr/local/bin/quarrel-genera
 WORKDIR /app
 USER 10001:10001
 ENV QUARREL_LISTEN=0.0.0.0:8080 \
+    QUARREL_FLIGHT_LISTEN=0.0.0.0:50051 \
     QUARREL_MODELS_DIR=/models \
     RUST_LOG=info \
     NVIDIA_VISIBLE_DEVICES=all \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility
 
-EXPOSE 8080
+EXPOSE 8080 50051
 STOPSIGNAL SIGTERM
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \

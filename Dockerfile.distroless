@@ -56,10 +56,11 @@ COPY --from=builder --chown=root:root --chmod=0555 /usr/local/bin/quarrel /usr/l
 WORKDIR /app
 USER 65532:65532
 ENV QUARREL_LISTEN=0.0.0.0:8080 \
+    QUARREL_FLIGHT_LISTEN=0.0.0.0:50051 \
     QUARREL_MODELS_DIR=/models \
     RUST_LOG=info
 
-EXPOSE 8080
+EXPOSE 8080 50051
 STOPSIGNAL SIGTERM
 HEALTHCHECK NONE
 

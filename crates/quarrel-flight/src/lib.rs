@@ -52,8 +52,8 @@ pub use schema::{
     schema_hash,
 };
 pub use service::{
-    DEFAULT_QUEUE_DEPTH, EMBED_PATH, GENERATE_PATH, HEALTH_ACTION, QuarrelFlightService,
-    flight_server,
+    DEFAULT_QUEUE_DEPTH, EMBED_PATH, FlightGenerateExecutor, GENERATE_PATH, HEALTH_ACTION,
+    KV_BLOCKS_PATH, QuarrelFlightService, flight_server,
 };
 pub use stream::{RecordBatchStream, record_batch_stream, record_batch_stream_from_iter};
 

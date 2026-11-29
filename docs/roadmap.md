@@ -41,17 +41,21 @@
 ### 1.2 Non-goals for v1.0
 
 - Multi-GPU tensor/pipeline parallelism (the Go engine explicitly removed unused managers).
-- GPTQ, AWQ, Vulkan, ROCm, WebGPU and TPU backends — tracked in Phase 9 only.
+- GPTQ, AWQ, Vulkan, ROCm, WebGPU and TPU backends — tracked as required *(P0 · release blocker)*
+  items P9-02 and P6-03 in §4, not as optional follow-ons.
 - A Python engine rewrite. `pythonsdk/` is reserved for a thin Arrow/HTTP client, not inference.
 - Replacing llama.cpp kernels wholesale; we port the *algorithms* and benchmark against the Go oracle.
-- Multimodal (vision/audio) generation and standalone embedding models are **post-v1.0** — Phase 11,
-  outside the v1.0.0 definition of done in §1.3. Longbow zero-copy integration is Phase 12.
+- Multimodal (vision/audio) generation, standalone embedding models and the Longbow zero-copy
+  integration (Phases 11 and 12) are **in scope for v1.0.0** — they are *(P0 · release blocker)*
+  items in §4, not non-goals. Nothing in this list is optional for the release.
 
 ### 1.3 Definition of done for v1.0.0
 
-Every P0–P2 item is complete; every gate in §8 is green on a clean checkout; every number published
-in `docs/performance.md` is reproducible from a committed `make` command; `helm lint` and
-`docker compose config` succeed; and a fresh `make ci` passes on a machine with only `brew` installed.
+Every roadmap item in §4 — each tagged *(P0 · release blocker)* — is complete; there is no P1/P2
+backlog and every item blocks the v1.0.0 release. Every gate in §8 is green on a clean checkout;
+every number published in `docs/performance.md` is reproducible from a committed `make` command;
+`helm lint` and `docker compose config` succeed; and a fresh `make ci` passes on a machine with only
+`brew` installed. `make release-gate` must report zero open items.
 
 ---
 
@@ -260,30 +264,30 @@ Phases are ordered by dependency, not by calendar.
 
 ### Phase 0 — Bootstrap and developer experience *(this commit)*
 
-- [x] **P0-01** Create Cargo workspace with `resolver = "3"`, edition 2024 and pinned toolchain.
-- [x] **P0-02** Add `quarrel-server` skeleton: config from env/CLI, `/healthz`, `/readyz`, `/metrics`,
+- [x] **P0-01** *(P0 · release blocker)* Create Cargo workspace with `resolver = "3"`, edition 2024 and pinned toolchain.
+- [x] **P0-02** *(P0 · release blocker)* Add `quarrel-server` skeleton: config from env/CLI, `/healthz`, `/readyz`, `/metrics`,
       `/v1/models`, OpenAI-shaped errors, graceful shutdown, structured logging.
-- [x] **P0-03** Commit a static OpenAPI 3.1 document served at `/openapi.json` with Swagger UI at
+- [x] **P0-03** *(P0 · release blocker)* Commit a static OpenAPI 3.1 document served at `/openapi.json` with Swagger UI at
       `/docs`; generation from handlers is P5-04.
-- [x] **P0-04** Add root `Makefile` with `help`, `build`, `test`, `lint`, `fmt`, `tools`, `makehooks`,
+- [x] **P0-04** *(P0 · release blocker)* Add root `Makefile` with `help`, `build`, `test`, `lint`, `fmt`, `tools`, `makehooks`,
       `docker-*`, `helm-*`, `ci`, `clean` and `distclean` targets.
-- [x] **P0-05** Add `tools` / `tools-brew` targets that install the Homebrew formulas listed in §8.2
+- [x] **P0-05** *(P0 · release blocker)* Add `tools` / `tools-brew` targets that install the Homebrew formulas listed in §8.2
       and a `check-tools` target that reports missing binaries.
-- [x] **P0-06** Add `scripts/pre-commit` (unit tests + formatting) and `make makehooks` installer that
+- [x] **P0-06** *(P0 · release blocker)* Add `scripts/pre-commit` (unit tests + formatting) and `make makehooks` installer that
       honours `core.hooksPath`.
-- [x] **P0-07** Add multi-stage `Dockerfile`, `.dockerignore` and `docker-compose.yml` wiring the
+- [x] **P0-07** *(P0 · release blocker)* Add multi-stage `Dockerfile`, `.dockerignore` and `docker-compose.yml` wiring the
       server to Prometheus and Grafana with provisioned datasources/dashboards.
-- [x] **P0-08** Add `helm/quarrel` chart (deployment, service, config, secret, ingress, HPA,
+- [x] **P0-08** *(P0 · release blocker)* Add `helm/quarrel` chart (deployment, service, config, secret, ingress, HPA,
       ServiceMonitor, PrometheusRule, PVC) and `helm lint` clean.
-- [x] **P0-09** Add Prometheus scrape config + alert rules and a Grafana overview dashboard whose
+- [x] **P0-09** *(P0 · release blocker)* Add Prometheus scrape config + alert rules and a Grafana overview dashboard whose
       queries reference only the metric names in §7.
-- [x] **P0-10** Document the Arrow schemas and the OpenAI/OpenAPI contract under `api/`.
-- [x] **P0-11** Add `.github/dependabot.yml` with weekly Cargo updates, grouped Arrow/gRPC/axum
+- [x] **P0-10** *(P0 · release blocker)* Document the Arrow schemas and the OpenAI/OpenAPI contract under `api/`.
+- [x] **P0-11** *(P0 · release blocker)* Add `.github/dependabot.yml` with weekly Cargo updates, grouped Arrow/gRPC/axum
       upgrades (those crates must move in lockstep), monthly Actions/container updates and a
       policy that major Rust upgrades are deliberate MSRV changes.
-- [x] **P0-12** Add `.github/workflows/ci.yml` so every Dependabot PR runs fmt, clippy, unit tests,
+- [x] **P0-12** *(P0 · release blocker)* Add `.github/workflows/ci.yml` so every Dependabot PR runs fmt, clippy, unit tests,
       `cargo audit`, `cargo deny`, contract checks and chart validation.
-- [x] **P0-13** Add `deny.toml` with the license allowlist, duplicate-version policy and registry
+- [x] **P0-13** *(P0 · release blocker)* Add `deny.toml` with the license allowlist, duplicate-version policy and registry
       allowlist; keep advisories at `deny` with no blanket ignores.
 
 **Acceptance:** `make ci`, `make docker-build`, `docker compose config`, and `helm lint helm/quarrel`
@@ -291,17 +295,17 @@ all pass on a clean checkout; `make makehooks && git commit` runs the unit tests
 
 ### Phase 1 — Domain model and parity harness
 
-- [x] **P1-01** Create `quarrel-core`: `RequestId`, `ModelId`, `SamplingParams`, `FinishReason`,
+- [x] **P1-01** *(P0 · release blocker)* Create `quarrel-core`: `RequestId`, `ModelId`, `SamplingParams`, `FinishReason`,
       `GenerateRequest`, `Token`, `Embedding`, `KvBlock`, non-exhaustive error enum.
-- [x] **P1-02** Port the config surface of Go `internal/config` to `serde` + `clap` with a single
+- [x] **P1-02** *(P0 · release blocker)* Port the config surface of Go `internal/config` to `serde` + `clap` with a single
       `Config` struct, env prefix `QUARREL_`, and a config-file round-trip test.
-- [x] **P1-03** Build the oracle harness: load recorded GGUF fixtures from the Go engine, capture
+- [x] **P1-03** *(P0 · release blocker)* Build the oracle harness: load recorded GGUF fixtures from the Go engine, capture
       logits/tokens/KV bytes, and expose `make oracle-gate`.
        Harness crate `quarrel-oracle` provides fixture schema + comparison primitives;
        `make oracle-gate` remains a fail-fast presence check until real fixtures are recorded.
-- [x] **P1-04** Add `proptest` + `insta` snapshot infrastructure and `cargo-fuzz` targets for GGUF
+- [x] **P1-04** *(P0 · release blocker)* Add `proptest` + `insta` snapshot infrastructure and `cargo-fuzz` targets for GGUF
       parsing, sampling params and Arrow schema decoding.
-- [x] **P1-05** Establish `criterion` benchmarks and `iai-callgrind` for hot kernels with baselines
+- [x] **P1-05** *(P0 · release blocker)* Establish `criterion` benchmarks and `iai-callgrind` for hot kernels with baselines
       committed under `benches/baselines/`.
 
 **Acceptance:** P1-03 reproduces Go logits within tolerance on three models (Llama 3.2, Qwen 3.5,
@@ -309,18 +313,18 @@ Mistral); fuzz targets run for 60 s without a crash.
 
 ### Phase 2 — GGUF reader and zero-copy quantized kernels
 
-- [x] **P2-01** Parse GGUF v1–v3 headers, KV metadata and tensor descriptors with `zerocopy`-style
+- [x] **P2-01** *(P0 · release blocker)* Parse GGUF v1–v3 headers, KV metadata and tensor descriptors with `zerocopy`-style
       typed views over `&[u8]`; reject truncated/malformed files with typed errors.
-- [x] **P2-02** Memory-map weights with `memmap2`; expose typed tensor views without copying.
-- [x] **P2-03** Implement zero-copy matvec for FP32, FP16, BF16, Q8_0, Q6_K, Q5_K, Q4_K, Q4_0,
+- [x] **P2-02** *(P0 · release blocker)* Memory-map weights with `memmap2`; expose typed tensor views without copying.
+- [x] **P2-03** *(P0 · release blocker)* Implement zero-copy matvec for FP32, FP16, BF16, Q8_0, Q6_K, Q5_K, Q4_K, Q4_0,
       Q3_K, Q2_K; prove no intermediate `Vec<f32>` with allocator counters.
-- [x] **P2-04** Port GGUF writer and `quarrel-quantize` CLI (`q4_k`, `q6_k`, `q8_0`, `f16`, `f32`).
-- [x] **P2-05** Port on-demand token embedding lookup (never materialise the vocabulary table).
-- [x] **P2-06** Validate TurboQuant KV codec (PolarQuant + QJL) against the Go oracle; 8× compression.
+- [x] **P2-04** *(P0 · release blocker)* Port GGUF writer and `quarrel-quantize` CLI (`q4_k`, `q6_k`, `q8_0`, `f16`, `f32`).
+- [x] **P2-05** *(P0 · release blocker)* Port on-demand token embedding lookup (never materialise the vocabulary table).
+- [x] **P2-06** *(P0 · release blocker)* Validate TurboQuant KV codec (PolarQuant + QJL) against the Go oracle; 8× compression.
       Pure-Rust reference codec landed in `quarrel-simd::turboquant` (`polar_quant`,
       `qjl_transform`, `dequantize_turbo_quant`) with unit + proptest + fuzz coverage;
       SIMD/GPU acceleration remains a future optimisation and must match these semantics.
-- [x] **P2-07** Universal model resolver across `~/.cache/llmfit`, llama.cpp, Hugging Face, Ollama
+- [x] **P2-07** *(P0 · release blocker)* Universal model resolver across `~/.cache/llmfit`, llama.cpp, Hugging Face, Ollama
       tags and explicit paths, with fuzzy matching and a resolver unit test per source.
 
 **Acceptance:** 4B Q8_0 model loads with < 20 MB steady-state heap above mapped weights; oracle gate
@@ -328,22 +332,22 @@ green for every supported quant; quantizer output reloads identically.
 
 ### Phase 3 — Engine core
 
-- [x] **P3-01** Backend trait: `fn forward(&self, batch: &Batch, kv: &mut KvCache) -> Result<Logits>`;
+- [x] **P3-01** *(P0 · release blocker)* Backend trait: `fn forward(&self, batch: &Batch, kv: &mut KvCache) -> Result<Logits>`;
       CPU implementation behind `quarrel-backend-cpu`.
-- [x] **P3-02** Continuous batching with iteration-level preemption and bounded queue depth.
-- [x] **P3-03** Paged KV cache with block tables, per-sequence isolation, rollback and prefix sharing.
-- [x] **P3-04** Radix-tree prompt prefix cache with LRU eviction and zero-copy prefix reuse.
-- [x] **P3-05** Sampler: temperature, top-K, top-P, repetition penalty, grammar-constrained PDA.
-- [x] **P3-06** Dynamic architecture routing for llama/qwen2/qwen35/mistral/gemma4/phi3/smollm2/granite,
+- [x] **P3-02** *(P0 · release blocker)* Continuous batching with iteration-level preemption and bounded queue depth.
+- [x] **P3-03** *(P0 · release blocker)* Paged KV cache with block tables, per-sequence isolation, rollback and prefix sharing.
+- [x] **P3-04** *(P0 · release blocker)* Radix-tree prompt prefix cache with LRU eviction and zero-copy prefix reuse.
+- [x] **P3-05** *(P0 · release blocker)* Sampler: temperature, top-K, top-P, repetition penalty, grammar-constrained PDA.
+- [x] **P3-06** *(P0 · release blocker)* Dynamic architecture routing for llama/qwen2/qwen35/mistral/gemma4/phi3/smollm2/granite,
       including Qwen 3.5 hybrid SSM + full-attention layers.
-- [x] **P3-07** Jinja2-subset chat template renderer (`{% for %}`, `{% if %}`, `{% set %}`, `{{ var }}`)
+- [x] **P3-07** *(P0 · release blocker)* Jinja2-subset chat template renderer (`{% for %}`, `{% if %}`, `{% set %}`, `{{ var }}`)
       with a fallback template.
-- [x] **P3-08** Speculative decoding with `min(1, p_target/p_draft)` acceptance and residual correction.
-- [ ] **P3-09** LoRA adapters: merge-on-load on CPU, hot-swappable fused projection on accelerators.
+- [x] **P3-08** *(P0 · release blocker)* Speculative decoding with `min(1, p_target/p_draft)` acceptance and residual correction.
+- [ ] **P3-09** *(P0 · release blocker)* LoRA adapters: merge-on-load on CPU, hot-swappable fused projection on accelerators.
       CPU merge-on-load, the hot-swappable fused-projection registry, and CUDA GPU-resident LoRA
       hot-swap landed in `quarrel-runtime`; Metal-resident merging remains blocked by P6-03.
-- [x] **P3-10** Engine health audit (NaN/Inf/flat logits) surfaced as metrics and warnings.
-- [x] **P3-11** Native mmap-backed GGUF runtime with Gemma 3 and SmolLM2 tokenizer, forward pass and
+- [x] **P3-10** *(P0 · release blocker)* Engine health audit (NaN/Inf/flat logits) surfaced as metrics and warnings.
+- [x] **P3-11** *(P0 · release blocker)* Native mmap-backed GGUF runtime with Gemma 3 and SmolLM2 tokenizer, forward pass and
       deterministic greedy generation; validated against real Q4_K_M GGUFs.
 
 **Acceptance:** end-to-end generation matches Go on the golden suite; 100k-token sliding-window
@@ -351,40 +355,40 @@ context holds constant VRAM; no data races under `cargo test --release` + `loom`
 
 ### Phase 4 — Arrow Flight Agent plane
 
-- [x] **P4-01** `quarrel-flight` crate with schemas from §2.2 as Rust constants + generated IPC fixtures.
-- [x] **P4-02** tonic Flight server: `DoPut`, `DoGet`, `DoAction`, `ListFlights`, `GetFlightInfo`.
-- [x] **P4-03** Zero-copy request adapter: Arrow `RecordBatch` → engine requests with no JSON hop.
-- [x] **P4-04** Zero-copy response adapter: pre-sized builders, pooled buffers, `RecordBatchStream`.
-- [x] **P4-05** KV block transfer path with dtype metadata and endianness assertions.
-- [x] **P4-06** Schema-compatibility and drift tests; IPC golden files checked in.
-- [x] **P4-07** Python client in `pythonsdk/` using `pyarrow.flight` with a notebook-style example.
-- [x] **P4-08** Smoke benchmark: 250k×384 float vectors round-trip with zero payload copies.
+- [x] **P4-01** *(P0 · release blocker)* `quarrel-flight` crate with schemas from §2.2 as Rust constants + generated IPC fixtures.
+- [x] **P4-02** *(P0 · release blocker)* tonic Flight server: `DoPut`, `DoGet`, `DoAction`, `ListFlights`, `GetFlightInfo`.
+- [x] **P4-03** *(P0 · release blocker)* Zero-copy request adapter: Arrow `RecordBatch` → engine requests with no JSON hop.
+- [x] **P4-04** *(P0 · release blocker)* Zero-copy response adapter: pre-sized builders, pooled buffers, `RecordBatchStream`.
+- [x] **P4-05** *(P0 · release blocker)* KV block transfer path with dtype metadata and endianness assertions.
+- [x] **P4-06** *(P0 · release blocker)* Schema-compatibility and drift tests; IPC golden files checked in.
+- [x] **P4-07** *(P0 · release blocker)* Python client in `pythonsdk/` using `pyarrow.flight` with a notebook-style example.
+- [x] **P4-08** *(P0 · release blocker)* Smoke benchmark: 250k×384 float vectors round-trip with zero payload copies.
 
 **Acceptance:** an external `pyarrow.flight` client generates tokens and embeddings through the exact
 schemas in `api/flight-schema.md`; allocator assertions show zero payload-copy allocations.
 
 ### Phase 5 — OpenAI / OpenAPI web plane
 
-- [x] **P5-01** Move skeleton DTOs into `quarrel-api`; full `/v1/models`, chat, completions, embeddings.
-- [x] **P5-02** SSE streaming with `chat.completion.chunk`, `[DONE]`, heartbeats and cancellation.
-- [x] **P5-03** Function/tool calling and grammar-constrained decoding wired to P3-05.
-- [x] **P5-04** Generate `openapi.json` from handlers with utoipa; keep `/docs` Swagger UI; drift test.
-- [x] **P5-05** Embedded WebUI served from the binary (`rust-embed`), replacing the second Go binary.
-- [x] **P5-06** Ollama-compatible `/api/generate` and `/api/chat` shims.
-- [x] **P5-07** Auth (API key/bearer), CORS, request-size limits and per-key rate limiting.
-- [x] **P5-08** Contract tests replaying recorded OpenAI SDK request/response pairs.
+- [x] **P5-01** *(P0 · release blocker)* Move skeleton DTOs into `quarrel-api`; full `/v1/models`, chat, completions, embeddings.
+- [x] **P5-02** *(P0 · release blocker)* SSE streaming with `chat.completion.chunk`, `[DONE]`, heartbeats and cancellation.
+- [x] **P5-03** *(P0 · release blocker)* Function/tool calling and grammar-constrained decoding wired to P3-05.
+- [x] **P5-04** *(P0 · release blocker)* Generate `openapi.json` from handlers with utoipa; keep `/docs` Swagger UI; drift test.
+- [x] **P5-05** *(P0 · release blocker)* Embedded WebUI served from the binary (`rust-embed`), replacing the second Go binary.
+- [x] **P5-06** *(P0 · release blocker)* Ollama-compatible `/api/generate` and `/api/chat` shims.
+- [x] **P5-07** *(P0 · release blocker)* Auth (API key/bearer), CORS, request-size limits and per-key rate limiting.
+- [x] **P5-08** *(P0 · release blocker)* Contract tests replaying recorded OpenAI SDK request/response pairs.
 
 **Acceptance:** an unmodified OpenAI Python SDK completes chat, streaming and embeddings calls;
 `make openapi-check` passes; WebUI is reachable at `/` from the single binary.
 
 ### Phase 6 — Hardware backends
 
-- [x] **P6-01** CUDA backend via `cudarc` (`quarrel-backend-cuda` + `GpuForwardPass`): dynamic `-ngl` layer split, host/device activation transfer,
+- [x] **P6-01** *(P0 · release blocker)* CUDA backend via `cudarc` (`quarrel-backend-cuda` + `GpuForwardPass`): dynamic `-ngl` layer split, host/device activation transfer,
       device-resident KV in VRAM, FP16/quantized weights / FP32 activations at the boundary, and `--cuda`/`--gpu-layers` CLI wiring.
-- [x] **P6-02** CUDA kernel parity tests (CPU vs GPU across F32/F16/Q4_K/Q8_0/Q4_0/Q6_K aligned and straddling rows, RMSNorm, head RMSNorm, NeoX/interleaved RoPE, SiLU/SwiGLU/GeGLU-tanh, sliding-window attention, synthetic Llama + Gemma 3 forward passes) and VRAM ceiling assertions.
-- [ ] **P6-03** Metal backend via `metal`, gated to `target_os = "macos"`, MSL kernels + tensor pool.
-- [x] **P6-04** AVX2 / AVX-512 / NEON kernels behind one runtime-dispatch facade; scalar fallback.
-- [x] **P6-05** Element-size audit table enforced by tests: CPU f32, CUDA weights f16/activations f32,
+- [x] **P6-02** *(P0 · release blocker)* CUDA kernel parity tests (CPU vs GPU across F32/F16/Q4_K/Q8_0/Q4_0/Q6_K aligned and straddling rows, RMSNorm, head RMSNorm, NeoX/interleaved RoPE, SiLU/SwiGLU/GeGLU-tanh, sliding-window attention, synthetic Llama + Gemma 3 forward passes) and VRAM ceiling assertions.
+- [ ] **P6-03** *(P0 · release blocker)* Metal backend via `metal`, gated to `target_os = "macos"`, MSL kernels + tensor pool.
+- [x] **P6-04** *(P0 · release blocker)* AVX2 / AVX-512 / NEON kernels behind one runtime-dispatch facade; scalar fallback.
+- [x] **P6-05** *(P0 · release blocker)* Element-size audit table enforced by tests: CPU f32, CUDA weights f16/activations f32,
       Metal f16; positions and block tables f32 everywhere.
 
 **Acceptance:** CPU/CUDA/Metal parity gates green; a 24-layer offload stays within the configured VRAM
@@ -392,15 +396,15 @@ budget; unsafe code confined to P6-04 and FFI shims.
 
 ### Phase 7 — Operations and observability
 
-- [x] **P7-01** Wire all §7 metrics into the code; add metric-name unit tests to prevent drift with
+- [x] **P7-01** *(P0 · release blocker)* Wire all §7 metrics into the code; add metric-name unit tests to prevent drift with
       `deploy/prometheus/alerts/quarrel.rules.yml` and the Grafana dashboard.
-- [x] **P7-02** OTLP trace export behind the `otel` feature; propagators for HTTP and gRPC.
-- [x] **P7-03** Dockerfile variants: CPU (default), CUDA (`nvidia/cuda` base), distroless runtime option.
-- [x] **P7-04** Helm values for model PVC, GPU resources, probes, NetworkPolicy, ServiceMonitor and
+- [x] **P7-02** *(P0 · release blocker)* OTLP trace export behind the `otel` feature; propagators for HTTP and gRPC.
+- [x] **P7-03** *(P0 · release blocker)* Dockerfile variants: CPU (default), CUDA (`nvidia/cuda` base), distroless runtime option.
+- [x] **P7-04** *(P0 · release blocker)* Helm values for model PVC, GPU resources, probes, NetworkPolicy, ServiceMonitor and
       PrometheusRule; add `helm unittest` golden templates.
-- [x] **P7-05** Dashboard panels for TTFT, decode throughput, KV saturation, Flight traffic, offload
+- [x] **P7-05** *(P0 · release blocker)* Dashboard panels for TTFT, decode throughput, KV saturation, Flight traffic, offload
       and memory; document every panel in `docs/metrics.md`.
-- [x] **P7-06** SBOM and reproducible image builds (`SOURCE_DATE_EPOCH`, cosign signing in CI).
+- [x] **P7-06** *(P0 · release blocker)* SBOM and reproducible image builds (`SOURCE_DATE_EPOCH`, cosign signing in CI).
       CycloneDX SBOM generator at `scripts/sbom.py` with `make sbom`; Dockerfiles already
       honour `SOURCE_DATE_EPOCH`. Cosign signing remains a CI-secret concern.
 
@@ -409,44 +413,44 @@ after one generated request; `helm template` renders valid Kubernetes YAML with 
 
 ### Phase 8 — Correctness and performance gates
 
-- [x] **P8-01** `make accuracy-gate`, `make oracle-gate`, `make fuzz-coverage` (from Go roadmap) ported.
+- [x] **P8-01** *(P0 · release blocker)* `make accuracy-gate`, `make oracle-gate`, `make fuzz-coverage` (from Go roadmap) ported.
       `oracle-gate` is a fail-fast fixture presence check; parity remains blocked by P1-03.
-- [ ] **P8-02** `cargo mutants` on `quarrel-core`, `quarrel-simd` and the sampler: no surviving mutants.
-- [x] **P8-03** Allocation gate: zero allocations in decode and Flight payload paths after warm-up.
-- [x] **P8-04** Leak gate: 16 load/search/close cycles with < 5 MB heap growth.
-- [x] **P8-05** CI matrix: stable + MSRV, linux x86_64, linux aarch64, macOS arm64, CUDA job.
+- [ ] **P8-02** *(P0 · release blocker)* `cargo mutants` on `quarrel-core`, `quarrel-simd` and the sampler: no surviving mutants.
+- [x] **P8-03** *(P0 · release blocker)* Allocation gate: zero allocations in decode and Flight payload paths after warm-up.
+- [x] **P8-04** *(P0 · release blocker)* Leak gate: 16 load/search/close cycles with < 5 MB heap growth.
+- [x] **P8-05** *(P0 · release blocker)* CI matrix: stable + MSRV, linux x86_64, linux aarch64, macOS arm64, CUDA job.
       The workflow is committed; remote execution remains advisory because local `make ci` is authoritative.
-- [x] **P8-06** Pre-commit hook enforced in CI by running `make precommit`.
+- [x] **P8-06** *(P0 · release blocker)* Pre-commit hook enforced in CI by running `make precommit`.
 
 **Acceptance:** all gates in §8.1 green for two consecutive PRs; performance numbers committed with
 the commands that produced them.
 
 ### Phase 9 — v1.0 release and later
 
-- [ ] **P9-01** Publish v1.0.0 with parity report against upstream v0.3.0.
-- [ ] **P9-02** Optional follow-ons: AMD ROCm, GPTQ/AWQ, Vulkan, multi-LoRA batch fusion,
+- [ ] **P9-01** *(P0 · release blocker)* Publish v1.0.0 with parity report against upstream v0.3.0.
+- [ ] **P9-02** *(P0 · release blocker)* Required follow-ons: AMD ROCm, GPTQ/AWQ, Vulkan, multi-LoRA batch fusion,
       persistent grouped GEMM for MoE, AMX kernels, tree-style speculative decoding, sliding-window
       attention with sinks, adaptive `nprobe` and FP16 IVF for vector search.
 
 ### Phase 10 — Ollama / feature and performance parity
 
-- [x] **P10-01** Feature parity with Ollama: `/api/generate`, `/api/chat`, `/api/tags`, `/api/show`,
+- [x] **P10-01** *(P0 · release blocker)* Feature parity with Ollama: `/api/generate`, `/api/chat`, `/api/tags`, `/api/show`,
        `/api/pull`, `/api/ps`, `/api/version`, `/api/embed`, `/api/copy`, `/api/delete` model
        management and NDJSON streaming match Ollama's documented contract; an unmodified Ollama
        client/SDK works unchanged.
-- [x] **P10-02** Performance parity: quarrel-rs decode throughput and TTFT on the public Q4_K_M
+- [x] **P10-02** *(P0 · release blocker)* Performance parity: quarrel-rs decode throughput and TTFT on the public Q4_K_M
        models are within 20 % of Ollama on the same hardware; `scripts/bench_compare.py` is the
        reproducible harness and publishes numbers in `docs/performance.md`.
        Verified on RTX 4060 Laptop GPU against Ollama 0.40.19 using identical Q4_K_M GGUF weights:
        Gemma 3 270M achieves `213.11 tok/s` / `5.48 ms` TTFT vs Ollama `137.51 tok/s` / `17.74 ms`
        (`1.55x` decode), and SmolLM2 360M achieves `140.80 tok/s` / `6.90 ms` warm (`136.71 tok/s` /
        `27.64 ms` cold) vs Ollama `118.16 tok/s` / `15.45 ms` (`114.34 tok/s` / `39.29 ms` cold).
-- [x] **P10-03** Coherence parity: greedy generation on the golden prompts matches Ollama's
+- [x] **P10-03** *(P0 · release blocker)* Coherence parity: greedy generation on the golden prompts matches Ollama's
        output within the documented tolerance; `scripts/bench_compare.py` gates CI.
        Exact normalized match (`1.0`) on `"What is the capital of France?"` for both models, mean
        greedy coherence parity `0.933` (Gemma 3 270M) and `0.966` (SmolLM2 360M) gated via
        `scripts/bench_compare.py --min-parity` with unit tests in `scripts/test_bench_compare.py`.
-- [x] **P10-04** Gemma 3 (270M) full GPU path: the `GpuForwardPass` produces bit-identical (within
+- [x] **P10-04** *(P0 · release blocker)* Gemma 3 (270M) full GPU path: the `GpuForwardPass` produces bit-identical (within
        tolerance) logits to the CPU path for Gemma 3 on real weights; covered by `real_models`
        integration tests with `QUARREL_MODEL_DIR`.
        Verified on real `gemma-3-270m-it-q4_k_m.gguf` with native CUDA `Q5_0`/`Q4_K`/`Q6_K`/`Q8_0`
@@ -455,54 +459,54 @@ the commands that produced them.
 
 ### Phase 11 — Multimodal inputs and real embedding dimensions
 
-- [x] **P11-01** Multimodal chat: `image_url` and `input_audio` content parts on
+- [x] **P11-01** *(P0 · release blocker)* Multimodal chat: `image_url` and `input_audio` content parts on
        `/v1/chat/completions` and `/api/chat`, matching OpenAI's `content: [{type: ...}]` shape.
        A vision tower (CLIP/SigLIP-style patch encoder) projects image patches into the existing
        `hidden_size` embedding space so the transformer, sampler and KV cache are unchanged;
        audio follows the same adapter-into-hidden-space pattern. Text-only requests stay
        byte-identical to the legacy contract (golden test).
-- [x] **P11-02** Dedicated embedding models producing **128, 384, 768**-dimension text embeddings
+- [x] **P11-02** *(P0 · release blocker)* Dedicated embedding models producing **128, 384, 768**-dimension text embeddings
        (extending to 1024/1536/3072), replacing the `DEFAULT_EMBEDDING_DIM = 4` logit-prefix
        stub in `quarrel-flight` with `DEFAULT_EMBEDDING_DIM = 384`. Covers the three canonical
        retrieval widths and the widths Longbow ships dimension-specific SIMD kernels for.
-- [x] **P11-03** Pooling and normalisation: mean pooling + L2 normalisation over token embeddings,
+- [x] **P11-03** *(P0 · release blocker)* Pooling and normalisation: mean pooling + L2 normalisation over token embeddings,
        a `dimensions` request field on `/v1/embeddings` that truncates/projects to the caller's
        requested width, and a deterministic embedding for the same input across runs (hash-stability
        test).
-- [x] **P11-04** Parametrised Arrow embedding schema: `FixedSizeList<Float32, D>` with `D` chosen
+- [x] **P11-04** *(P0 · release blocker)* Parametrised Arrow embedding schema: `FixedSizeList<Float32, D>` with `D` chosen
        per request instead of a compile-time constant, plus per-dimension golden IPC fixtures
        (`128`, `384`, `768`, `1024`, `1536`, `3072`) so schema drift for **every** supported width
        is asserted, not just the default.
-- [x] **P11-05** Multimodal media handling: bounded upload size, MIME sniffing, downscaling to the
+- [x] **P11-05** *(P0 · release blocker)* Multimodal media handling: bounded upload size, MIME sniffing, downscaling to the
        vision tower's native resolution, and `data:`-URL / multipart input on the HTTP plane, with
        libFuzzer coverage (`fuzz/fuzz_targets/media_decode.rs`) on the decoders.
 
 ### Phase 12 — Longbow zero-copy streaming and integration
 
-- [x] **P12-01** Arrow Flight `DoPut` export of P11 embeddings straight into
+- [x] **P12-01** *(P0 · release blocker)* Arrow Flight `DoPut` export of P11 embeddings straight into
        [Longbow](https://github.com/23skdu/longbow): `quarrel-flight::longbow` streams
        `FixedSizeList<Float32, D>` batches with zero payload copies into Longbow's **data server
        (:3000)**, while flight discovery (`ListFlights` / `GetFlightInfo` / `DoAction`) targets its
        **meta server (:3001)** — Longbow's split-port model, which keeps metadata calls off the
        heavy I/O path. Arrow schema metadata carries model id, dimension, dtype and corpus tag.
-- [x] **P12-02** Dimension contract: quarrel-rs embeds at 128/384/768 and Longbow indexes the same
+- [x] **P12-02** *(P0 · release blocker)* Dimension contract: quarrel-rs embeds at 128/384/768 and Longbow indexes the same
        widths; a rejected `DoPut` (dimension or dtype mismatch) surfaces as a typed
        `FlightError::InvalidArgument` rather than a dropped batch. `turboquant`-encoded vectors
        round-trip through Longbow's `turboquant` dtype using the existing `quarrel-simd::turboquant`
        codec (P2-06), with a committed codec-level parity fixture
        (`crates/quarrel-flight/tests/fixtures/turboquant_parity.json`).
-- [x] **P12-03** Integration test suite (the Longbow plan): `make longbow-integration`
+- [x] **P12-03** *(P0 · release blocker)* Integration test suite (the Longbow plan): `make longbow-integration`
        (`scripts/longbow_integration.py`) starts a local Longbow cluster when configured, boots
        `quarrel-server` with `QUARREL_LONGBOW_ENDPOINT`, embeds the golden prompt corpus at
        128/384/768, verifies split-port zero-copy `DoPut` + search recall@10 ≥ 0.95 against the
        in-repo brute-force baseline, and checks the allocation gate reports zero payload copies.
        Skips cleanly with exit 0 when Longbow or `QUARREL_LONGBOW_ENDPOINT` is absent so local
        `make ci` stays hermetic.
-- [x] **P12-04** Cross-repo parity harness: `scripts/longbow_parity.py` (`make longbow-parity`)
+- [x] **P12-04** *(P0 · release blocker)* Cross-repo parity harness: `scripts/longbow_parity.py` (`make longbow-parity`)
        verifies the committed TurboQuant codec parity fixture and compares brute-force rankings
        against external Longbow Go SDK search outputs within tolerance, with unit tests in
        `scripts/test_longbow_parity.py`.
-- [x] **P12-05** Round-trip throughput gate: 250k × 768 IPC round-trip and Longbow zero-copy wrap
+- [x] **P12-05** *(P0 · release blocker)* Round-trip throughput gate: 250k × 768 IPC round-trip and Longbow zero-copy wrap
        benchmarks landed in `crates/quarrel-flight/benches/arrow_roundtrip.rs` alongside the
        `crates/quarrel-flight/tests/bench_smoke.rs` 128/384/768 smoke tests and `docs/performance.md`
        documentation.
@@ -534,7 +538,7 @@ acceptance criteria, §6 testing strategy, §7 metrics contract, and `docs/gates
 
 #### Remediation steps
 
-- [x] **P13-01** Wire all 22 unemitted §7 Prometheus metrics and fix build/RSS telemetry (`GAP-02`):
+- [x] **P13-01** *(P0 · release blocker)* Wire all 22 unemitted §7 Prometheus metrics and fix build/RSS telemetry (`GAP-02`):
       emit `quarrel_inference_tokens_total`, `quarrel_inference_duration_seconds`,
       `quarrel_time_to_first_token_seconds`, `quarrel_decode_tokens_per_second`,
       `quarrel_model_load_duration_seconds`, `quarrel_model_weights_bytes`,
@@ -544,25 +548,25 @@ acceptance criteria, §6 testing strategy, §7 metrics contract, and `docs/gates
       `commit` label and real Flight `arrow_schema` hash to `quarrel_build_info`; add macOS
       `mach_task_basic_info` RSS support; extend `make metrics-check` to assert every §7 metric is
       recorded by live instrumentation, not only declared as a constant.
-- [x] **P13-02** Mount Arrow Flight in `quarrel-server` and back it with `quarrel-runtime` (`GAP-01`):
+- [x] **P13-02** *(P0 · release blocker)* Mount Arrow Flight in `quarrel-server` and back it with `quarrel-runtime` (`GAP-01`):
       add `--flight-listen` (`QUARREL_FLIGHT_LISTEN`, default `0.0.0.0:50051`) to `quarrel-server`,
       serve `QuarrelFlightService` alongside axum sharing the native GGUF/CUDA runtime pool, add
       `/quarrel/v1/kv/blocks` Flight support matching `kv_blocks_schema`, wire `--longbow-endpoint` /
       `--longbow-meta-endpoint` into live embedding export via `quarrel-flight::longbow`, and expose
       Flight port + probes in Docker/Compose/Helm.
-- [x] **P13-03** Fix `Dockerfile.cuda`, reconcile stale docs/OpenAPI, and add missing gate targets
+- [x] **P13-03** *(P0 · release blocker)* Fix `Dockerfile.cuda`, reconcile stale docs/OpenAPI, and add missing gate targets
       (`GAP-03`): build `quarrel-server --features cuda` in `Dockerfile.cuda` and verify NVRTC
       runtime availability in the CUDA image; update `openapi.rs`, `api/openapi.json`, `api.rs`,
       `docs/runtime.md`, `docs/containers.md`, `docs/architecture.md`, and `docs/gates.md` to
       reflect native GGUF + CUDA serving; add `make allocation-gate` and `make leak-gate` targets to
       `Makefile`; add `helm/quarrel/tests/` `helm unittest` golden template tests.
-- [ ] **P13-04** Wire `quarrel-engine` scheduling, grammar PDA, speculative decoding, and health
+- [ ] **P13-04** *(P0 · release blocker)* Wire `quarrel-engine` scheduling, grammar PDA, speculative decoding, and health
       auditing into live `quarrel-runtime` serving (`GAP-04`): bridge `quarrel-engine` continuous
       batching (`scheduler` + paged `kv`) onto `quarrel-runtime` so concurrent HTTP/Flight requests
       batch prefill/decode steps; apply `quarrel-engine::grammar` PDA token masks directly to real
       GGUF logits for tool calling and `response_format`; wire draft-model speculative decoding and
       `quarrel-engine::health` NaN/flat-logit checks into live serving metrics.
-- [ ] **P13-05** Expand `quarrel-runtime` model architectures, GGUF Jinja2 chat templates, CUDA
+- [ ] **P13-05** *(P0 · release blocker)* Expand `quarrel-runtime` model architectures, GGUF Jinja2 chat templates, CUDA
       quant kernels, and long-context KV (`GAP-05`): drive `Tokenizer::encode_chat` from GGUF
       `tokenizer.chat_template` via `quarrel-core::chat_template` with fallback presets; add
       executable forward passes for `qwen2`, `qwen35` (hybrid SSM + full attention), `mistral`,
@@ -570,17 +574,17 @@ acceptance criteria, §6 testing strategy, §7 metrics contract, and `docs/gates
       `BF16`; replace flat sliding-window KV buffers with ring-buffer eviction for constant VRAM at
       100k+ tokens; accelerate `quarrel-simd::turboquant` with SIMD/CUDA and wire optional KV
       compression.
-- [ ] **P13-06** Real GGUF embedding models, multimodal weight execution, and optional rerank
+- [ ] **P13-06** *(P0 · release blocker)* Real GGUF embedding models, multimodal weight execution, and optional rerank
       (`GAP-06`): route `/v1/embeddings`, `/api/embed`, and Flight `/quarrel/v1/embed` through real
       GGUF transformer hidden-state pooling + L2 normalisation + Matryoshka truncation when a GGUF
       embedding model is loaded; load real GGUF `mmproj` CLIP/SigLIP vision and audio adapter
       weights to inject continuous embeddings into `quarrel-runtime`; add optional `/v1/rerank`
       backed by `quarrel-engine::vector` or cross-encoder scoring.
-- [ ] **P13-07** Consolidate unified `quarrel-cli` and reconcile crate map (`GAP-08`): unify
+- [ ] **P13-07** *(P0 · release blocker)* Consolidate unified `quarrel-cli` and reconcile crate map (`GAP-08`): unify
       `serve`, `generate`, `tokens`, `quantize`, and `bench` under a single `quarrel` CLI binary
       (`crates/quarrel-cli`) and either extract `crates/quarrel-observability` or explicitly update
       §2.1 / §5 to match the final workspace layout.
-- [ ] **P13-08** Close remaining v1.0 quality, platform, and release gates (`GAP-07`, `GAP-09`):
+- [ ] **P13-08** *(P0 · release blocker)* Close remaining v1.0 quality, platform, and release gates (`GAP-07`, `GAP-09`):
       capture real Go oracle fixtures for `P1-03` (`make oracle-gate` green); implement
       `crates/quarrel-backend-metal` + Metal LoRA (`P6-03`, `P3-09`); drive `cargo mutants` to zero
       surviving mutants on `quarrel-core`, `quarrel-simd`, and `quarrel-engine::sampler` (`P8-02`);

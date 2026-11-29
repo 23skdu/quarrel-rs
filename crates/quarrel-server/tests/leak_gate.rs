@@ -242,6 +242,7 @@ fn cycle(runtime: &Runtime, metrics: &Metrics) {
     let models = TempModels::new();
     let config = Config {
         listen: "127.0.0.1:0".parse().expect("socket address"),
+        flight_listen: "127.0.0.1:0".parse().expect("socket address"),
         models_dir: models.path().to_path_buf(),
         log_json: false,
         api_key: None,

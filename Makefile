@@ -486,6 +486,10 @@ links:
 ci: fmt-check fuzz-fmt-check lint test test-pythonsdk security openapi-check metrics-check helm-lint container-check
 	$(COMPOSE) config --quiet
 
+## Release gate: every roadmap item is P0 and must be complete (see docs/roadmap.md §1.3)
+release-gate:
+	python3 scripts/roadmap_gate.py
+
 ## Remove build artefacts, Python virtual environments and unused Docker objects (named volumes kept)
 clean:
 	$(CARGO) clean

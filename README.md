@@ -1,7 +1,10 @@
+<img src="docs/assets/quarrel_logo.png" alt="quarrel-rs logo (shared with the upstream quarrel project)" width="720" />
+
 # quarrel-rs
 
 Apache Arrow based inference engine in Rust — a clean-room rewrite of
-[quarrel](https://github.com/23skdu/quarrel).
+[quarrel](https://github.com/23skdu/quarrel), sharing that project's logo and
+brand identity.
 
 > **Status: Phase 0 complete; Phases 1–7 landing incrementally.** The OpenAI-compatible HTTP plane,
 > embedded WebUI, Ollama shims, generated OpenAPI contract, Prometheus registry, Arrow Flight

@@ -11,5 +11,9 @@ spec:
       targetPort: http
       protocol: TCP
       name: http
+    - port: {{ .Values.service.flightPort }}
+      targetPort: flight
+      protocol: TCP
+      name: flight
   selector:
     {{- include "quarrel.selectorLabels" . | nindent 4 }}

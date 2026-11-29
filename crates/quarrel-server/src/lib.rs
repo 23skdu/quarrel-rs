@@ -8,21 +8,26 @@
 pub mod api;
 pub mod config;
 pub mod error;
+pub mod flight;
 pub mod metrics;
 pub mod openapi;
 pub mod telemetry;
+
+use std::sync::Arc;
 
 use clap::Parser;
 use config::Config;
 use tracing::info;
 use utoipa::OpenApi;
 
-/// Initialise logging, metrics, routing and the HTTP server, then run until SIGINT.
+/// Initialise logging, metrics, routing, HTTP server and Arrow Flight gRPC server, then run
+/// until SIGINT or SIGTERM.
 ///
 /// # Errors
 ///
-/// Returns an error if tracing, the metrics recorder, the TCP listener or the HTTP server cannot
-/// be initialised. All are fatal for the process and are reported by `main`.
+/// Returns an error if tracing, the metrics recorder, either TCP listener, the HTTP server, or
+/// the Arrow Flight server cannot be initialised. All are fatal for the process and are reported
+/// by `main`.
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::parse();
 
@@ -38,13 +43,44 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let metrics = metrics::Metrics::install()?;
     let upkeep = api::spawn_upkeep(metrics.clone());
     let state = api::AppState::new(config.clone(), metrics);
-    let listener = tokio::net::TcpListener::bind(config.listen).await?;
+    let flight_service = flight::build_flight_service(Arc::clone(&state.service));
+
+    let http_listener = tokio::net::TcpListener::bind(config.listen).await?;
+    let flight_listener = tokio::net::TcpListener::bind(config.flight_listen).await?;
     let router = api::build_router(state);
 
-    info!(address = %config.listen, "quarrel control plane listening");
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    let (shutdown_tx, mut http_shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut flight_shutdown_rx = shutdown_tx.subscribe();
+    let signal_task = tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    });
+
+    info!(
+        http_address = %config.listen,
+        flight_address = %config.flight_listen,
+        "quarrel control plane and Arrow Flight server listening"
+    );
+
+    let http_fut = async {
+        axum::serve(http_listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = http_shutdown_rx.changed().await;
+            })
+            .await
+            .map_err(Box::<dyn std::error::Error>::from)
+    };
+
+    let flight_fut = async {
+        flight::serve_flight(flight_listener, flight_service, async move {
+            let _ = flight_shutdown_rx.changed().await;
+        })
+        .await
+        .map_err(Box::<dyn std::error::Error>::from)
+    };
+
+    tokio::try_join!(http_fut, flight_fut)?;
+    signal_task.abort();
     upkeep.abort();
     telemetry.shutdown()?;
     info!("shutdown complete");

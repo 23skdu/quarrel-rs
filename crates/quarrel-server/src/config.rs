@@ -15,6 +15,10 @@ pub struct Config {
     #[arg(long, env = "QUARREL_LISTEN", default_value = "0.0.0.0:8080")]
     pub listen: SocketAddr,
 
+    /// Address for the Arrow Flight gRPC vector plane (`/quarrel/v1/generate`, `/embed`, `/kv/blocks`).
+    #[arg(long, env = "QUARREL_FLIGHT_LISTEN", default_value = "0.0.0.0:50051")]
+    pub flight_listen: SocketAddr,
+
     /// Directory scanned for GGUF models by the model resolver (Phase 1).
     #[arg(long, env = "QUARREL_MODELS_DIR", default_value = "./models")]
     pub models_dir: PathBuf,
@@ -63,6 +67,7 @@ mod tests {
     fn defaults_are_stable() {
         let config = Config::parse_from(["quarrel"]);
         assert_eq!(config.listen.to_string(), "0.0.0.0:8080");
+        assert_eq!(config.flight_listen.to_string(), "0.0.0.0:50051");
         assert_eq!(config.models_dir, std::path::PathBuf::from("./models"));
         assert!(!config.log_json);
         assert!(config.api_key.is_none());
@@ -80,6 +85,8 @@ mod tests {
             "quarrel",
             "--listen",
             "127.0.0.1:9090",
+            "--flight-listen",
+            "127.0.0.1:50052",
             "--models-dir",
             "/models",
             "--log-json",
@@ -92,6 +99,7 @@ mod tests {
             "18",
         ]);
         assert_eq!(config.listen.to_string(), "127.0.0.1:9090");
+        assert_eq!(config.flight_listen.to_string(), "127.0.0.1:50052");
         assert_eq!(config.models_dir, std::path::PathBuf::from("/models"));
         assert!(config.log_json);
         assert_eq!(

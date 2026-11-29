@@ -1056,28 +1056,52 @@ pub fn decode_kv_block(batch: &RecordBatch) -> Result<KvBlock, FlightError> {
     let block_id = quarrel_core::BlockId::new(scalar_u32(batch, "block_id", 0)?);
     let layer_id = scalar_u16(batch, "layer_id", 0)?;
 
-    let dtype_field = DataType::Dictionary(Box::new(DataType::UInt8), Box::new(DataType::Utf8));
-    let dtype_array = typed_column::<DictionaryArray<UInt8Type>>(batch, "dtype", &dtype_field)?;
-    if dtype_array.is_null(0) {
-        return Err(FlightError::InvalidArgument("null dtype".into()));
-    }
-    let keys = dtype_array
-        .keys()
+    let dtype_col = batch
+        .schema()
+        .column_with_name("dtype")
+        .map(|(i, _)| i)
+        .ok_or(FlightError::MissingField("dtype"))?;
+    let dtype_array = batch.column(dtype_col);
+    let dtype_str = if let Some(arr) = dtype_array.as_any().downcast_ref::<StringArray>() {
+        if arr.is_null(0) {
+            return Err(FlightError::InvalidArgument("null dtype".into()));
+        }
+        arr.value(0).to_owned()
+    } else if let Some(arr) = dtype_array
         .as_any()
-        .downcast_ref::<UInt8Array>()
-        .ok_or(FlightError::MissingField("dtype.key"))?;
-    let values = dtype_array
-        .values()
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .ok_or(FlightError::MissingField("dtype.value"))?;
-    let key = keys.value(0) as usize;
-    if key >= values.len() {
-        return Err(FlightError::InvalidArgument(
-            "dtype dictionary key out of range".into(),
-        ));
-    }
-    let dtype = parse_kv_dtype(values.value(key))?;
+        .downcast_ref::<DictionaryArray<UInt8Type>>()
+    {
+        if arr.is_null(0) {
+            return Err(FlightError::InvalidArgument("null dtype".into()));
+        }
+        let keys = arr
+            .keys()
+            .as_any()
+            .downcast_ref::<UInt8Array>()
+            .ok_or(FlightError::MissingField("dtype.key"))?;
+        let values = arr
+            .values()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or(FlightError::MissingField("dtype.value"))?;
+        let key = keys.value(0) as usize;
+        if key >= values.len() {
+            return Err(FlightError::InvalidArgument(
+                "dtype dictionary key out of range".into(),
+            ));
+        }
+        values.value(key).to_owned()
+    } else {
+        return Err(FlightError::SchemaMismatch {
+            expected: schema_hash(&Schema::new(vec![Field::new(
+                "dtype",
+                DataType::Dictionary(Box::new(DataType::UInt8), Box::new(DataType::Utf8)),
+                false,
+            )])),
+            actual: format!("{:?}", dtype_array.data_type()),
+        });
+    };
+    let dtype = parse_kv_dtype(&dtype_str)?;
     let bytes = kv_block_payload(batch)?;
 
     Ok(KvBlock::new(

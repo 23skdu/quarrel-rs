@@ -41,8 +41,10 @@ pub struct AppState {
     pub config: Arc<Config>,
     /// Prometheus recorder handle.
     pub metrics: Metrics,
-    /// Model discovery and deterministic reference inference.
+    /// Model discovery and native/reference inference.
     pub service: Arc<InferenceService>,
+    /// Optional Longbow split-port configuration for automatic embedding export (`P13-02`).
+    pub longbow: Option<quarrel_flight::LongbowConfig>,
     /// Bounded per-key request limiter shared by all `/v1/*` handlers.
     pub limiter: Arc<RateLimiter>,
 }
@@ -55,6 +57,7 @@ impl AppState {
             use_cuda: config.cuda,
             gpu_layers: config.gpu_layers,
         };
+        let longbow = crate::flight::longbow_config_from_server(&config);
         let service = Arc::new(
             InferenceService::new(config.models_dir.clone()).with_native_config(native_config),
         );
@@ -63,6 +66,7 @@ impl AppState {
             config: Arc::new(config),
             metrics,
             service,
+            longbow,
             limiter,
         }
     }
@@ -453,7 +457,21 @@ async fn embeddings(
     payload: Result<Json<EmbeddingRequest>, JsonRejection>,
 ) -> Result<Json<EmbeddingList>, ApiError> {
     let Json(request) = payload.map_err(rejection_error)?;
-    Ok(Json(state.service.embedding(&request)?))
+    let list = state.service.embedding(&request)?;
+    if let Some(longbow) = state.longbow.clone() {
+        let vectors: Vec<Vec<f32>> = list
+            .data
+            .iter()
+            .filter_map(|item| match &item.embedding {
+                quarrel_api::EmbeddingPayload::Float(vals) => Some(vals.clone()),
+                quarrel_api::EmbeddingPayload::Base64(_) => None,
+            })
+            .collect();
+        if !vectors.is_empty() {
+            crate::flight::spawn_longbow_export(longbow, list.model.clone(), vectors);
+        }
+    }
+    Ok(Json(list))
 }
 
 /// Ollama-compatible text generation, backed by the same reference backend as `/v1/*`.
@@ -649,7 +667,17 @@ async fn ollama_embed(
     payload: Result<Json<OllamaEmbedRequest>, JsonRejection>,
 ) -> Result<Json<OllamaEmbedResponse>, ApiError> {
     let Json(request) = payload.map_err(rejection_error)?;
-    Ok(Json(state.service.ollama_embed(&request)?))
+    let response = state.service.ollama_embed(&request)?;
+    if let Some(longbow) = state.longbow.clone()
+        && !response.embeddings.is_empty()
+    {
+        crate::flight::spawn_longbow_export(
+            longbow,
+            response.model.clone(),
+            response.embeddings.clone(),
+        );
+    }
+    Ok(Json(response))
 }
 
 /// Ollama-compatible model copy (`POST /api/copy`, P10-01).

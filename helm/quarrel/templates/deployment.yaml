@@ -55,6 +55,7 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - "--listen=0.0.0.0:{{ .Values.service.port }}"
+            - "--flight-listen=0.0.0.0:{{ .Values.service.flightPort }}"
             - "--models-dir={{ .Values.persistence.mountPath }}"
           envFrom:
             - configMapRef:
@@ -66,6 +67,9 @@ spec:
           ports:
             - name: http
               containerPort: {{ .Values.service.port }}
+              protocol: TCP
+            - name: flight
+              containerPort: {{ .Values.service.flightPort }}
               protocol: TCP
           {{- if .Values.livenessProbe.enabled }}
           livenessProbe:
