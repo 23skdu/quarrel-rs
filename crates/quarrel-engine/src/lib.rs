@@ -42,6 +42,7 @@ pub mod kv;
 pub mod sampler;
 pub mod scheduler;
 pub mod speculative;
+pub mod vector;
 
 /// Converts a numeric field into `usize` without assuming a particular
 /// integer width in `quarrel-core`.

@@ -520,26 +520,28 @@ impl InferenceService {
         }
         let query_ids = encode_prompt(&request.query)?;
         let query_emb = TextEmbedder::embed_tokens(&query_ids, DEFAULT_RETRIEVAL_DIM)?;
-        let mut scored: Vec<(usize, f32)> = request
-            .documents
-            .iter()
-            .enumerate()
-            .map(|(idx, doc)| {
-                let ids = encode_prompt(doc).unwrap_or_default();
-                let emb = TextEmbedder::embed_tokens(&ids, DEFAULT_RETRIEVAL_DIM)
-                    .unwrap_or_else(|_| vec![0.0; DEFAULT_RETRIEVAL_DIM]);
-                let score = cosine_similarity(&query_emb, &emb);
-                (idx, score)
-            })
-            .collect();
-        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        let top_n = request.top_n.unwrap_or(scored.len() as u32) as usize;
-        let results = scored
+        let mut store = quarrel_engine::vector::VectorStore::new(
+            DEFAULT_RETRIEVAL_DIM,
+            quarrel_engine::vector::DistanceMetric::Cosine,
+        )
+        .map_err(|error| ApiError::Engine(error.to_string()))?;
+        for (idx, doc) in request.documents.iter().enumerate() {
+            let ids = encode_prompt(doc).unwrap_or_default();
+            let emb = TextEmbedder::embed_tokens(&ids, DEFAULT_RETRIEVAL_DIM)
+                .unwrap_or_else(|_| vec![0.0; DEFAULT_RETRIEVAL_DIM]);
+            store
+                .insert(idx as u64, emb)
+                .map_err(|error| ApiError::Engine(error.to_string()))?;
+        }
+        let top_n = request.top_n.unwrap_or(request.documents.len() as u32) as usize;
+        let hits = store
+            .search(&query_emb, top_n)
+            .map_err(|error| ApiError::Engine(error.to_string()))?;
+        let results = hits
             .into_iter()
-            .take(top_n)
-            .map(|(index, relevance_score)| RerankResult {
-                index: index as u32,
-                relevance_score,
+            .map(|hit| RerankResult {
+                index: hit.id as u32,
+                relevance_score: hit.score,
             })
             .collect();
         Ok(RerankResponse {
@@ -1721,28 +1723,6 @@ fn encode_prompt(prompt: &str) -> Result<Vec<i32>, ApiError> {
         ));
     }
     Ok(ids)
-}
-
-fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
-    if a.len() != b.len() || a.is_empty() {
-        return 0.0;
-    }
-    let mut dot = 0.0_f64;
-    let mut na = 0.0_f64;
-    let mut nb = 0.0_f64;
-    for (x, y) in a.iter().zip(b) {
-        let x = f64::from(*x);
-        let y = f64::from(*y);
-        dot += x * y;
-        na += x * x;
-        nb += y * y;
-    }
-    let denom = (na.sqrt() * nb.sqrt()) as f32;
-    if denom == 0.0 {
-        0.0
-    } else {
-        (dot as f32) / denom
-    }
 }
 
 fn native_options(
