@@ -24,12 +24,6 @@ impl AsF64 for f32 {
     }
 }
 
-impl AsF64 for f64 {
-    fn to_f64(self) -> f64 {
-        self
-    }
-}
-
 /// A deterministic sampler.
 ///
 /// The RNG is seeded with [`Sampler::new`] and advanced once per weighted draw,

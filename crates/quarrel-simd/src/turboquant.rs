@@ -397,6 +397,23 @@ mod tests {
     }
 
     #[test]
+    fn polar_quant_intermediate_length_rotation_is_not_a_matrix() {
+        // A rotation shorter than n*n must take the no-matrix path even when its
+        // length reaches n+n, killing the n*n -> n+n threshold mutation.
+        let n = 4;
+        let input = vec![1.0f32, 2.0, -3.0, 4.0];
+        let rot = vec![0.0f32; 2 * n]; // between n+n and n*n? 8 < 16, take no-matrix
+        let (q, scale, residual) = polar_quant(&input, &rot, n, 4).unwrap();
+        assert_eq!(q.len(), n);
+        assert!(scale.is_finite() && scale > 0.0);
+        // no-matrix path: residual == rotated - q*scale (identity rotation)
+        for i in 0..n {
+            let reconstructed = f32::from(q[i]) * scale + residual[i];
+            assert!((reconstructed - input[i]).abs() < 1e-5 * (1.0 + input[i].abs()));
+        }
+    }
+
+    #[test]
     fn qjl_transform_basic() {
         let cols = 8;
         let rows = 4;
