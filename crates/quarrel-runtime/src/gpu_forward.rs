@@ -23,7 +23,9 @@ use std::collections::HashMap;
 enum GpuWeight {
     F32(CudaSlice<f32>),
     F16(CudaSlice<u16>),
+    BF16(CudaSlice<u16>),
     Q4K(CudaSlice<u8>),
+    Q5K(CudaSlice<u8>),
     Q5_0(CudaSlice<u8>),
     Q8_0(CudaSlice<u8>),
     Q4_0(CudaSlice<u8>),
@@ -42,7 +44,9 @@ impl GpuWeight {
         match self {
             Self::F32(w) => cuda.matvec_f32_dev_into(w, x, out, rows, cols),
             Self::F16(w) => cuda.matvec_f16_dev_into(w, x, out, rows, cols),
+            Self::BF16(w) => cuda.matvec_bf16_dev_into(w, x, out, rows, cols),
             Self::Q4K(w) => cuda.matvec_q4_k_dev_into(w, x, out, rows, cols),
+            Self::Q5K(w) => cuda.matvec_q5_k_dev_into(w, x, out, rows, cols),
             Self::Q5_0(w) => cuda.matvec_q5_0_dev_into(w, x, out, rows, cols),
             Self::Q8_0(w) => cuda.matvec_q8_0_dev_into(w, x, out, rows, cols),
             Self::Q4_0(w) => cuda.matvec_q4_0_dev_into(w, x, out, rows, cols),
@@ -62,7 +66,9 @@ impl GpuWeight {
         match self {
             Self::F32(w) => cuda.matmul_f32_dev_into(w, x, out, batch, rows, cols),
             Self::F16(w) => cuda.matmul_f16_dev_into(w, x, out, batch, rows, cols),
+            Self::BF16(w) => cuda.matmul_bf16_dev_into(w, x, out, batch, rows, cols),
             Self::Q4K(w) => cuda.matmul_q4_k_dev_into(w, x, out, batch, rows, cols),
+            Self::Q5K(w) => cuda.matmul_q5_k_dev_into(w, x, out, batch, rows, cols),
             Self::Q5_0(w) => cuda.matmul_q5_0_dev_into(w, x, out, batch, rows, cols),
             Self::Q8_0(w) => cuda.matmul_q8_0_dev_into(w, x, out, batch, rows, cols),
             Self::Q4_0(w) => cuda.matmul_q4_0_dev_into(w, x, out, batch, rows, cols),
@@ -1333,6 +1339,19 @@ fn upload_projection(
         DType::Q4_K => Ok(GpuWeight::Q4K(
             cuda.upload_u8(tensor.as_bytes()).map_err(map_cuda)?,
         )),
+        DType::Q5_K => Ok(GpuWeight::Q5K(
+            cuda.upload_u8(tensor.as_bytes()).map_err(map_cuda)?,
+        )),
+        DType::BF16 => {
+            let halfs: Vec<u16> = tensor
+                .as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| u16::from_le_bytes(*b))
+                .collect();
+            Ok(GpuWeight::BF16(cuda.upload_f16(&halfs).map_err(map_cuda)?))
+        }
         DType::Q5_0 => Ok(GpuWeight::Q5_0(
             cuda.upload_u8(tensor.as_bytes()).map_err(map_cuda)?,
         )),
@@ -1658,6 +1677,7 @@ mod tests {
         for (arch, dtype, untied) in [
             (Architecture::Llama, DType::F32, false),
             (Architecture::Llama, DType::Q8_0, true),
+            (Architecture::Qwen35, DType::F32, true),
             (Architecture::Gemma3, DType::F32, false),
             (Architecture::Gemma3, DType::Q8_0, false),
         ] {

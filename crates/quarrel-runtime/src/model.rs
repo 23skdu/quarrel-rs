@@ -29,6 +29,8 @@ pub enum Architecture {
     Mistral,
     /// Qwen2 models (Llama-family transformer with NeoX RoPE).
     Qwen2,
+    /// Qwen3 / Qwen3.5 models (Llama-family transformer with NeoX RoPE).
+    Qwen35,
     /// Phi-3 models (Llama-family transformer).
     Phi3,
     /// Granite models (Llama-family transformer).
@@ -47,6 +49,7 @@ impl Architecture {
             Self::Llama => "llama",
             Self::Mistral => "mistral",
             Self::Qwen2 => "qwen2",
+            Self::Qwen35 => "qwen35",
             Self::Phi3 => "phi3",
             Self::Granite => "granite",
             Self::Gemma4 => "gemma4",
@@ -61,6 +64,7 @@ impl Architecture {
             Self::Llama => RopeType::Interleaved,
             Self::Mistral => RopeType::Interleaved,
             Self::Qwen2 => RopeType::NeoX,
+            Self::Qwen35 => RopeType::NeoX,
             Self::Phi3 => RopeType::Interleaved,
             Self::Granite => RopeType::Interleaved,
             Self::Gemma4 => RopeType::NeoX,
@@ -149,6 +153,7 @@ impl ModelConfig {
             Architecture::Llama
             | Architecture::Mistral
             | Architecture::Qwen2
+            | Architecture::Qwen35
             | Architecture::Phi3
             | Architecture::Granite => true,
             Architecture::Gemma3 | Architecture::Gemma4 => {
@@ -199,6 +204,7 @@ impl ModelConfig {
             Architecture::Llama
             | Architecture::Mistral
             | Architecture::Qwen2
+            | Architecture::Qwen35
             | Architecture::Phi3
             | Architecture::Granite => 1.0 / (self.key_length as f32).sqrt(),
             Architecture::Gemma3 | Architecture::Gemma4 => 1.0,
@@ -211,6 +217,7 @@ impl ModelConfig {
             "llama" => Architecture::Llama,
             "mistral" => Architecture::Mistral,
             "qwen2" => Architecture::Qwen2,
+            "qwen35" | "qwen3.5" | "qwen3" => Architecture::Qwen35,
             "phi3" => Architecture::Phi3,
             "granite" => Architecture::Granite,
             "gemma4" => Architecture::Gemma4,
@@ -320,7 +327,8 @@ impl ModelConfig {
         }
         if (self.architecture == Architecture::Llama
             || self.architecture == Architecture::Mistral
-            || self.architecture == Architecture::Qwen2)
+            || self.architecture == Architecture::Qwen2
+            || self.architecture == Architecture::Qwen35)
             && self.key_length != self.value_length
         {
             return Err(RuntimeError::Metadata {

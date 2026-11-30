@@ -832,7 +832,6 @@ extern "C" __global__ void matvec_q4k_w(const unsigned char* __restrict__ w, con
 extern "C" __global__ void matvec_q5k_w(const unsigned char* __restrict__ w, const float* __restrict__ x, float* __restrict__ out, int rows, int cols) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= rows) return;
-    long long row_off = (long long)i * (long long)cols;
     int blocks_per_row = (cols + 255) / 256;
     float acc = 0.0f;
     for (int b = 0; b < blocks_per_row; b++) {
@@ -869,7 +868,7 @@ extern "C" __global__ void matvec_q5k_w(const unsigned char* __restrict__ w, con
             float dl = d * (float)sc;
             float ml = dmin * (float)m;
             float wval = dl * (float)q - ml;
-            acc += wval * x[row_off + col];
+            acc += wval * x[col];
         }
     }
     out[i] = acc;
@@ -2388,6 +2387,151 @@ extern "C" __global__ void mm_f16_w(const unsigned short* __restrict__ w, const 
             )
         })?;
         let cfg = warp4_launch_cfg(rows);
+        let mut launch = self.stream.launch_builder(&f);
+        launch.arg(w);
+        launch.arg(x);
+        launch.arg(out);
+        let b = batch as i32;
+        let r = rows as i32;
+        let c = cols as i32;
+        launch.arg(&b);
+        launch.arg(&r);
+        launch.arg(&c);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        Ok(())
+    }
+
+    /// Batched BF16 matmul for prefill (`1 <= batch <= MAX_PREFILL_BATCH`).
+    pub fn matmul_bf16_dev_into(
+        &self,
+        w: &CudaSlice<u16>,
+        x: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        batch: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), CudaError> {
+        let total = checked_matvec_elems(rows, cols)?;
+        validate_batch_io("matmul_bf16", batch, rows, cols, x.len(), out.len())?;
+        if w.len() != total {
+            return Err(CudaError::InvalidInput(format!(
+                "matmul_bf16 weight length {} != {total}",
+                w.len()
+            )));
+        }
+        let f = self.load_fn_cached("mm_bf16_w", "mm_bf16_w", || {
+            r#"
+extern "C" __global__ void mm_bf16_w(const unsigned short* __restrict__ w, const float* __restrict__ x, float* __restrict__ out, int batch, int rows, int cols) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int i = blockIdx.x * 4 + warp_id;
+    if (i >= rows) return;
+    float acc[16];
+    #pragma unroll
+    for (int t = 0; t < 16; t++) acc[t] = 0.0f;
+    long long base = (long long)i * (long long)cols;
+    for (int j = lane; j < cols; j += 32) {
+        float wv = __uint_as_float((unsigned int)w[base + j] << 16);
+        for (int t = 0; t < batch; t++) {
+            acc[t] += wv * x[t * cols + j];
+        }
+    }
+    for (int t = 0; t < batch; t++) {
+        float a = acc[t];
+        for (int off = 16; off > 0; off >>= 1) {
+            a += __shfl_down_sync(0xffffffffu, a, off);
+        }
+        if (lane == 0) out[t * rows + i] = a;
+    }
+}
+"#
+            .to_owned()
+        })?;
+        let cfg = warp4_launch_cfg(rows);
+        let mut launch = self.stream.launch_builder(&f);
+        launch.arg(w);
+        launch.arg(x);
+        launch.arg(out);
+        let b = batch as i32;
+        let r = rows as i32;
+        let c = cols as i32;
+        launch.arg(&b);
+        launch.arg(&r);
+        launch.arg(&c);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        Ok(())
+    }
+
+    /// Batched Q5_K matmul for prefill (`1 <= batch <= MAX_PREFILL_BATCH`).
+    pub fn matmul_q5_k_dev_into(
+        &self,
+        w: &CudaSlice<u8>,
+        x: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        batch: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), CudaError> {
+        validate_quant_weight("matmul_q5_k", w.len(), rows, cols, 256, 176)?;
+        validate_batch_io("matmul_q5_k", batch, rows, cols, x.len(), out.len())?;
+        let f = self.load_fn_cached("mm_q5k_w", "mm_q5k_w", || {
+            format!(
+                "{F16_TO_F32_DEVICE_FN}\n{}",
+                r#"
+extern "C" __global__ void mm_q5k_w(const unsigned char* __restrict__ w, const float* __restrict__ x, float* __restrict__ out, int batch, int rows, int cols) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows) return;
+    int blocks_per_row = (cols + 255) / 256;
+    float acc[16];
+    #pragma unroll
+    for (int t = 0; t < 16; t++) acc[t] = 0.0f;
+    for (int b = 0; b < blocks_per_row; b++) {
+        const unsigned char* block = w + ((long long)i * blocks_per_row + b) * 176;
+        unsigned short dh = (unsigned short)block[0] | ((unsigned short)block[1] << 8);
+        unsigned short dmh = (unsigned short)block[2] | ((unsigned short)block[3] << 8);
+        float d = f16_to_f32(dh);
+        float dmin = f16_to_f32(dmh);
+        const unsigned char* packed = block + 4;
+        const unsigned char* qh = block + 16;
+        const unsigned char* qs = block + 48;
+        int base = b * 256;
+        for (int n = 0; n < 256; n++) {
+            int col = base + n;
+            if (col >= cols) break;
+            int half = n / 64;
+            int l = n % 32;
+            unsigned char bit = (unsigned char)(1u << (2 * half + (n % 64) / 32));
+            unsigned char high = (qh[l] & bit) != 0 ? 16 : 0;
+            unsigned char byte = qs[32 * half + l];
+            unsigned char q = ((n % 64) < 32) ? (byte & 0x0f) : (byte >> 4);
+            q += high;
+            int j = n / 32;
+            unsigned char sc, m;
+            if (j < 4) {
+                sc = packed[j] & 0x3f;
+                m = packed[j + 4] & 0x3f;
+            } else {
+                sc = (packed[j + 4] & 0x0f) | ((packed[j - 4] >> 6) << 4);
+                m = (packed[j + 4] >> 4) | ((packed[j] >> 6) << 4);
+            }
+            float wval = (d * (float)sc) * (float)q - (dmin * (float)m);
+            for (int t = 0; t < batch; t++) {
+                acc[t] += wval * x[t * cols + col];
+            }
+        }
+    }
+    for (int t = 0; t < batch; t++) {
+        out[t * rows + i] = acc[t];
+    }
+}
+"#
+            )
+        })?;
+        let cfg = cudarc::driver::LaunchConfig {
+            grid_dim: ((rows as u32).div_ceil(256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
         let mut launch = self.stream.launch_builder(&f);
         launch.arg(w);
         launch.arg(x);
@@ -5082,6 +5226,72 @@ mod tests {
                 assert!(
                     (a - b).abs() < 1e-5,
                     "ring attn pos={pos} mismatch flat={a} ring={b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bf16_and_q5k_matmul_match_matvec() {
+        let Ok(handle) = CudaDeviceHandle::new() else {
+            eprintln!("skipping CUDA bf16/q5k test: no CUDA device");
+            return;
+        };
+        let rows = 8usize;
+        let cols = 256usize;
+        let batch = 3usize;
+        let x: Vec<f32> = (0..batch * cols)
+            .map(|i| ((i % 13) as f32 - 6.0) * 0.1)
+            .collect();
+        let d_x = handle.upload_f32(&x).unwrap();
+
+        // BF16 weights: test both matvec and batched matmul
+        let bf16_w: Vec<u16> = (0..rows * cols)
+            .map(|i| {
+                let v = ((i % 11) as f32 - 5.0) * 0.25;
+                (v.to_bits() >> 16) as u16
+            })
+            .collect();
+        let d_bf16 = handle.upload_f16(&bf16_w).unwrap();
+        let mut d_out_batch = handle.alloc_f32(batch * rows).unwrap();
+        handle
+            .matmul_bf16_dev_into(&d_bf16, &d_x, &mut d_out_batch, batch, rows, cols)
+            .unwrap();
+        let mm_bf16 = handle.download_f32(&d_out_batch).unwrap();
+        for t in 0..batch {
+            let d_xt = handle.upload_f32(&x[t * cols..(t + 1) * cols]).unwrap();
+            let mut d_yt = handle.alloc_f32(rows).unwrap();
+            handle
+                .matvec_bf16_dev_into(&d_bf16, &d_xt, &mut d_yt, rows, cols)
+                .unwrap();
+            let mv_t = handle.download_f32(&d_yt).unwrap();
+            for r in 0..rows {
+                assert!(
+                    (mm_bf16[t * rows + r] - mv_t[r]).abs() < 1e-4,
+                    "bf16 mismatch t={t} r={r}"
+                );
+            }
+        }
+
+        // Q5_K weights: 176 bytes per 256 values
+        let q5k_w: Vec<u8> = (0..rows * 176).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+        let d_q5k = handle.upload_u8(&q5k_w).unwrap();
+        let mut d_out_q5k = handle.alloc_f32(batch * rows).unwrap();
+        handle
+            .matmul_q5_k_dev_into(&d_q5k, &d_x, &mut d_out_q5k, batch, rows, cols)
+            .unwrap();
+        let mm_q5k = handle.download_f32(&d_out_q5k).unwrap();
+        for t in 0..batch {
+            let d_xt = handle.upload_f32(&x[t * cols..(t + 1) * cols]).unwrap();
+            let mut d_yt = handle.alloc_f32(rows).unwrap();
+            handle
+                .matvec_q5_k_dev_into(&d_q5k, &d_xt, &mut d_yt, rows, cols)
+                .unwrap();
+            let mv_t = handle.download_f32(&d_yt).unwrap();
+            for r in 0..rows {
+                assert!(
+                    (mm_q5k[t * rows + r] - mv_t[r]).abs() < 1e-4,
+                    "q5k mismatch t={t} r={r}"
                 );
             }
         }
