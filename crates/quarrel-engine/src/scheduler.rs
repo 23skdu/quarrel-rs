@@ -732,4 +732,16 @@ mod tests {
             StepOutcome::Completed { tokens, .. } if tokens.is_empty()
         ));
     }
+
+    #[cfg(loom)]
+    #[test]
+    fn loom_scheduler_single_thread_smoke() {
+        loom::model(|| {
+            let request = request("loom", &[1, 2], 2);
+            let mut scheduler =
+                SequenceScheduler::new(SchedulerConfig::new(2, 1, 4, 8)).expect("scheduler");
+            scheduler.submit(request).expect("submit");
+            let _ = scheduler.step(&ReferenceBackend::new());
+        });
+    }
 }

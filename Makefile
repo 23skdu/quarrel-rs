@@ -500,6 +500,10 @@ ci: fmt-check fuzz-fmt-check lint test test-pythonsdk security openapi-check met
 release-gate:
 	python3 scripts/roadmap_gate.py
 
+## Loom permutation tests for the scheduler (opt-in, requires RUSTFLAGS='--cfg loom')
+loom:
+	RUSTFLAGS="--cfg loom" $(CARGO) test -p quarrel-engine --lib loom
+
 ## Remove build artefacts, Python virtual environments and unused Docker objects (named volumes kept)
 clean:
 	$(CARGO) clean

@@ -21,7 +21,11 @@ tracing.workspace = true
 [dev-dependencies]
 criterion.workspace = true
 insta.workspace = true
+loom = "0.7"
 proptest.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "allow", check-cfg = ['cfg(loom)'] }
 
 [[bench]]
 name = "sampler"
