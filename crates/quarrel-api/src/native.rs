@@ -17,6 +17,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock, mpsc},
 };
 
+use quarrel_engine::grammar::{Grammar, TokenAlphabet};
 use quarrel_runtime::{
     ChatMessage as RuntimeChatMessage, GenerationOptions, InferenceSession, Model, Tokenizer,
     generate_stream,
@@ -104,6 +105,15 @@ struct ModelWorker {
     vram_bytes: u64,
 }
 
+/// Completed grammar-constrained generation from a native GGUF model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NativeGrammarGeneration {
+    pub text: String,
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+    pub accepting: bool,
+}
+
 enum WorkerJob {
     Complete {
         input: NativeInput,
@@ -116,6 +126,12 @@ enum WorkerJob {
         options: GenerationOptions,
         stops: Vec<String>,
         events: tokio_mpsc::Sender<NativeStreamItem>,
+    },
+    Grammar {
+        input: NativeInput,
+        grammar: Grammar,
+        options: GenerationOptions,
+        reply: mpsc::SyncSender<Result<NativeGrammarGeneration, ApiError>>,
     },
 }
 
@@ -189,6 +205,36 @@ impl NativeRuntimePool {
             })
             .map_err(|_| ApiError::Engine("native inference worker stopped".to_owned()))?;
         Ok(Some(events_rx))
+    }
+
+    /// Runs a grammar-constrained generation if `path` is a real GGUF supported by `quarrel-runtime`.
+    ///
+    /// Returns `Ok(None)` when `path` is a tiny contract-test stub or unsupported GGUF so the
+    /// caller can fall back to `ReferenceBackend`.
+    pub fn generate_with_grammar(
+        &self,
+        path: &Path,
+        input: NativeInput,
+        grammar: Grammar,
+        options: GenerationOptions,
+    ) -> Result<Option<NativeGrammarGeneration>, ApiError> {
+        let Some(worker) = self.worker_for(path) else {
+            return Ok(None);
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        worker
+            .tx
+            .send(WorkerJob::Grammar {
+                input,
+                grammar,
+                options,
+                reply: reply_tx,
+            })
+            .map_err(|_| ApiError::Engine("native inference worker stopped".to_owned()))?;
+        let generation = reply_rx
+            .recv()
+            .map_err(|_| ApiError::Engine("native inference worker disconnected".to_owned()))??;
+        Ok(Some(generation))
     }
 
     /// Reports approximate VRAM bytes held for a loaded model (`0` if unloaded or CPU-only).
@@ -279,6 +325,7 @@ fn spawn_worker(path: &Path, config: NativeRuntimeConfig) -> Option<ModelWorker>
             )
             .set(kv_capacity as f64);
             let _ = ready_tx.send(vram_bytes);
+            let mut grammar_alphabet: Option<TokenAlphabet> = None;
             while let Ok(job) = rx.recv() {
                 match job {
                     WorkerJob::Complete {
@@ -312,6 +359,23 @@ fn spawn_worker(path: &Path, config: NativeRuntimeConfig) -> Option<ModelWorker>
                             &stops,
                             &events,
                         );
+                    }
+                    WorkerJob::Grammar {
+                        input,
+                        grammar,
+                        options,
+                        reply,
+                    } => {
+                        let result = run_grammar(
+                            &mut session,
+                            &tokenizer,
+                            &mut grammar_alphabet,
+                            &model_name,
+                            &input,
+                            &grammar,
+                            &options,
+                        );
+                        let _ = reply.send(result);
                     }
                 }
             }
@@ -512,6 +576,64 @@ fn run_complete(
         prompt_tokens,
         completion_tokens: generated_ids.len() as u32,
         finish_reason,
+    })
+}
+
+fn tokenizer_alphabet(tokenizer: &Tokenizer) -> TokenAlphabet {
+    let entries = (0..tokenizer.len()).filter_map(|id| {
+        let tid = i32::try_from(id).ok()?;
+        let text = tokenizer.decode(&[id as u32]);
+        if text.is_empty() || text.contains('\u{FFFD}') {
+            None
+        } else {
+            Some((tid, Some(text)))
+        }
+    });
+    TokenAlphabet::from_entries(entries)
+}
+
+fn run_grammar(
+    session: &mut ActiveSession<'_>,
+    tokenizer: &Tokenizer,
+    alphabet: &mut Option<TokenAlphabet>,
+    model_name: &str,
+    input: &NativeInput,
+    grammar: &Grammar,
+    options: &GenerationOptions,
+) -> Result<NativeGrammarGeneration, ApiError> {
+    let started = std::time::Instant::now();
+    let prompt_ids = encode_input(tokenizer, input)?;
+    let prompt_tokens = prompt_ids.len() as u32;
+    let alphabet_ref = alphabet.get_or_insert_with(|| tokenizer_alphabet(tokenizer));
+    let output = match session {
+        #[cfg(feature = "cuda")]
+        ActiveSession::Gpu(gpu) => quarrel_runtime::generate_gpu_with_grammar(
+            gpu,
+            &prompt_ids,
+            grammar,
+            alphabet_ref,
+            options,
+        ),
+        ActiveSession::Cpu(cpu) => {
+            quarrel_runtime::generate_with_grammar(cpu, &prompt_ids, grammar, alphabet_ref, options)
+        }
+    }
+    .map_err(|error| ApiError::Engine(error.to_string()))?;
+    let token_ids: Vec<u32> = output.tokens.iter().map(|t| t.id as u32).collect();
+    let text = tokenizer.decode(&token_ids);
+    record_native_inference_metrics(
+        model_name,
+        prompt_tokens,
+        token_ids.len() as u32,
+        started,
+        None,
+        output.accepting,
+    );
+    Ok(NativeGrammarGeneration {
+        text,
+        prompt_tokens,
+        completion_tokens: token_ids.len() as u32,
+        accepting: output.accepting,
     })
 }
 
@@ -758,7 +880,29 @@ mod tests {
     }
 
     fn write_tiny_spm_gguf(path: &Path) {
-        let vocab = 16usize;
+        let vocab_strings = vec![
+            "<unk>".to_owned(),
+            "<bos>".to_owned(),
+            "<eos>".to_owned(),
+            "<start_of_turn>".to_owned(),
+            "<end_of_turn>".to_owned(),
+            "\n".to_owned(),
+            "▁user".to_owned(),
+            "▁model".to_owned(),
+            "▁hi".to_owned(),
+            "▁alpha".to_owned(),
+            "▁beta".to_owned(),
+            "▁STOP".to_owned(),
+            "user".to_owned(),
+            "model".to_owned(),
+            "hi".to_owned(),
+            "▁ok".to_owned(),
+        ];
+        write_tiny_spm_gguf_with_vocab(path, vocab_strings);
+    }
+
+    fn write_tiny_spm_gguf_with_vocab(path: &Path, mut vocab_strings: Vec<String>) {
+        let vocab = vocab_strings.len();
         let hidden = 16usize;
         let intermediate = 32usize;
         let heads = 2usize;
@@ -840,25 +984,6 @@ mod tests {
                 MetadataValue::String("llama".to_owned()),
             )
             .unwrap();
-        let mut vocab_strings = vec![
-            "<unk>".to_owned(),
-            "<bos>".to_owned(),
-            "<eos>".to_owned(),
-            "<start_of_turn>".to_owned(),
-            "<end_of_turn>".to_owned(),
-            "\n".to_owned(),
-            "▁user".to_owned(),
-            "▁model".to_owned(),
-            "▁hi".to_owned(),
-            "▁alpha".to_owned(),
-            "▁beta".to_owned(),
-            "▁STOP".to_owned(),
-            "user".to_owned(),
-            "model".to_owned(),
-            "hi".to_owned(),
-            "▁ok".to_owned(),
-        ];
-        assert_eq!(vocab_strings.len(), vocab);
         let tokens = vocab_strings.drain(..).map(MetadataValue::String).collect();
         writer
             .set_metadata("tokenizer.ggml.tokens", MetadataValue::Array(tokens))
@@ -1135,6 +1260,101 @@ mod tests {
             .unwrap();
         assert_eq!(ollama_gen.response, chat.choices[0].message.content);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_synthetic_gguf_tool_call_uses_grammar_pda() {
+        let dir = temp_dir("tool-grammar");
+        let model_path = dir.join("tiny-tool.gguf");
+        let vocab_strings = vec![
+            "<unk>".to_owned(),
+            "<bos>".to_owned(),
+            "<eos>".to_owned(),
+            "<start_of_turn>".to_owned(),
+            "<end_of_turn>".to_owned(),
+            "\n".to_owned(),
+            "▁user".to_owned(),
+            "▁model".to_owned(),
+            "▁hi".to_owned(),
+            "{".to_owned(),
+            "}".to_owned(),
+            ":".to_owned(),
+            ",".to_owned(),
+            "\"name\"".to_owned(),
+            "\"arguments\"".to_owned(),
+            "\"ping\"".to_owned(),
+            "\"city\"".to_owned(),
+            "\"Boston\"".to_owned(),
+            " ".to_owned(),
+            "\"\"".to_owned(),
+        ];
+        write_tiny_spm_gguf_with_vocab(&model_path, vocab_strings);
+
+        let pool = NativeRuntimePool::new(NativeRuntimeConfig {
+            use_cuda: false,
+            gpu_layers: None,
+        });
+        let grammar = Grammar::json_tool_call_with(
+            "\"ping\"",
+            &["\"city\"".to_owned()],
+            &["\"Boston\"".to_owned()],
+        );
+        let opts = GenerationOptions {
+            max_new_tokens: 32,
+            temperature: 0.0,
+            stop_on_eos: false,
+            ..GenerationOptions::default()
+        };
+        let out = pool
+            .generate_with_grammar(
+                &model_path,
+                NativeInput::RawPrompt("hi".to_owned()),
+                grammar,
+                opts,
+            )
+            .unwrap()
+            .expect("synthetic GGUF must load in native runtime");
+        assert!(out.accepting, "grammar output was: {}", out.text);
+        let parsed: serde_json::Value = serde_json::from_str(&out.text).unwrap();
+        assert_eq!(parsed["name"], "ping");
+        assert!(parsed["arguments"].is_object(), "parsed: {parsed}");
+
+        // Also verify InferenceService::chat with tools routes through native GGUF grammar PDA.
+        let service = crate::InferenceService::new(&dir).with_native_config(NativeRuntimeConfig {
+            use_cuda: false,
+            gpu_layers: None,
+        });
+        let chat = service
+            .chat(&crate::ChatCompletionRequest {
+                model: "tiny-tool".to_owned(),
+                messages: vec![crate::ChatMessage::new("user", "hi")],
+                stream: None,
+                temperature: Some(0.0),
+                top_p: Some(1.0),
+                top_k: Some(0),
+                repetition_penalty: Some(1.0),
+                stop: None,
+                max_tokens: Some(32),
+                seed: Some(7),
+                tools: Some(vec![crate::Tool::function(crate::FunctionDefinition {
+                    name: "ping".to_owned(),
+                    description: Some("Ping a city".to_owned()),
+                    parameters: Some(serde_json::json!({
+                        "type": "object",
+                        "properties": { "city": { "type": "string" } },
+                        "required": ["city"]
+                    })),
+                })]),
+                tool_choice: Some(crate::ToolChoice::Mode(crate::ToolChoiceMode::Required)),
+            })
+            .unwrap();
+        assert_eq!(chat.choices[0].finish_reason.as_deref(), Some("tool_calls"));
+        let calls = chat.choices[0].message.tool_calls.as_ref().unwrap();
+        assert_eq!(calls[0].function.name, "ping");
+        let args_val: serde_json::Value =
+            serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert!(args_val.is_object());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

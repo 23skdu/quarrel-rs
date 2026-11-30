@@ -1275,7 +1275,7 @@ impl InferenceService {
         prompt: &str,
         plan: &ToolCallPlan,
     ) -> Result<ChatCompletionResponse, ApiError> {
-        let generated = self.generate_tool_call(prompt, plan, request.seed.unwrap_or(0))?;
+        let generated = self.generate_tool_call(model, prompt, plan, request.seed.unwrap_or(0))?;
         let id = self.request_id(
             CHAT_ID_PREFIX,
             model.as_str(),
@@ -1314,7 +1314,7 @@ impl InferenceService {
         prompt: &str,
         plan: &ToolCallPlan,
     ) -> Result<Vec<StreamEvent>, ApiError> {
-        let generated = self.generate_tool_call(prompt, plan, request.seed.unwrap_or(0))?;
+        let generated = self.generate_tool_call(model, prompt, plan, request.seed.unwrap_or(0))?;
         let id = self.request_id(
             CHAT_ID_PREFIX,
             model.as_str(),
@@ -1377,6 +1377,7 @@ impl InferenceService {
 
     fn generate_tool_call(
         &self,
+        model: &ModelId,
         prompt: &str,
         plan: &ToolCallPlan,
         seed: u64,
@@ -1403,27 +1404,48 @@ impl InferenceService {
         params.repetition_penalty = 1.0;
         params.stop_token_ids.clear();
         params.max_tokens = 64;
-        let prompt_ids = encode_prompt(prompt)?;
-        let output = generate_with_grammar(
-            |context| {
-                let mut ids = prompt_ids.clone();
-                ids.extend_from_slice(context);
-                self.backend.forward(&ids)
-            },
-            &params,
-            seed,
-            64,
-            &alphabet,
-            &grammar,
-        )
-        .map_err(|error| ApiError::Engine(error.to_string()))?;
-        if !output.accepting {
-            return Err(ApiError::Engine(
-                "tool call grammar did not reach an accepting state".to_owned(),
-            ));
-        }
-        let value: serde_json::Value = serde_json::from_str(&output.text)
+
+        let native_output = if let Ok(path) = self.resolve_model_path(model.as_str()) {
+            let options = native_options(&params, Some(seed));
+            match self.native.generate_with_grammar(
+                &path,
+                NativeInput::RawPrompt(prompt.to_owned()),
+                grammar.clone(),
+                options,
+            ) {
+                Ok(Some(native_gen)) if native_gen.accepting => Some(native_gen),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let (text, completion_tokens) = if let Some(native_gen) = native_output {
+            (native_gen.text, native_gen.completion_tokens)
+        } else {
+            let prompt_ids = encode_prompt(prompt)?;
+            let output = generate_with_grammar(
+                |context| {
+                    let mut ids = prompt_ids.clone();
+                    ids.extend_from_slice(context);
+                    self.backend.forward(&ids)
+                },
+                &params,
+                seed,
+                64,
+                &alphabet,
+                &grammar,
+            )
             .map_err(|error| ApiError::Engine(error.to_string()))?;
+            if !output.accepting {
+                return Err(ApiError::Engine(
+                    "tool call grammar did not reach an accepting state".to_owned(),
+                ));
+            }
+            (output.text, output.tokens.len() as u32)
+        };
+        let value: serde_json::Value =
+            serde_json::from_str(&text).map_err(|error| ApiError::Engine(error.to_string()))?;
         let name = value
             .get("name")
             .and_then(serde_json::Value::as_str)
@@ -1447,7 +1469,7 @@ impl InferenceService {
                     arguments,
                 },
             },
-            completion_tokens: output.tokens.len() as u32,
+            completion_tokens,
         })
     }
 

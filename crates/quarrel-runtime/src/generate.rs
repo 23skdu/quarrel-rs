@@ -392,18 +392,7 @@ pub fn generate_with_grammar(
     options: &GenerationOptions,
 ) -> Result<quarrel_engine::grammar::GrammarOutput, RuntimeError> {
     let context_length = session.model().config().context_length;
-    if prompt.is_empty() || prompt.len() > context_length {
-        return Err(RuntimeError::Generation("invalid prompt".to_owned()));
-    }
-    let params = quarrel_core::SamplingParams {
-        temperature: options.temperature,
-        top_p: options.top_p,
-        top_k: options.top_k as u32,
-        repetition_penalty: 1.0,
-        max_tokens: options.max_new_tokens as u32,
-        stop_token_ids: Vec::new(),
-    };
-    let logits_for = |ctx: &[i32]| -> Result<Vec<f32>, quarrel_engine::EngineError> {
+    run_grammar_decode(prompt, context_length, grammar, alphabet, options, |ctx| {
         session.reset();
         let mut logits = Vec::new();
         let mut position = 0usize;
@@ -423,16 +412,77 @@ pub fn generate_with_grammar(
             })?;
             position += 1;
         }
-        // We need logits for the NEXT token; forward one more dummy? No —
-        // generate_with_grammar calls logits_for(ctx) where ctx is tokens so far,
-        // expecting logits to sample the next token. We already have logits from
-        // the last forward (which predicted the next token). Return those.
         Ok(logits)
+    })
+}
+
+/// Generate tokens constrained by a [`quarrel_engine::grammar::Grammar`] on GPU.
+///
+/// # Errors
+///
+/// Propagates forward-pass, parameter and grammar errors.
+#[cfg(feature = "cuda")]
+pub fn generate_gpu_with_grammar(
+    session: &mut GpuForwardPass<'_>,
+    prompt: &[u32],
+    grammar: &quarrel_engine::grammar::Grammar,
+    alphabet: &quarrel_engine::grammar::TokenAlphabet,
+    options: &GenerationOptions,
+) -> Result<quarrel_engine::grammar::GrammarOutput, RuntimeError> {
+    let config = session.model().config();
+    let context_length = if session.offload_plan().gpu_layers() > 0 {
+        session.max_seq().min(config.context_length)
+    } else {
+        config.context_length
     };
-    // Initial: forward prompt to get logits for first generated token.
-    // generate_with_grammar calls logits_for(&[]) first.
-    // Handle empty ctx: forward prompt minus last, then last prompt token.
-    // Actually logits_for([]) above forwards all prompt tokens -> logits for next. Good.
+    run_grammar_decode(prompt, context_length, grammar, alphabet, options, |ctx| {
+        let mut full = Vec::with_capacity(prompt.len() + ctx.len());
+        full.extend_from_slice(prompt);
+        full.extend(ctx.iter().map(|&id| id as u32));
+        let prefill_len = full.len() - 1;
+        let common = session.reuse_prefix(&full[..prefill_len]).map_err(|_| {
+            quarrel_engine::EngineError::InvalidParams {
+                reason: "gpu prefix reuse failed",
+            }
+        })?;
+        if prefill_len > common {
+            session
+                .forward_prefill_batch(&full[common..prefill_len], common)
+                .map_err(|_| quarrel_engine::EngineError::InvalidParams {
+                    reason: "gpu prefill failed",
+                })?;
+        }
+        let last = full[prefill_len];
+        session
+            .forward(last, prefill_len)
+            .map_err(|_| quarrel_engine::EngineError::InvalidParams {
+                reason: "gpu forward failed",
+            })
+    })
+}
+
+fn run_grammar_decode<F>(
+    prompt: &[u32],
+    context_length: usize,
+    grammar: &quarrel_engine::grammar::Grammar,
+    alphabet: &quarrel_engine::grammar::TokenAlphabet,
+    options: &GenerationOptions,
+    logits_for: F,
+) -> Result<quarrel_engine::grammar::GrammarOutput, RuntimeError>
+where
+    F: FnMut(&[i32]) -> Result<Vec<f32>, quarrel_engine::EngineError>,
+{
+    if prompt.is_empty() || prompt.len() > context_length {
+        return Err(RuntimeError::Generation("invalid prompt".to_owned()));
+    }
+    let params = quarrel_core::SamplingParams {
+        temperature: options.temperature,
+        top_p: options.top_p,
+        top_k: options.top_k as u32,
+        repetition_penalty: 1.0,
+        max_tokens: options.max_new_tokens as u32,
+        stop_token_ids: Vec::new(),
+    };
     quarrel_engine::grammar::generate_with_grammar(
         logits_for,
         &params,

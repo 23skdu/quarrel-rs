@@ -20,7 +20,7 @@ pub use error::RuntimeError;
 pub use forward::{InferenceSession, KvCache, SessionBackend};
 pub use generate::{GenerationOptions, generate, generate_stream, generate_with_grammar};
 #[cfg(feature = "cuda")]
-pub use generate::{generate_gpu, generate_gpu_stream};
+pub use generate::{generate_gpu, generate_gpu_stream, generate_gpu_with_grammar};
 #[cfg(feature = "cuda")]
 pub use gpu_forward::GpuForwardPass;
 pub use lora::LoraAdapter;
