@@ -286,12 +286,25 @@ impl<'a> GpuForwardPass<'a> {
         };
 
         // Device-resident KV cache and reusable scratch buffers for offloaded layers.
-        let max_seq = config.context_length.min(DEFAULT_GPU_MAX_SEQ);
+        // Sliding-window layers allocate a ring buffer of `window` slots so VRAM
+        // stays constant regardless of context length; global layers cap at `DEFAULT_GPU_MAX_SEQ`.
+        let has_global = (0..plan.gpu_layers()).any(|l| config.attention_window(l) == usize::MAX);
+        let max_seq = if has_global {
+            config.context_length.min(DEFAULT_GPU_MAX_SEQ)
+        } else {
+            config.context_length
+        };
         let mut kv_keys = Vec::with_capacity(plan.gpu_layers());
         let mut kv_values = Vec::with_capacity(plan.gpu_layers());
-        for _ in 0..plan.gpu_layers() {
-            kv_keys.push(cuda.alloc_f32(max_seq * kdim).map_err(map_cuda)?);
-            kv_values.push(cuda.alloc_f32(max_seq * vdim).map_err(map_cuda)?);
+        for layer_idx in 0..plan.gpu_layers() {
+            let win = config.attention_window(layer_idx);
+            let cap = if win < usize::MAX {
+                win.min(config.context_length)
+            } else {
+                max_seq
+            };
+            kv_keys.push(cuda.alloc_f32(cap * kdim).map_err(map_cuda)?);
+            kv_values.push(cuda.alloc_f32(cap * vdim).map_err(map_cuda)?);
         }
 
         let scratch = if plan.gpu_layers() > 0 {
@@ -520,9 +533,15 @@ impl<'a> GpuForwardPass<'a> {
                 }
             }
 
+            let kv_cap = if layer.window < usize::MAX {
+                layer.window.min(config.context_length)
+            } else {
+                0
+            };
+
             // Fused RoPE (Q & K) + optional Gemma 3 Q scaling + KV cache write (1 launch).
             self.cuda
-                .rope_and_kv_write_batch_dev(
+                .rope_and_kv_write_ring_batch_dev(
                     &mut scratch.q,
                     &mut scratch.k,
                     &scratch.v,
@@ -534,6 +553,7 @@ impl<'a> GpuForwardPass<'a> {
                     config.key_length,
                     rotary,
                     position,
+                    kv_cap,
                     layer.theta,
                     neox,
                     q_scale,
@@ -543,7 +563,7 @@ impl<'a> GpuForwardPass<'a> {
             let start_pos = position.saturating_sub(layer.window.saturating_sub(1));
             let seq_len = position + 1;
             self.cuda
-                .attention_window_dev_into(
+                .attention_window_ring_dev_into(
                     &scratch.q,
                     &self.kv_keys[layer_idx],
                     &self.kv_values[layer_idx],
@@ -553,6 +573,7 @@ impl<'a> GpuForwardPass<'a> {
                     config.key_length,
                     start_pos,
                     seq_len,
+                    kv_cap,
                     scale_attn,
                 )
                 .map_err(map_cuda)?;
@@ -922,8 +943,14 @@ impl<'a> GpuForwardPass<'a> {
                     }
                 }
 
+                let kv_cap = if layer.window < usize::MAX {
+                    layer.window.min(config.context_length)
+                } else {
+                    0
+                };
+
                 self.cuda
-                    .rope_and_kv_write_batch_dev(
+                    .rope_and_kv_write_ring_batch_dev(
                         &mut ps.q,
                         &mut ps.k,
                         &ps.v,
@@ -935,6 +962,7 @@ impl<'a> GpuForwardPass<'a> {
                         config.key_length,
                         rotary,
                         cur_pos,
+                        kv_cap,
                         layer.theta,
                         neox,
                         q_scale,
@@ -942,7 +970,7 @@ impl<'a> GpuForwardPass<'a> {
                     .map_err(map_cuda)?;
 
                 self.cuda
-                    .attention_causal_batch_dev_into(
+                    .attention_causal_ring_batch_dev_into(
                         &ps.q,
                         &self.kv_keys[layer_idx],
                         &self.kv_values[layer_idx],
@@ -953,6 +981,7 @@ impl<'a> GpuForwardPass<'a> {
                         config.key_length,
                         cur_pos,
                         layer.window,
+                        kv_cap,
                         scale_attn,
                     )
                     .map_err(map_cuda)?;
@@ -1776,6 +1805,243 @@ mod tests {
             Err(RuntimeError::Generation(_))
         ));
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sliding_window_ring_buffer_keeps_constant_vram_and_matches_cpu_across_wraps() {
+        if CudaDeviceHandle::new().is_err() {
+            return;
+        }
+        // Build a synthetic Gemma 3 model whose layers are all sliding-window (window=4,
+        // sliding_window_pattern=1 so every layer is local) with 100k context_length.
+        // Verify VRAM only allocates 4 KV slots per layer (not 100_000!) and CPU/GPU
+        // logits match across 10 steps (multiple full ring-buffer wraps).
+        let path = temp_gguf_path("ring_kv");
+        let mut writer = GgufWriter::new(GgufVersion::V3);
+        let hidden = 16usize;
+        let intermediate = 32usize;
+        let heads = 2usize;
+        let kv_heads = 2usize;
+        let head_dim = 8usize;
+        let vocab = 16usize;
+        let qdim = heads * head_dim;
+        let kdim = kv_heads * head_dim;
+
+        writer
+            .set_metadata(
+                "general.architecture",
+                MetadataValue::String("gemma3".into()),
+            )
+            .unwrap();
+        writer
+            .set_metadata("gemma3.block_count", MetadataValue::Uint32(1))
+            .unwrap();
+        writer
+            .set_metadata("gemma3.context_length", MetadataValue::Uint32(100_000))
+            .unwrap();
+        writer
+            .set_metadata(
+                "gemma3.embedding_length",
+                MetadataValue::Uint32(hidden as u32),
+            )
+            .unwrap();
+        writer
+            .set_metadata(
+                "gemma3.feed_forward_length",
+                MetadataValue::Uint32(intermediate as u32),
+            )
+            .unwrap();
+        writer
+            .set_metadata(
+                "gemma3.attention.head_count",
+                MetadataValue::Uint32(heads as u32),
+            )
+            .unwrap();
+        writer
+            .set_metadata(
+                "gemma3.attention.head_count_kv",
+                MetadataValue::Uint32(kv_heads as u32),
+            )
+            .unwrap();
+        writer
+            .set_metadata(
+                "gemma3.attention.key_length",
+                MetadataValue::Uint32(head_dim as u32),
+            )
+            .unwrap();
+        writer
+            .set_metadata(
+                "gemma3.attention.value_length",
+                MetadataValue::Uint32(head_dim as u32),
+            )
+            .unwrap();
+        writer
+            .set_metadata("gemma3.attention.sliding_window", MetadataValue::Uint32(4))
+            .unwrap();
+        writer
+            .set_metadata(
+                "gemma3.attention.sliding_window_pattern",
+                MetadataValue::Uint32(1),
+            )
+            .unwrap();
+        writer
+            .set_metadata(
+                "gemma3.attention.layer_norm_rms_epsilon",
+                MetadataValue::Float32(1e-5),
+            )
+            .unwrap();
+        writer
+            .set_metadata("gemma3.rope.freq_base", MetadataValue::Float32(10_000.0))
+            .unwrap();
+
+        let ones = vec![1.0f32; hidden];
+        let ones_hd = vec![1.0f32; head_dim];
+        writer
+            .add_tensor(
+                "token_embd.weight",
+                vec![hidden as u64, vocab as u64],
+                DType::F32,
+                f32_bytes(&det_weights(1, vocab, hidden)),
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "output_norm.weight",
+                vec![hidden as u64],
+                DType::F32,
+                f32_bytes(&ones),
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.0.attn_norm.weight",
+                vec![hidden as u64],
+                DType::F32,
+                f32_bytes(&ones),
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.0.attn_q_norm.weight",
+                vec![head_dim as u64],
+                DType::F32,
+                f32_bytes(&ones_hd),
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.0.attn_k_norm.weight",
+                vec![head_dim as u64],
+                DType::F32,
+                f32_bytes(&ones_hd),
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.0.post_attention_norm.weight",
+                vec![hidden as u64],
+                DType::F32,
+                f32_bytes(&ones),
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.0.ffn_norm.weight",
+                vec![hidden as u64],
+                DType::F32,
+                f32_bytes(&ones),
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.0.post_ffw_norm.weight",
+                vec![hidden as u64],
+                DType::F32,
+                f32_bytes(&ones),
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.0.attn_q.weight",
+                vec![hidden as u64, qdim as u64],
+                DType::F32,
+                f32_bytes(&det_weights(2, qdim, hidden)),
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.0.attn_k.weight",
+                vec![hidden as u64, kdim as u64],
+                DType::F32,
+                f32_bytes(&det_weights(3, kdim, hidden)),
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.0.attn_v.weight",
+                vec![hidden as u64, kdim as u64],
+                DType::F32,
+                f32_bytes(&det_weights(4, kdim, hidden)),
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.0.attn_output.weight",
+                vec![qdim as u64, hidden as u64],
+                DType::F32,
+                f32_bytes(&det_weights(5, hidden, qdim)),
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.0.ffn_gate.weight",
+                vec![hidden as u64, intermediate as u64],
+                DType::F32,
+                f32_bytes(&det_weights(6, intermediate, hidden)),
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.0.ffn_up.weight",
+                vec![hidden as u64, intermediate as u64],
+                DType::F32,
+                f32_bytes(&det_weights(7, intermediate, hidden)),
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.0.ffn_down.weight",
+                vec![intermediate as u64, hidden as u64],
+                DType::F32,
+                f32_bytes(&det_weights(8, hidden, intermediate)),
+            )
+            .unwrap();
+        let mut f = std::fs::File::create(&path).unwrap();
+        writer.write_to(&mut f).unwrap();
+
+        let model = Model::open(&path).unwrap();
+        let mut cpu = InferenceSession::new(&model);
+        let mut gpu = GpuForwardPass::new(&model).unwrap();
+        // Constant VRAM: even with context_length = 100_000, VRAM stays < 1 MiB.
+        assert!(
+            gpu.vram_allocated_bytes() < 1024 * 1024,
+            "unexpected VRAM {}",
+            gpu.vram_allocated_bytes()
+        );
+        assert_eq!(gpu.max_seq(), 100_000);
+
+        for pos in 0..10usize {
+            let tok = (pos % vocab) as u32;
+            let cpu_logits = cpu.forward(tok, pos).unwrap();
+            let gpu_logits = gpu.forward(tok, pos).unwrap();
+            for (c, g) in cpu_logits.iter().zip(&gpu_logits) {
+                assert!(
+                    (c - g).abs() < 1e-3,
+                    "ring-buffer parity pos={pos} cpu={c} gpu={g}"
+                );
+            }
+        }
         let _ = std::fs::remove_file(&path);
     }
 }

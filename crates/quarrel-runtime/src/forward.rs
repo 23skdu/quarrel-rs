@@ -15,6 +15,7 @@ struct LayerKv {
 #[derive(Debug, Clone)]
 pub struct KvCache {
     layers: Vec<LayerKv>,
+    windows: Vec<usize>,
     len: usize,
 }
 
@@ -29,7 +30,14 @@ impl KvCache {
                 values: Vec::new(),
             })
             .collect();
-        Self { layers, len: 0 }
+        let windows = (0..config.block_count)
+            .map(|layer| config.attention_window(layer))
+            .collect();
+        Self {
+            layers,
+            windows,
+            len: 0,
+        }
     }
 
     /// Number of tokens currently stored per layer.
@@ -66,11 +74,20 @@ impl KvCache {
                 self.len
             )));
         }
+        let window = self.windows.get(layer).copied().unwrap_or(usize::MAX);
         let entry = self.layers.get_mut(layer).ok_or_else(|| {
             RuntimeError::Generation(format!("layer {layer} is outside the KV cache"))
         })?;
-        entry.keys.extend_from_slice(key);
-        entry.values.extend_from_slice(value);
+        if window < usize::MAX && position >= window {
+            let slot = position % window;
+            let k_off = slot * key.len();
+            let v_off = slot * value.len();
+            entry.keys[k_off..k_off + key.len()].copy_from_slice(key);
+            entry.values[v_off..v_off + value.len()].copy_from_slice(value);
+        } else {
+            entry.keys.extend_from_slice(key);
+            entry.values.extend_from_slice(value);
+        }
         if layer + 1 == self.layers.len() {
             self.len += 1;
         }
@@ -609,8 +626,13 @@ fn attention(
     let count = position - start + 1;
     let key_total = config.key_dim();
     let value_total = config.value_dim();
-    if cache.keys.len() != (position + 1) * key_total
-        || cache.values.len() != (position + 1) * value_total
+    let expected_slots = if window < usize::MAX {
+        (position + 1).min(window)
+    } else {
+        position + 1
+    };
+    if cache.keys.len() != expected_slots * key_total
+        || cache.values.len() != expected_slots * value_total
         || query.len() != config.query_dim()
         || out.len() != config.query_dim()
     {
@@ -628,7 +650,12 @@ fn attention(
         let q = &query[head * config.key_length..(head + 1) * config.key_length];
         let kv_head = head / kv_group;
         for (slot, token) in (start..=position).enumerate() {
-            let offset = token * key_total + kv_head * config.key_length;
+            let ring_slot = if window < usize::MAX {
+                token % window
+            } else {
+                token
+            };
+            let offset = ring_slot * key_total + kv_head * config.key_length;
             let key = &cache.keys[offset..offset + config.key_length];
             scores[slot] = dot_f32(q, key).map_err(|error| RuntimeError::Numeric {
                 operation: "attention score",
@@ -642,7 +669,12 @@ fn attention(
         let dst = &mut out[head * config.value_length..(head + 1) * config.value_length];
         dst.fill(0.0);
         for (slot, token) in (start..=position).enumerate() {
-            let offset = token * value_total + kv_head * config.value_length;
+            let ring_slot = if window < usize::MAX {
+                token % window
+            } else {
+                token
+            };
+            let offset = ring_slot * value_total + kv_head * config.value_length;
             let value = &cache.values[offset..offset + config.value_length];
             for (dst, &value) in dst.iter_mut().zip(value) {
                 *dst = probs[slot].mul_add(value, *dst);

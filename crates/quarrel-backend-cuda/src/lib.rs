@@ -1919,6 +1919,38 @@ extern "C" __global__ void kv_write_d(float* cache, const float* src, long long 
         seq_len: usize,
         scale: f32,
     ) -> Result<(), CudaError> {
+        self.attention_window_ring_dev_into(
+            q,
+            keys,
+            values,
+            out,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            start_pos,
+            seq_len,
+            0,
+            scale,
+        )
+    }
+
+    /// Sliding-window attention with optional ring-buffer KV capacity (`kv_capacity > 0`
+    /// wraps token positions `t` via `t % kv_capacity` for constant-VRAM long-context decode).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_window_ring_dev_into(
+        &self,
+        q: &CudaSlice<f32>,
+        keys: &CudaSlice<f32>,
+        values: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        start_pos: usize,
+        seq_len: usize,
+        kv_capacity: usize,
+        scale: f32,
+    ) -> Result<(), CudaError> {
         if num_heads == 0
             || num_kv_heads == 0
             || head_dim == 0
@@ -1932,7 +1964,17 @@ extern "C" __global__ void kv_write_d(float* cache, const float* src, long long 
         }
         let out_size = checked_matvec_elems(num_heads, head_dim)?;
         let kv_step = checked_matvec_elems(num_kv_heads, head_dim)?;
-        let kv_needed = seq_len.checked_mul(kv_step).ok_or_else(|| {
+        let effective_slots = if kv_capacity > 0 {
+            if seq_len - start_pos > kv_capacity {
+                return Err(CudaError::InvalidInput(format!(
+                    "attention_window_ring_dev window {start_pos}..{seq_len} exceeds kv_capacity {kv_capacity}"
+                )));
+            }
+            seq_len.min(kv_capacity)
+        } else {
+            seq_len
+        };
+        let kv_needed = effective_slots.checked_mul(kv_step).ok_or_else(|| {
             CudaError::InvalidInput("attention_window_dev kv size overflow".to_owned())
         })?;
         if q.len() != out_size
@@ -1948,11 +1990,11 @@ extern "C" __global__ void kv_write_d(float* cache, const float* src, long long 
                 values.len()
             )));
         }
-        let f = self.load_fn_cached("attn_window_d_w", "attn_window_d_w", || {
+        let f = self.load_fn_cached("attn_window_ring_d_w", "attn_window_ring_d_w", || {
             r#"
-extern "C" __global__ void attn_window_d_w(
+extern "C" __global__ void attn_window_ring_d_w(
     const float* __restrict__ q, const float* __restrict__ K, const float* __restrict__ V, float* __restrict__ out,
-    int num_heads, int num_kv_heads, int head_dim, int start_pos, int seq_len, float scale) {
+    int num_heads, int num_kv_heads, int head_dim, int start_pos, int seq_len, int kv_capacity, float scale) {
     int h = blockIdx.x;
     if (h >= num_heads) return;
     int lane = threadIdx.x & 31;
@@ -1965,8 +2007,9 @@ extern "C" __global__ void attn_window_d_w(
     // Pass 1: find maximum logit over [start_pos, seq_len).
     float maxs = -3.402823466e+38f;
     for (int t = start_pos; t < seq_len; t++) {
+        int slot = (kv_capacity > 0) ? (t % kv_capacity) : t;
         float s = 0.0f;
-        long long kbase = (long long)t * kv_stride + (long long)kv_head * (long long)hd;
+        long long kbase = (long long)slot * kv_stride + (long long)kv_head * (long long)hd;
         for (int d = lane; d < hd; d += 32) {
             s += qh[d] * K[kbase + d];
         }
@@ -1981,8 +2024,9 @@ extern "C" __global__ void attn_window_d_w(
     for (int d = lane; d < hd; d += 32) outh[d] = 0.0f;
     float sum = 0.0f;
     for (int t = start_pos; t < seq_len; t++) {
+        int slot = (kv_capacity > 0) ? (t % kv_capacity) : t;
         float s = 0.0f;
-        long long base = (long long)t * kv_stride + (long long)kv_head * (long long)hd;
+        long long base = (long long)slot * kv_stride + (long long)kv_head * (long long)hd;
         for (int d = lane; d < hd; d += 32) {
             s += qh[d] * K[base + d];
         }
@@ -2020,11 +2064,13 @@ extern "C" __global__ void attn_window_d_w(
         let hd = head_dim as i32;
         let sp = start_pos as i32;
         let sl = seq_len as i32;
+        let cap = kv_capacity as i32;
         launch.arg(&nh);
         launch.arg(&nkh);
         launch.arg(&hd);
         launch.arg(&sp);
         launch.arg(&sl);
+        launch.arg(&cap);
         launch.arg(&scale);
         unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
         Ok(())
@@ -3165,13 +3211,49 @@ extern "C" __global__ void head_rmsnorm_batch_w(float* __restrict__ data, const 
         neox: bool,
         q_scale: f32,
     ) -> Result<(), CudaError> {
+        self.rope_and_kv_write_ring_batch_dev(
+            q, k, v, kv_k, kv_v, batch, heads, kv_heads, head_dim, rotary_dim, start_pos, 0, theta,
+            neox, q_scale,
+        )
+    }
+
+    /// Ring-buffer variant of [`Self::rope_and_kv_write_batch_dev`] (`kv_capacity > 0` wraps
+    /// KV writes modulo `kv_capacity` while computing RoPE angles from the true logical position).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_and_kv_write_ring_batch_dev(
+        &self,
+        q: &mut CudaSlice<f32>,
+        k: &mut CudaSlice<f32>,
+        v: &CudaSlice<f32>,
+        kv_k: &mut CudaSlice<f32>,
+        kv_v: &mut CudaSlice<f32>,
+        batch: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        start_pos: usize,
+        kv_capacity: usize,
+        theta: f32,
+        neox: bool,
+        q_scale: f32,
+    ) -> Result<(), CudaError> {
         let q_stride = checked_matvec_elems(heads, head_dim)?;
         let kv_stride = checked_matvec_elems(kv_heads, head_dim)?;
         let q_need = checked_matvec_elems(batch, q_stride)?;
         let kv_need = checked_matvec_elems(batch, kv_stride)?;
-        let kv_end = start_pos
-            .checked_add(batch)
-            .and_then(|end| end.checked_mul(kv_stride))
+        let slots_needed = if kv_capacity > 0 {
+            if batch > kv_capacity {
+                return Err(CudaError::InvalidInput(format!(
+                    "rope_and_kv_write_ring batch {batch} exceeds kv_capacity {kv_capacity}"
+                )));
+            }
+            (start_pos + batch).min(kv_capacity)
+        } else {
+            start_pos + batch
+        };
+        let kv_end = slots_needed
+            .checked_mul(kv_stride)
             .ok_or_else(|| CudaError::InvalidInput("rope_and_kv_write offset overflow".into()))?;
         if q.len() < q_need
             || k.len() < kv_need
@@ -3188,9 +3270,9 @@ extern "C" __global__ void head_rmsnorm_batch_w(float* __restrict__ data, const 
                 "rope_and_kv_write invalid rotary_dim {rotary_dim} for head_dim {head_dim}"
             )));
         }
-        let f = self.load_fn_cached("rope_kv_batch_w", "rope_kv_batch_w", || {
+        let f = self.load_fn_cached("rope_kv_ring_batch_w", "rope_kv_ring_batch_w", || {
             r#"
-extern "C" __global__ void rope_kv_batch_w(
+extern "C" __global__ void rope_kv_ring_batch_w(
     float* __restrict__ q,
     float* __restrict__ k,
     const float* __restrict__ v,
@@ -3201,6 +3283,7 @@ extern "C" __global__ void rope_kv_batch_w(
     int head_dim,
     int rotary_dim,
     int start_pos,
+    int kv_capacity,
     float theta,
     int neox,
     float q_scale
@@ -3208,14 +3291,15 @@ extern "C" __global__ void rope_kv_batch_w(
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int t = blockIdx.y;
     int pos = start_pos + t;
+    int slot = (kv_capacity > 0) ? (pos % kv_capacity) : pos;
     int half = rotary_dim >> 1;
     int q_stride = heads * head_dim;
     int kv_stride = kv_heads * head_dim;
     float* qt = q + (long long)t * q_stride;
     float* kt = k + (long long)t * kv_stride;
     const float* vt = v + (long long)t * kv_stride;
-    float* kdst = kv_k + (long long)pos * kv_stride;
-    float* vdst = kv_v + (long long)pos * kv_stride;
+    float* kdst = kv_k + (long long)slot * kv_stride;
+    float* vdst = kv_v + (long long)slot * kv_stride;
 
     int q_pairs = heads * half;
     if (idx < q_pairs) {
@@ -3294,12 +3378,14 @@ extern "C" __global__ void rope_kv_batch_w(
         let hdi = head_dim as i32;
         let rdi = rotary_dim as i32;
         let sp = start_pos as i32;
+        let cap = kv_capacity as i32;
         let nx = i32::from(neox);
         launch.arg(&hi);
         launch.arg(&khi);
         launch.arg(&hdi);
         launch.arg(&rdi);
         launch.arg(&sp);
+        launch.arg(&cap);
         launch.arg(&theta);
         launch.arg(&nx);
         launch.arg(&q_scale);
@@ -3324,6 +3410,40 @@ extern "C" __global__ void rope_kv_batch_w(
         window: usize,
         scale: f32,
     ) -> Result<(), CudaError> {
+        self.attention_causal_ring_batch_dev_into(
+            q,
+            keys,
+            values,
+            out,
+            batch,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            start_pos,
+            window,
+            0,
+            scale,
+        )
+    }
+
+    /// Ring-buffer variant of [`Self::attention_causal_batch_dev_into`] (`kv_capacity > 0`
+    /// reads KV slots modulo `kv_capacity`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_causal_ring_batch_dev_into(
+        &self,
+        q: &CudaSlice<f32>,
+        keys: &CudaSlice<f32>,
+        values: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        batch: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        start_pos: usize,
+        window: usize,
+        kv_capacity: usize,
+        scale: f32,
+    ) -> Result<(), CudaError> {
         if batch == 0
             || num_heads == 0
             || num_kv_heads == 0
@@ -3338,21 +3458,31 @@ extern "C" __global__ void rope_kv_batch_w(
         let q_stride = checked_matvec_elems(num_heads, head_dim)?;
         let kv_stride = checked_matvec_elems(num_kv_heads, head_dim)?;
         let q_need = checked_matvec_elems(batch, q_stride)?;
-        let kv_need = start_pos
-            .checked_add(batch)
-            .and_then(|end| end.checked_mul(kv_stride))
-            .ok_or_else(|| {
-                CudaError::InvalidInput("attention_causal_batch_dev kv overflow".into())
-            })?;
+        let slots_needed = if kv_capacity > 0 {
+            if window > kv_capacity {
+                return Err(CudaError::InvalidInput(format!(
+                    "attention_causal_ring_batch_dev window {window} exceeds kv_capacity {kv_capacity}"
+                )));
+            }
+            (start_pos + batch).min(kv_capacity)
+        } else {
+            start_pos + batch
+        };
+        let kv_need = slots_needed.checked_mul(kv_stride).ok_or_else(|| {
+            CudaError::InvalidInput("attention_causal_batch_dev kv overflow".into())
+        })?;
         if q.len() < q_need || out.len() < q_need || keys.len() < kv_need || values.len() < kv_need
         {
             return Err(CudaError::InvalidInput(
                 "attention_causal_batch_dev buffer too small".to_owned(),
             ));
         }
-        let f = self.load_fn_cached("attn_causal_batch_w", "attn_causal_batch_w", || {
-            r#"
-extern "C" __global__ void attn_causal_batch_w(
+        let f = self.load_fn_cached(
+            "attn_causal_ring_batch_w",
+            "attn_causal_ring_batch_w",
+            || {
+                r#"
+extern "C" __global__ void attn_causal_ring_batch_w(
     const float* __restrict__ q,
     const float* __restrict__ K,
     const float* __restrict__ V,
@@ -3362,6 +3492,7 @@ extern "C" __global__ void attn_causal_batch_w(
     int head_dim,
     int start_pos,
     int window,
+    int kv_capacity,
     float scale
 ) {
     int h = blockIdx.x;
@@ -3382,8 +3513,9 @@ extern "C" __global__ void attn_causal_batch_w(
 
     float maxs = -3.402823466e+38f;
     for (int t = win_start; t < seq_len; t++) {
+        int slot = (kv_capacity > 0) ? (t % kv_capacity) : t;
         float s = 0.0f;
-        long long kbase = (long long)t * kv_stride + (long long)kv_head * (long long)hd;
+        long long kbase = (long long)slot * kv_stride + (long long)kv_head * (long long)hd;
         for (int d = lane; d < hd; d += 32) {
             s += qh[d] * K[kbase + d];
         }
@@ -3397,8 +3529,9 @@ extern "C" __global__ void attn_causal_batch_w(
     for (int d = lane; d < hd; d += 32) outh[d] = 0.0f;
     float sum = 0.0f;
     for (int t = win_start; t < seq_len; t++) {
+        int slot = (kv_capacity > 0) ? (t % kv_capacity) : t;
         float s = 0.0f;
-        long long base = (long long)t * kv_stride + (long long)kv_head * (long long)hd;
+        long long base = (long long)slot * kv_stride + (long long)kv_head * (long long)hd;
         for (int d = lane; d < hd; d += 32) {
             s += qh[d] * K[base + d];
         }
@@ -3418,8 +3551,9 @@ extern "C" __global__ void attn_causal_batch_w(
     }
 }
 "#
-            .to_owned()
-        })?;
+                .to_owned()
+            },
+        )?;
         let cfg = LaunchConfig {
             grid_dim: (num_heads as u32, batch as u32, 1),
             block_dim: (32, 1, 1),
@@ -3435,11 +3569,13 @@ extern "C" __global__ void attn_causal_batch_w(
         let hd = head_dim as i32;
         let sp = start_pos as i32;
         let wi = window.min(i32::MAX as usize) as i32;
+        let cap = kv_capacity as i32;
         launch.arg(&nh);
         launch.arg(&nkh);
         launch.arg(&hd);
         launch.arg(&sp);
         launch.arg(&wi);
+        launch.arg(&cap);
         launch.arg(&scale);
         unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
         Ok(())
@@ -4826,6 +4962,126 @@ mod tests {
                     (a - b).abs() < 1e-4,
                     "causal batch attn t={t} diff {}",
                     (a - b).abs()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ring_buffer_kv_matches_unwrapped_reference_across_wraps() {
+        let Ok(handle) = CudaDeviceHandle::new() else {
+            return;
+        };
+        let heads = 4usize;
+        let kv_heads = 2usize;
+        let head_dim = 8usize;
+        let rotary_dim = 8usize;
+        let window = 4usize;
+        let total_steps = 11usize; // wraps ring buffer nearly 3x
+        let q_stride = heads * head_dim;
+        let kv_stride = kv_heads * head_dim;
+        let scale = 1.0 / (head_dim as f32).sqrt();
+
+        let mut kv_k_flat = handle.alloc_f32(total_steps * kv_stride).unwrap();
+        let mut kv_v_flat = handle.alloc_f32(total_steps * kv_stride).unwrap();
+        let mut kv_k_ring = handle.alloc_f32(window * kv_stride).unwrap();
+        let mut kv_v_ring = handle.alloc_f32(window * kv_stride).unwrap();
+        let mut out_flat = handle.alloc_f32(q_stride).unwrap();
+        let mut out_ring = handle.alloc_f32(q_stride).unwrap();
+
+        for pos in 0..total_steps {
+            let q: Vec<f32> = (0..q_stride)
+                .map(|i| (((pos * 13 + i) % 19) as f32 - 9.0) * 0.1)
+                .collect();
+            let k: Vec<f32> = (0..kv_stride)
+                .map(|i| (((pos * 7 + i) % 17) as f32 - 8.0) * 0.1)
+                .collect();
+            let v: Vec<f32> = (0..kv_stride)
+                .map(|i| (((pos * 11 + i) % 23) as f32 - 11.0) * 0.1)
+                .collect();
+
+            let mut d_q_flat = handle.upload_f32(&q).unwrap();
+            let mut d_k_flat = handle.upload_f32(&k).unwrap();
+            let d_v_flat = handle.upload_f32(&v).unwrap();
+            handle
+                .rope_and_kv_write_batch_dev(
+                    &mut d_q_flat,
+                    &mut d_k_flat,
+                    &d_v_flat,
+                    &mut kv_k_flat,
+                    &mut kv_v_flat,
+                    1,
+                    heads,
+                    kv_heads,
+                    head_dim,
+                    rotary_dim,
+                    pos,
+                    10_000.0,
+                    true,
+                    1.0,
+                )
+                .unwrap();
+
+            let mut d_q_ring = handle.upload_f32(&q).unwrap();
+            let mut d_k_ring = handle.upload_f32(&k).unwrap();
+            let d_v_ring = handle.upload_f32(&v).unwrap();
+            handle
+                .rope_and_kv_write_ring_batch_dev(
+                    &mut d_q_ring,
+                    &mut d_k_ring,
+                    &d_v_ring,
+                    &mut kv_k_ring,
+                    &mut kv_v_ring,
+                    1,
+                    heads,
+                    kv_heads,
+                    head_dim,
+                    rotary_dim,
+                    pos,
+                    window,
+                    10_000.0,
+                    true,
+                    1.0,
+                )
+                .unwrap();
+
+            let start = pos.saturating_sub(window - 1);
+            handle
+                .attention_window_dev_into(
+                    &d_q_flat,
+                    &kv_k_flat,
+                    &kv_v_flat,
+                    &mut out_flat,
+                    heads,
+                    kv_heads,
+                    head_dim,
+                    start,
+                    pos + 1,
+                    scale,
+                )
+                .unwrap();
+            handle
+                .attention_window_ring_dev_into(
+                    &d_q_ring,
+                    &kv_k_ring,
+                    &kv_v_ring,
+                    &mut out_ring,
+                    heads,
+                    kv_heads,
+                    head_dim,
+                    start,
+                    pos + 1,
+                    window,
+                    scale,
+                )
+                .unwrap();
+
+            let flat_host = handle.download_f32(&out_flat).unwrap();
+            let ring_host = handle.download_f32(&out_ring).unwrap();
+            for (a, b) in flat_host.iter().zip(&ring_host) {
+                assert!(
+                    (a - b).abs() < 1e-5,
+                    "ring attn pos={pos} mismatch flat={a} ring={b}"
                 );
             }
         }
