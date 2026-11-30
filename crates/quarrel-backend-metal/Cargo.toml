@@ -1,0 +1,11 @@
+[package]
+name = "quarrel-backend-metal"
+description = "Metal backend for macOS (MSL kernels + tensor pool); stub on other platforms"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
