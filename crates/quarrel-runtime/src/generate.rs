@@ -281,6 +281,15 @@ where
 }
 
 fn sample(logits: &[f32], options: &GenerationOptions, rng: &mut Rng) -> Result<u32, RuntimeError> {
+    match quarrel_engine::health::audit_logits(logits) {
+        quarrel_engine::health::HealthStatus::Unhealthy(reason) => {
+            return Err(RuntimeError::Generation(format!(
+                "model returned unhealthy logits: {reason}"
+            )));
+        }
+        quarrel_engine::health::HealthStatus::Suspicious(_)
+        | quarrel_engine::health::HealthStatus::Healthy => {}
+    }
     if logits.is_empty() || logits.iter().any(|value| !value.is_finite()) {
         return Err(RuntimeError::Generation(
             "model returned empty or non-finite logits".to_owned(),
