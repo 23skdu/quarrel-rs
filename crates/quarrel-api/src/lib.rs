@@ -32,8 +32,9 @@ pub use dto::{
     OllamaDeleteRequest, OllamaEmbedRequest, OllamaEmbedResponse, OllamaGenerateRequest,
     OllamaGenerateResponse, OllamaModelDetails, OllamaOptions, OllamaPsModel, OllamaPsResponse,
     OllamaPullRequest, OllamaPullStatus, OllamaShowRequest, OllamaShowResponse, OllamaTagModel,
-    OllamaTagsResponse, OllamaVersionResponse, ReadyResponse, StringOrList, Tool, ToolCall,
-    ToolCallDelta, ToolCallFunction, ToolCallFunctionDelta, ToolChoice, ToolChoiceMode, Usage,
+    OllamaTagsResponse, OllamaVersionResponse, ReadyResponse, RerankRequest, RerankResponse,
+    RerankResult, StringOrList, Tool, ToolCall, ToolCallDelta, ToolCallFunction,
+    ToolCallFunctionDelta, ToolChoice, ToolChoiceMode, Usage,
 };
 pub use embeddings::{
     CANONICAL_EMBEDDING_DIMS, DEFAULT_RETRIEVAL_DIM, LEGACY_REFERENCE_DIM, MAX_EMBEDDING_DIM,

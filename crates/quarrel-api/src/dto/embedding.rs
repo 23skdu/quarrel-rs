@@ -44,6 +44,38 @@ impl EmbeddingRequest {
     }
 }
 
+/// `POST /v1/rerank` request.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq)]
+pub struct RerankRequest {
+    /// Model id used to score (validated against `GET /v1/models`).
+    pub model: String,
+    /// Query string to rank documents against.
+    pub query: String,
+    /// Candidate documents.
+    pub documents: Vec<String>,
+    /// Optional number of top results to return (defaults to all).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_n: Option<u32>,
+}
+
+/// One ranked document in a rerank response.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq)]
+pub struct RerankResult {
+    /// Index of the document in the input list.
+    pub index: u32,
+    /// Relevance score (cosine similarity of pooled embeddings).
+    pub relevance_score: f32,
+}
+
+/// `POST /v1/rerank` response.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq)]
+pub struct RerankResponse {
+    /// Model id used for scoring.
+    pub model: String,
+    /// Ranked results, highest score first.
+    pub results: Vec<RerankResult>,
+}
+
 /// Either the float array or the base64 form of an embedding.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq)]
 #[serde(untagged)]

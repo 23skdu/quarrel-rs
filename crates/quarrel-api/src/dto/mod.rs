@@ -23,7 +23,7 @@ pub use common::StringOrList;
 pub use completion::{CompletionChoice, CompletionRequest, CompletionResponse, Usage};
 pub use embedding::{
     EmbeddingList, EmbeddingObject, EmbeddingPayload, EmbeddingRequest, EmbeddingUsage,
-    EncodingFormat,
+    EncodingFormat, RerankRequest, RerankResponse, RerankResult,
 };
 pub use error::{ErrorDetail, ErrorEnvelope};
 pub use model::{Model, ModelList};

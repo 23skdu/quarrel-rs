@@ -23,7 +23,7 @@ use quarrel_api::{
     OllamaCopyRequest, OllamaDeleteRequest, OllamaEmbedRequest, OllamaEmbedResponse,
     OllamaGenerateRequest, OllamaGenerateResponse, OllamaPsResponse, OllamaPullRequest,
     OllamaPullStatus, OllamaShowRequest, OllamaShowResponse, OllamaTagsResponse,
-    OllamaVersionResponse, RateLimiter, ReadyResponse, WEBUI_HTML,
+    OllamaVersionResponse, RateLimiter, ReadyResponse, RerankRequest, RerankResponse, WEBUI_HTML,
 };
 use tower_http::{cors::CorsLayer, limit::RequestBodyLimitLayer, trace::TraceLayer};
 use tracing::warn;
@@ -85,6 +85,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
         .route("/v1/embeddings", post(embeddings))
+        .route("/v1/rerank", post(rerank))
         .route("/api/generate", post(ollama_generate))
         .route("/api/chat", post(ollama_chat))
         .route("/api/tags", get(ollama_tags))
@@ -472,6 +473,28 @@ async fn embeddings(
         }
     }
     Ok(Json(list))
+}
+
+/// Rerank documents against a query using pooled embedding cosine similarity.
+#[utoipa::path(
+    post,
+    path = "/v1/rerank",
+    tag = "openai",
+    request_body = RerankRequest,
+    responses(
+        (status = 200, description = "Ranked documents", body = RerankResponse),
+        (status = 400, description = "Invalid request or unknown model", body = ErrorEnvelope),
+        (status = 401, description = "Missing or invalid API key", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
+    )
+)]
+async fn rerank(
+    State(state): State<AppState>,
+    payload: Result<Json<RerankRequest>, JsonRejection>,
+) -> Result<Json<RerankResponse>, ApiError> {
+    let Json(request) = payload.map_err(rejection_error)?;
+    let response = state.service.rerank(&request)?;
+    Ok(Json(response))
 }
 
 /// Ollama-compatible text generation, backed by the same reference backend as `/v1/*`.
