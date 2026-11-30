@@ -25,6 +25,10 @@ pub enum RopeType {
 pub enum Architecture {
     /// Llama-family models, including SmolLM2.
     Llama,
+    /// Mistral models (Llama-family transformer with optional sliding window).
+    Mistral,
+    /// Qwen2 models (Llama-family transformer with NeoX RoPE).
+    Qwen2,
     /// Gemma 3 text models with q/k normalization and per-layer attention windows.
     Gemma3,
 }
@@ -35,6 +39,8 @@ impl Architecture {
     pub const fn metadata_prefix(self) -> &'static str {
         match self {
             Self::Llama => "llama",
+            Self::Mistral => "mistral",
+            Self::Qwen2 => "qwen2",
             Self::Gemma3 => "gemma3",
         }
     }
@@ -44,6 +50,8 @@ impl Architecture {
     pub const fn rope_type(self) -> RopeType {
         match self {
             Self::Llama => RopeType::Interleaved,
+            Self::Mistral => RopeType::Interleaved,
+            Self::Qwen2 => RopeType::NeoX,
             Self::Gemma3 => RopeType::NeoX,
         }
     }
@@ -126,7 +134,7 @@ impl ModelConfig {
     #[must_use]
     pub const fn is_global_layer(&self, index: usize) -> bool {
         match self.architecture {
-            Architecture::Llama => true,
+            Architecture::Llama | Architecture::Mistral | Architecture::Qwen2 => true,
             Architecture::Gemma3 => {
                 self.sliding_window_pattern > 0
                     && (index + 1).is_multiple_of(self.sliding_window_pattern)
@@ -170,7 +178,9 @@ impl ModelConfig {
     #[must_use]
     pub fn attention_scale(&self) -> f32 {
         match self.architecture {
-            Architecture::Llama => 1.0 / (self.key_length as f32).sqrt(),
+            Architecture::Llama | Architecture::Mistral | Architecture::Qwen2 => {
+                1.0 / (self.key_length as f32).sqrt()
+            }
             Architecture::Gemma3 => 1.0,
         }
     }
@@ -179,10 +189,20 @@ impl ModelConfig {
         let name = metadata_string(header, "general.architecture")?;
         let architecture = match name.as_str() {
             "llama" => Architecture::Llama,
+            "mistral" => Architecture::Mistral,
+            "qwen2" => Architecture::Qwen2,
             "gemma3" => Architecture::Gemma3,
             other => return Err(RuntimeError::UnsupportedArchitecture(other.to_owned())),
         };
         let prefix = architecture.metadata_prefix();
+        let prefix = if header
+            .metadata
+            .contains_key(&format!("{prefix}.embedding_length"))
+        {
+            prefix
+        } else {
+            "llama"
+        };
         let hidden_size = metadata_usize(header, &format!("{prefix}.embedding_length"))?;
         let key_length = optional_usize(header, &format!("{prefix}.attention.key_length"))?
             .unwrap_or_else(|| {
@@ -271,7 +291,11 @@ impl ModelConfig {
                 reason: "RoPE dimension must be even and no larger than key width".to_owned(),
             });
         }
-        if self.architecture == Architecture::Llama && self.key_length != self.value_length {
+        if (self.architecture == Architecture::Llama
+            || self.architecture == Architecture::Mistral
+            || self.architecture == Architecture::Qwen2)
+            && self.key_length != self.value_length
+        {
             return Err(RuntimeError::Metadata {
                 key: "attention.value_length".to_owned(),
                 reason: "llama models require equal key and value widths".to_owned(),
