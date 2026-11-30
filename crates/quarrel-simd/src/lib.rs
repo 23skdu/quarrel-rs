@@ -342,7 +342,6 @@ impl KernelSet {
 
     fn for_backend(backend: Backend) -> Self {
         let ops = match backend {
-            Backend::Scalar => scalar::kernels(),
             #[cfg(target_arch = "x86_64")]
             Backend::Sse2 => x86::sse2_kernels(),
             #[cfg(target_arch = "x86_64")]

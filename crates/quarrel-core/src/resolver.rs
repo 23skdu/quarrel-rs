@@ -1019,4 +1019,69 @@ mod tests {
             assert!(matches!(result, Err(CoreError::Resolver(_))));
         }
     }
+
+    #[test]
+    fn mutant_killers_for_resolver_sources_scan_and_ranking() {
+        let temp = TempDir::new("mutant-killers");
+        let direct_gguf = temp.write("direct-model.gguf");
+        let missing_dir = temp.path().join("does-not-exist");
+
+        // File root + missing root: kills metadata.is_file() -> false and NotFound -> true.
+        let resolver_file = ModelResolver::new(vec![direct_gguf.clone(), missing_dir]);
+        assert_eq!(
+            resolver_file.model_files().unwrap(),
+            vec![direct_gguf.clone()]
+        );
+
+        // with_sources + add_source + with_default_sources + BTreeMap Environment + home_from.
+        let mut by_source =
+            ModelResolver::with_sources([ModelSource::Explicit(temp.path().to_path_buf())]);
+        assert_eq!(by_source.discover().unwrap().len(), 1);
+        let temp2 = TempDir::new("mutant-killers-2");
+        let g2 = temp2.write("extra-model.gguf");
+        by_source.add_source(ModelSource::Explicit(g2));
+        assert_eq!(by_source.discover().unwrap().len(), 2);
+        let _default_res = ModelResolver::with_default_sources();
+
+        let btree_env = BTreeMap::from([("HOME", "/tmp/h"), ("USERPROFILE", "/tmp/u")]);
+        assert_eq!(home_from(&btree_env), PathBuf::from("/tmp/h"));
+        let btree_userprofile = BTreeMap::from([("USERPROFILE", "/tmp/u")]);
+        assert_eq!(home_from(&btree_userprofile), PathBuf::from("/tmp/u"));
+        assert!(!process_environment().is_empty());
+
+        // Directory scan depth boundary (MAX_SCAN_DEPTH = 64; depth == MAX_SCAN_DEPTH allowed, +1 skipped).
+        let depth_dir = TempDir::new("depth-check");
+        let top_file = depth_dir.write("top.gguf");
+        let _sub_file = depth_dir.write("sub/too-deep.gguf");
+        let mut depth_files = Vec::new();
+        scan_directory(depth_dir.path(), MAX_SCAN_DEPTH, &mut depth_files).unwrap();
+        assert_eq!(depth_files, vec![top_file]);
+
+        // Canonicalization and ranking edge cases.
+        assert_eq!(canonical("a b--c"), "a-b-c");
+        assert_eq!(match_rank("   ", "llama-3"), None);
+        assert_eq!(match_rank("---", "llama"), None);
+        assert_eq!(
+            match_rank("llama", "llama-3"),
+            Some(MatchRank::new(1, 0, 0, 7))
+        );
+        assert_eq!(
+            match_rank("llama", "llama3"),
+            Some(MatchRank::new(2, 0, 0, 6))
+        );
+        assert_eq!(
+            match_rank("llama3", "llama-3-8b"),
+            Some(MatchRank::new(2, 0, 0, 8))
+        );
+
+        // token_subsequence gap and start tie-breaking.
+        assert_eq!(
+            token_subsequence(&["a", "b"], &["a", "x", "b", "a", "b"]),
+            Some((0, 3))
+        );
+        assert_eq!(
+            token_subsequence(&["a", "b"], &["x", "a", "y", "b", "a", "z", "b"]),
+            Some((1, 1))
+        );
+    }
 }

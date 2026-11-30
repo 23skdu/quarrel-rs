@@ -177,12 +177,9 @@ pub fn polar_quant(
     let mut quantized = vec![0i8; n];
     let mut res_rotated = vec![0.0f32; n];
     for i in 0..n {
-        let mut q = (rotated[i] * inverse_scale).round();
-        if q > max_quant_val {
-            q = max_quant_val;
-        } else if q < -max_quant_val {
-            q = -max_quant_val;
-        }
+        let q = (rotated[i] * inverse_scale)
+            .round()
+            .clamp(-max_quant_val, max_quant_val);
         quantized[i] = q as i8;
         res_rotated[i] = rotated[i] - (q * scale);
     }

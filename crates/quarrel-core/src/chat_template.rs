@@ -444,7 +444,11 @@ mod tests {
             "{% for message in messages %}{{ message.content }}",
             "{% endif %}",
             "{% for message in wrong %}{% endfor %}",
+            "{% for m in messages extra %}{% endfor %}",
+            "{% if x extra %}{% endif %}",
             "{% set broken %}",
+            "{% set = 1 %}",
+            "{% set x = %}",
             "{% unknown %}",
         ];
         for template in templates {
@@ -453,6 +457,14 @@ mod tests {
                 Err(CoreError::Template(_))
             ));
         }
+        let expr_err = render("{{ unclosed", &BTreeMap::new(), &[])
+            .unwrap_err()
+            .to_string();
+        assert!(expr_err.contains("expression"), "{expr_err}");
+        let tag_err = render("{% unclosed", &BTreeMap::new(), &[])
+            .unwrap_err()
+            .to_string();
+        assert!(tag_err.contains("tag"), "{tag_err}");
     }
 
     #[test]

@@ -186,7 +186,7 @@ pub fn softmax(logits: &[f32]) -> Result<Vec<f32>, EngineError> {
     require_finite(logits)?;
     let weights = softmax_weights(logits)?;
     let sum: f32 = weights.iter().sum();
-    if !sum.is_finite() || sum <= 0.0 {
+    if !sum.is_finite() {
         return Err(EngineError::InvalidLogits { index: 0 });
     }
     Ok(weights.iter().map(|&weight| weight / sum).collect())
@@ -239,24 +239,9 @@ fn require_finite_or_neg_inf(logits: &[f32]) -> Result<(), EngineError> {
 }
 
 fn check_params(params: &SamplingParams) -> Result<(), EngineError> {
-    let invalid = || EngineError::InvalidParams {
+    params.validate().map_err(|_| EngineError::InvalidParams {
         reason: "quarrel-core rejected the sampling parameters",
-    };
-    params.validate().map_err(|_| invalid())?;
-
-    let temperature = params.temperature.to_f64();
-    if !temperature.is_finite() || temperature < 0.0 {
-        return Err(invalid());
-    }
-    let top_p = params.top_p.to_f64();
-    if !top_p.is_finite() || !(0.0..=1.0).contains(&top_p) {
-        return Err(invalid());
-    }
-    let repetition_penalty = params.repetition_penalty.to_f64();
-    if !repetition_penalty.is_finite() || repetition_penalty <= 0.0 {
-        return Err(invalid());
-    }
-    Ok(())
+    })
 }
 
 fn apply_repetition_penalty(
@@ -270,17 +255,16 @@ fn apply_repetition_penalty(
         return Ok(());
     }
     for &token in previous_tokens {
-        if token < 0 {
+        let Ok(index) = usize::try_from(token) else {
             continue;
-        }
-        let index = token as usize;
+        };
         if let Some(score) = scores.get_mut(index) {
             if masked && *score == f32::NEG_INFINITY {
                 continue;
             }
             // The usual GPT2-style penalty: penalise positive logits by
             // division and negative ones by multiplication.
-            *score = if *score > 0.0 {
+            *score = if *score >= 0.0 {
                 (*score as f64 / penalty) as f32
             } else {
                 (*score as f64 * penalty) as f32
@@ -304,9 +288,9 @@ fn stop_mask(params: &SamplingParams, length: usize) -> Vec<bool> {
 }
 
 fn scale_by_temperature(scores: &mut [f32], temperature: f64) -> Result<(), EngineError> {
-    if temperature < 0.0 || !temperature.is_finite() {
+    if temperature <= 0.0 || !temperature.is_finite() {
         return Err(EngineError::InvalidParams {
-            reason: "temperature must be finite and non-negative",
+            reason: "temperature must be finite and positive",
         });
     }
     let inverse = 1.0 / temperature;
@@ -601,6 +585,107 @@ mod tests {
         let probabilities = softmax(&logits).expect("finite logits");
         let expected = f64::from(probabilities[token.id as usize]).ln() as f32;
         assert!((token.logprob - expected).abs() < 1e-5);
+    }
+
+    #[test]
+    fn mutant_killers_for_sampler_helpers() {
+        use super::{
+            apply_repetition_penalty, argmax_with_neg_inf, check_params, require_finite_or_neg_inf,
+            scale_by_temperature, stop_mask, truncate_top_p,
+        };
+
+        // top_p == 0.0 disables nucleus truncation; > vs >= would truncate to 1 token.
+        let mut p0 = params();
+        p0.top_p = 0.0;
+        let ids_p0 = sample_many(42, &[1.0, 1.0], &p0, 32);
+        assert!(ids_p0.contains(&0) && ids_p0.contains(&1), "{ids_p0:?}");
+
+        // top_p == 0.5 actually truncates when top_p is in (0, 1).
+        let mut p_half = params();
+        p_half.top_p = 0.5;
+        let ids_half = sample_many(42, &[2.0, 0.0, 0.0], &p_half, 32);
+        assert!(ids_half.iter().all(|&id| id == 0), "{ids_half:?}");
+
+        // argmax_with_neg_inf error paths.
+        assert!(matches!(
+            argmax_with_neg_inf(&[]),
+            Err(EngineError::EmptyLogits)
+        ));
+        assert!(matches!(
+            argmax_with_neg_inf(&[1.0, f32::NAN]),
+            Err(EngineError::InvalidLogits { index: 1 })
+        ));
+        assert!(matches!(
+            argmax_with_neg_inf(&[1.0, f32::INFINITY]),
+            Err(EngineError::InvalidLogits { index: 1 })
+        ));
+        assert!(matches!(
+            argmax_with_neg_inf(&[f32::NEG_INFINITY]),
+            Err(EngineError::InvalidLogits { index: 0 })
+        ));
+        assert!(matches!(
+            argmax_with_neg_inf(&[f32::NAN]),
+            Err(EngineError::InvalidLogits { index: 0 })
+        ));
+        assert!(matches!(
+            argmax_with_neg_inf(&[f32::INFINITY]),
+            Err(EngineError::InvalidLogits { index: 0 })
+        ));
+        assert_eq!(argmax_with_neg_inf(&[f32::NEG_INFINITY, 2.0]), Ok(1));
+
+        // require_finite_or_neg_inf.
+        assert!(matches!(
+            require_finite_or_neg_inf(&[]),
+            Err(EngineError::EmptyLogits)
+        ));
+        assert!(matches!(
+            require_finite_or_neg_inf(&[f32::NEG_INFINITY, f32::NAN]),
+            Err(EngineError::InvalidLogits { index: 1 })
+        ));
+        assert!(matches!(
+            require_finite_or_neg_inf(&[f32::INFINITY]),
+            Err(EngineError::InvalidLogits { index: 0 })
+        ));
+        assert!(require_finite_or_neg_inf(&[f32::NEG_INFINITY, 0.0]).is_ok());
+
+        // check_params rejects invalid top_p and repetition_penalty.
+        let mut bad_p = params();
+        bad_p.top_p = 1.5;
+        assert!(check_params(&bad_p).is_err());
+        let mut bad_rep = params();
+        bad_rep.repetition_penalty = 0.2;
+        assert!(check_params(&bad_rep).is_err());
+
+        // apply_repetition_penalty: negative scores, masked -inf, and no-op cases.
+        let mut rep = params();
+        rep.repetition_penalty = 2.0;
+        let mut scores = [2.0, -2.0, f32::NEG_INFINITY];
+        apply_repetition_penalty(&mut scores, &rep, &[-1, 0, 1, 2, 99], true).unwrap();
+        assert!((scores[0] - 1.0).abs() < 1e-6);
+        assert!((scores[1] - (-4.0)).abs() < 1e-6);
+        assert_eq!(scores[2], f32::NEG_INFINITY);
+
+        // stop_mask handles negative and out-of-bounds/boundary ids.
+        let mut stop_p = params();
+        stop_p.stop_token_ids = vec![-1, 0, 3];
+        assert_eq!(stop_mask(&stop_p, 3), vec![true, false, false]);
+
+        // scale_by_temperature validation and arithmetic.
+        let mut t_scores = [1.0, 2.0, f32::NEG_INFINITY];
+        assert!(scale_by_temperature(&mut t_scores, 0.0).is_err());
+        assert!(scale_by_temperature(&mut t_scores, -0.5).is_err());
+        assert!(scale_by_temperature(&mut t_scores, f64::NAN).is_err());
+        scale_by_temperature(&mut t_scores, 0.5).unwrap();
+        assert!((t_scores[0] - 2.0).abs() < 1e-6);
+        assert!((t_scores[1] - 4.0).abs() < 1e-6);
+        assert_eq!(t_scores[2], f32::NEG_INFINITY);
+
+        // truncate_top_p exact cutoff arithmetic.
+        let mut p_scores = [0.0, -1.0, -5.0];
+        truncate_top_p(&mut p_scores, 0.85).unwrap();
+        assert_eq!(p_scores[0], 0.0);
+        assert_eq!(p_scores[1], -1.0);
+        assert_eq!(p_scores[2], f32::NEG_INFINITY);
     }
 
     proptest! {

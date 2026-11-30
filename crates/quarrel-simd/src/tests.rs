@@ -307,6 +307,9 @@ fn dispatch_forces_each_mode_and_is_stable() {
     let lhs: Vec<f32> = (0..19).map(|i| (i as f32) * 0.375 - 3.0).collect();
     let rhs: Vec<f32> = (0..19).map(|i| (i as f32) * -0.125 + 1.5).collect();
 
+    assert!(crate::backend_available(Backend::Scalar));
+    #[cfg(target_arch = "x86_64")]
+    assert!(crate::backend_available(Backend::Sse2));
     assert_eq!(KernelSet::auto().backend(), detected_backend());
     let scalar = KernelSet::for_mode(KernelMode::Scalar).expect("scalar is always available");
     let expected_product = {
@@ -323,6 +326,14 @@ fn dispatch_forces_each_mode_and_is_stable() {
             continue;
         };
         assert_eq!(Some(set.backend()), mode.resolve());
+        if set.backend() != Backend::Scalar {
+            assert_ne!(
+                set.ops.dot as usize,
+                scalar.ops.dot as usize,
+                "SIMD backend {:?} must not fall back to scalar dot",
+                set.backend()
+            );
+        }
 
         let dot = ok(set.dot(&lhs, &rhs));
         assert_eq!(dot, ok(set.dot(&lhs, &rhs)), "unstable dot in {mode:?}");
