@@ -3,6 +3,7 @@
 /debug/
 target/
 **/target/
+benchtool
 
 # Rustfmt backups and rustc internal compiler error dumps
 **/*.rs.bk

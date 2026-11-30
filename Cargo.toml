@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/quarrel-api",
+    "crates/quarrel-cli",
     "crates/quarrel-backend-cpu",
     "crates/quarrel-backend-cuda",
     "crates/quarrel-core",
@@ -31,6 +32,7 @@ quarrel-engine = { path = "crates/quarrel-engine", version = "0.1.0" }
 quarrel-flight = { path = "crates/quarrel-flight", version = "0.1.0" }
 quarrel-gguf = { path = "crates/quarrel-gguf", version = "0.1.0" }
 quarrel-runtime = { path = "crates/quarrel-runtime", version = "0.1.0" }
+quarrel-server = { path = "crates/quarrel-server", version = "0.1.0" }
 quarrel-backend-cuda = { path = "crates/quarrel-backend-cuda", version = "0.1.0" }
 quarrel-simd = { path = "crates/quarrel-simd", version = "0.1.0" }
 

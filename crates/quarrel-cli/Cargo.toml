@@ -1,0 +1,20 @@
+[package]
+name = "quarrel-cli"
+description = "Unified quarrel command-line interface (serve, generate, tokens, quantize, bench)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "quarrel"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+quarrel-gguf.workspace = true
+quarrel-runtime.workspace = true
+quarrel-server.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

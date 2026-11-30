@@ -29,8 +29,16 @@ use utoipa::OpenApi;
 /// the Arrow Flight server cannot be initialised. All are fatal for the process and are reported
 /// by `main`.
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let config = Config::parse();
+    run_with_config(Config::parse()).await
+}
 
+/// Run the server with an explicitly provided configuration (used by the unified
+/// `quarrel` CLI's `serve` subcommand).
+///
+/// # Errors
+///
+/// Same as [`run`].
+pub async fn run_with_config(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     if config.print_openapi {
         println!(
             "{}",

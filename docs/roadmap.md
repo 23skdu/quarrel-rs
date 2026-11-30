@@ -104,7 +104,7 @@ every number published in `docs/performance.md` is reproducible from a committed
 | `crates/quarrel-backend-metal` | MSL kernels via `metal` (macOS only) | `quarrel-engine` | `internal/device` (Metal) |
 | `crates/quarrel-flight` | Arrow schemas, Flight service, zero-copy encode/decode | `arrow`, `arrow-flight`, `tonic` | `internal/api` (Flight server) |
 | `crates/quarrel-api` | axum routes, OpenAI DTOs, OpenAPI generation, SSE, WebUI assets | `axum`, `utoipa`, `quarrel-core` | `internal/api` (REST), `cmd/webui` |
-| `crates/quarrel-observability` | `tracing` layers, OTLP export, Prometheus registry and metric names | `tracing`, `metrics` | `internal/metrics`, `internal/telemetry` |
+| `crates/quarrel-observability` | *(not yet a separate crate)* `tracing` layers, OTLP export, Prometheus registry and metric names currently live in `quarrel-server`; kept there per P13-07 rather than extracted | `tracing`, `metrics` | `internal/metrics`, `internal/telemetry` |
 | `crates/quarrel-cli` | `clap` binary that wires everything together | all of the above | `cmd/quarrel`, `cmd/simple`, `cmd/quantize` |
 
 Shkeleton rule: **dependencies point inward only**. `quarrel-core` must never depend on a transport,
@@ -580,7 +580,7 @@ acceptance criteria, §6 testing strategy, §7 metrics contract, and `docs/gates
       embedding model is loaded; load real GGUF `mmproj` CLIP/SigLIP vision and audio adapter
       weights to inject continuous embeddings into `quarrel-runtime`; add optional `/v1/rerank`
       backed by `quarrel-engine::vector` or cross-encoder scoring.
-- [ ] **P13-07** *(P0 · release blocker)* Consolidate unified `quarrel-cli` and reconcile crate map (`GAP-08`): unify
+- [x] **P13-07** *(P0 · release blocker)* Consolidate unified `quarrel-cli` and reconcile crate map (`GAP-08`): unify
       `serve`, `generate`, `tokens`, `quantize`, and `bench` under a single `quarrel` CLI binary
       (`crates/quarrel-cli`) and either extract `crates/quarrel-observability` or explicitly update
       §2.1 / §5 to match the final workspace layout.
