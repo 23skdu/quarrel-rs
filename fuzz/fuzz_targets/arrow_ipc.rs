@@ -3,8 +3,8 @@
 use libfuzzer_sys::fuzz_target;
 
 use quarrel_flight::{
-    decode_embed_request_rows_with_dim, decode_generate_request_view, decode_kv_block,
-    embed_request_schema, embed_request_schema_with_dim, embed_response_schema,
+    LongbowDtype, decode_embed_request_rows_with_dim, decode_generate_request_view,
+    decode_kv_block, embed_request_schema, embed_request_schema_with_dim, embed_response_schema,
     generate_request_schema, ipc_to_batch, kv_blocks_schema, validate_longbow_export_batch,
 };
 
@@ -23,6 +23,7 @@ fuzz_target!(|data: &[u8]| {
         let _ = decode_generate_request_view(&batch);
         let _ = decode_embed_request_rows_with_dim(&batch);
         let _ = decode_kv_block(&batch);
-        let _ = validate_longbow_export_batch(&batch);
+        let _ = validate_longbow_export_batch(&batch, 384, LongbowDtype::Float32);
+        let _ = validate_longbow_export_batch(&batch, 384, LongbowDtype::TurboQuant);
     }
 });
