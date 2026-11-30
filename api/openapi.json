@@ -940,6 +940,67 @@
           }
         }
       }
+    },
+    "/v1/rerank": {
+      "post": {
+        "tags": [
+          "openai"
+        ],
+        "summary": "Rerank documents against a query using pooled embedding cosine similarity.",
+        "operationId": "rerank",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RerankRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Ranked documents",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RerankResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request or unknown model",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid API key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2513,6 +2574,83 @@
           "status": {
             "type": "string",
             "description": "`ready` when the configured models directory exists."
+          }
+        }
+      },
+      "RerankRequest": {
+        "type": "object",
+        "description": "`POST /v1/rerank` request.",
+        "required": [
+          "model",
+          "query",
+          "documents"
+        ],
+        "properties": {
+          "documents": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Candidate documents."
+          },
+          "model": {
+            "type": "string",
+            "description": "Model id used to score (validated against `GET /v1/models`)."
+          },
+          "query": {
+            "type": "string",
+            "description": "Query string to rank documents against."
+          },
+          "top_n": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Optional number of top results to return (defaults to all).",
+            "minimum": 0
+          }
+        }
+      },
+      "RerankResponse": {
+        "type": "object",
+        "description": "`POST /v1/rerank` response.",
+        "required": [
+          "model",
+          "results"
+        ],
+        "properties": {
+          "model": {
+            "type": "string",
+            "description": "Model id used for scoring."
+          },
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RerankResult"
+            },
+            "description": "Ranked results, highest score first."
+          }
+        }
+      },
+      "RerankResult": {
+        "type": "object",
+        "description": "One ranked document in a rerank response.",
+        "required": [
+          "index",
+          "relevance_score"
+        ],
+        "properties": {
+          "index": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Index of the document in the input list.",
+            "minimum": 0
+          },
+          "relevance_score": {
+            "type": "number",
+            "format": "float",
+            "description": "Relevance score (cosine similarity of pooled embeddings)."
           }
         }
       },
