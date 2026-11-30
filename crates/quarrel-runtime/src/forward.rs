@@ -688,7 +688,7 @@ fn silu(value: f32) -> f32 {
     value / (1.0 + (-value).exp())
 }
 
-fn gelu_tanh(value: f32) -> f32 {
+pub(crate) fn gelu_tanh(value: f32) -> f32 {
     // ggml's tanh-GELU uses sqrt(2/pi), not sqrt(2*pi). Keep the constant at f64
     // precision so the f32 cast happens once, at the tanh result.
     const SQRT_TWO_OVER_PI: f64 = 0.797_884_560_802_865_4;

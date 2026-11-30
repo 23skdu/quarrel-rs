@@ -13,6 +13,7 @@ pub mod generate;
 #[cfg(feature = "cuda")]
 pub mod gpu_forward;
 pub mod lora;
+pub mod mmproj;
 pub mod model;
 pub mod tokenizer;
 
@@ -24,5 +25,6 @@ pub use generate::{generate_gpu, generate_gpu_stream, generate_gpu_with_grammar}
 #[cfg(feature = "cuda")]
 pub use gpu_forward::GpuForwardPass;
 pub use lora::LoraAdapter;
+pub use mmproj::{MmprojConfig, MmprojProjector};
 pub use model::{Architecture, Model, ModelConfig, RopeType};
 pub use tokenizer::{ChatMessage, Tokenizer, TokenizerKind};
