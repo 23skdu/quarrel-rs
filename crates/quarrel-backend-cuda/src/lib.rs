@@ -2546,6 +2546,301 @@ extern "C" __global__ void mm_q5k_w(const unsigned char* __restrict__ w, const f
         Ok(())
     }
 
+    /// Device-resident Q2_K matvec into a pre-allocated output buffer (84 bytes per 256 values).
+    pub fn matvec_q2_k_dev_into(
+        &self,
+        w: &CudaSlice<u8>,
+        x: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), CudaError> {
+        validate_quant_weight("matvec_q2_k", w.len(), rows, cols, 256, 84)?;
+        if x.len() != cols || out.len() != rows {
+            return Err(CudaError::InvalidInput(format!(
+                "matvec_q2_k shape mismatch: x={}, out={}, expected cols={cols}, rows={rows}",
+                x.len(),
+                out.len()
+            )));
+        }
+        let f = self.load_fn_cached("mv_q2k_w", "mv_q2k_w", || {
+            format!(
+                "{F16_TO_F32_DEVICE_FN}\n{}",
+                r#"
+extern "C" __global__ void mv_q2k_w(const unsigned char* __restrict__ w, const float* __restrict__ x, float* __restrict__ out, int rows, int cols) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows) return;
+    int blocks_per_row = (cols + 255) / 256;
+    float acc = 0.0f;
+    for (int b = 0; b < blocks_per_row; b++) {
+        const unsigned char* block = w + ((long long)i * blocks_per_row + b) * 84;
+        const unsigned char* scales = block;
+        const unsigned char* qs = block + 16;
+        unsigned short dh = (unsigned short)block[80] | ((unsigned short)block[81] << 8);
+        unsigned short dmh = (unsigned short)block[82] | ((unsigned short)block[83] << 8);
+        float d = f16_to_f32(dh);
+        float dmin = f16_to_f32(dmh);
+        int base = b * 256;
+        for (int n = 0; n < 256; n++) {
+            int col = base + n;
+            if (col >= cols) break;
+            unsigned char packed = scales[n / 16];
+            float dl = d * (float)(packed & 0x0f);
+            float ml = dmin * (float)(packed >> 4);
+            int shift = 2 * ((n % 128) / 32);
+            unsigned char q = (qs[32 * (n / 128) + (n % 32)] >> shift) & 0x03;
+            acc += (dl * (float)q - ml) * x[col];
+        }
+    }
+    out[i] = acc;
+}
+"#
+            )
+        })?;
+        let cfg = cudarc::driver::LaunchConfig {
+            grid_dim: ((rows as u32).div_ceil(256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut launch = self.stream.launch_builder(&f);
+        launch.arg(w);
+        launch.arg(x);
+        launch.arg(out);
+        let r = rows as i32;
+        let c = cols as i32;
+        launch.arg(&r);
+        launch.arg(&c);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        Ok(())
+    }
+
+    /// Batched Q2_K matmul for prefill (`1 <= batch <= MAX_PREFILL_BATCH`).
+    pub fn matmul_q2_k_dev_into(
+        &self,
+        w: &CudaSlice<u8>,
+        x: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        batch: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), CudaError> {
+        validate_quant_weight("matmul_q2_k", w.len(), rows, cols, 256, 84)?;
+        validate_batch_io("matmul_q2_k", batch, rows, cols, x.len(), out.len())?;
+        let f = self.load_fn_cached("mm_q2k_w", "mm_q2k_w", || {
+            format!(
+                "{F16_TO_F32_DEVICE_FN}\n{}",
+                r#"
+extern "C" __global__ void mm_q2k_w(const unsigned char* __restrict__ w, const float* __restrict__ x, float* __restrict__ out, int batch, int rows, int cols) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows) return;
+    int blocks_per_row = (cols + 255) / 256;
+    float acc[16];
+    #pragma unroll
+    for (int t = 0; t < 16; t++) acc[t] = 0.0f;
+    for (int b = 0; b < blocks_per_row; b++) {
+        const unsigned char* block = w + ((long long)i * blocks_per_row + b) * 84;
+        const unsigned char* scales = block;
+        const unsigned char* qs = block + 16;
+        unsigned short dh = (unsigned short)block[80] | ((unsigned short)block[81] << 8);
+        unsigned short dmh = (unsigned short)block[82] | ((unsigned short)block[83] << 8);
+        float d = f16_to_f32(dh);
+        float dmin = f16_to_f32(dmh);
+        int base = b * 256;
+        for (int n = 0; n < 256; n++) {
+            int col = base + n;
+            if (col >= cols) break;
+            unsigned char packed = scales[n / 16];
+            float dl = d * (float)(packed & 0x0f);
+            float ml = dmin * (float)(packed >> 4);
+            int shift = 2 * ((n % 128) / 32);
+            unsigned char q = (qs[32 * (n / 128) + (n % 32)] >> shift) & 0x03;
+            float wval = dl * (float)q - ml;
+            for (int t = 0; t < batch; t++) {
+                acc[t] += wval * x[t * cols + col];
+            }
+        }
+    }
+    for (int t = 0; t < batch; t++) {
+        out[t * rows + i] = acc[t];
+    }
+}
+"#
+            )
+        })?;
+        let cfg = cudarc::driver::LaunchConfig {
+            grid_dim: ((rows as u32).div_ceil(256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut launch = self.stream.launch_builder(&f);
+        launch.arg(w);
+        launch.arg(x);
+        launch.arg(out);
+        let b = batch as i32;
+        let r = rows as i32;
+        let c = cols as i32;
+        launch.arg(&b);
+        launch.arg(&r);
+        launch.arg(&c);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        Ok(())
+    }
+
+    /// Device-resident Q3_K matvec into a pre-allocated output buffer (110 bytes per 256 values).
+    pub fn matvec_q3_k_dev_into(
+        &self,
+        w: &CudaSlice<u8>,
+        x: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), CudaError> {
+        validate_quant_weight("matvec_q3_k", w.len(), rows, cols, 256, 110)?;
+        if x.len() != cols || out.len() != rows {
+            return Err(CudaError::InvalidInput(format!(
+                "matvec_q3_k shape mismatch: x={}, out={}, expected cols={cols}, rows={rows}",
+                x.len(),
+                out.len()
+            )));
+        }
+        let f = self.load_fn_cached("mv_q3k_w", "mv_q3k_w", || {
+            format!(
+                "{F16_TO_F32_DEVICE_FN}\n{}",
+                r#"
+extern "C" __global__ void mv_q3k_w(const unsigned char* __restrict__ w, const float* __restrict__ x, float* __restrict__ out, int rows, int cols) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows) return;
+    int blocks_per_row = (cols + 255) / 256;
+    float acc = 0.0f;
+    for (int b = 0; b < blocks_per_row; b++) {
+        const unsigned char* block = w + ((long long)i * blocks_per_row + b) * 110;
+        const unsigned char* hmask = block;
+        const unsigned char* qs = block + 32;
+        const unsigned char* packed = block + 96;
+        int scales[16];
+        for (int k = 0; k < 4; k++) {
+            scales[k]      = (int)((packed[k] & 0x0f) | ((packed[8 + k] & 0x03) << 4)) - 32;
+            scales[4 + k]  = (int)((packed[4 + k] & 0x0f) | (((packed[8 + k] >> 2) & 0x03) << 4)) - 32;
+            scales[8 + k]  = (int)(((packed[k] >> 4) & 0x0f) | (((packed[8 + k] >> 4) & 0x03) << 4)) - 32;
+            scales[12 + k] = (int)(((packed[4 + k] >> 4) & 0x0f) | (((packed[8 + k] >> 6) & 0x03) << 4)) - 32;
+        }
+        unsigned short dh = (unsigned short)block[108] | ((unsigned short)block[109] << 8);
+        float d = f16_to_f32(dh);
+        int base = b * 256;
+        for (int n = 0; n < 256; n++) {
+            int col = base + n;
+            if (col >= cols) break;
+            int half = n / 128;
+            int shift = 2 * ((n % 128) / 32);
+            int l = n % 32;
+            int low = (int)((qs[32 * half + l] >> shift) & 0x03);
+            unsigned char mask = (unsigned char)(1u << (4 * half + (n % 128) / 32));
+            int sign_adjust = (hmask[l] & mask) != 0 ? 0 : 4;
+            float wval = d * (float)scales[n / 16] * (float)(low - sign_adjust);
+            acc += wval * x[col];
+        }
+    }
+    out[i] = acc;
+}
+"#
+            )
+        })?;
+        let cfg = cudarc::driver::LaunchConfig {
+            grid_dim: ((rows as u32).div_ceil(256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut launch = self.stream.launch_builder(&f);
+        launch.arg(w);
+        launch.arg(x);
+        launch.arg(out);
+        let r = rows as i32;
+        let c = cols as i32;
+        launch.arg(&r);
+        launch.arg(&c);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        Ok(())
+    }
+
+    /// Batched Q3_K matmul for prefill (`1 <= batch <= MAX_PREFILL_BATCH`).
+    pub fn matmul_q3_k_dev_into(
+        &self,
+        w: &CudaSlice<u8>,
+        x: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        batch: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), CudaError> {
+        validate_quant_weight("matmul_q3_k", w.len(), rows, cols, 256, 110)?;
+        validate_batch_io("matmul_q3_k", batch, rows, cols, x.len(), out.len())?;
+        let f = self.load_fn_cached("mm_q3k_w", "mm_q3k_w", || {
+            format!(
+                "{F16_TO_F32_DEVICE_FN}\n{}",
+                r#"
+extern "C" __global__ void mm_q3k_w(const unsigned char* __restrict__ w, const float* __restrict__ x, float* __restrict__ out, int batch, int rows, int cols) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows) return;
+    int blocks_per_row = (cols + 255) / 256;
+    float acc[16];
+    #pragma unroll
+    for (int t = 0; t < 16; t++) acc[t] = 0.0f;
+    for (int b = 0; b < blocks_per_row; b++) {
+        const unsigned char* block = w + ((long long)i * blocks_per_row + b) * 110;
+        const unsigned char* hmask = block;
+        const unsigned char* qs = block + 32;
+        const unsigned char* packed = block + 96;
+        int scales[16];
+        for (int k = 0; k < 4; k++) {
+            scales[k]      = (int)((packed[k] & 0x0f) | ((packed[8 + k] & 0x03) << 4)) - 32;
+            scales[4 + k]  = (int)((packed[4 + k] & 0x0f) | (((packed[8 + k] >> 2) & 0x03) << 4)) - 32;
+            scales[8 + k]  = (int)(((packed[k] >> 4) & 0x0f) | (((packed[8 + k] >> 4) & 0x03) << 4)) - 32;
+            scales[12 + k] = (int)(((packed[4 + k] >> 4) & 0x0f) | (((packed[8 + k] >> 6) & 0x03) << 4)) - 32;
+        }
+        unsigned short dh = (unsigned short)block[108] | ((unsigned short)block[109] << 8);
+        float d = f16_to_f32(dh);
+        int base = b * 256;
+        for (int n = 0; n < 256; n++) {
+            int col = base + n;
+            if (col >= cols) break;
+            int half = n / 128;
+            int shift = 2 * ((n % 128) / 32);
+            int l = n % 32;
+            int low = (int)((qs[32 * half + l] >> shift) & 0x03);
+            unsigned char mask = (unsigned char)(1u << (4 * half + (n % 128) / 32));
+            int sign_adjust = (hmask[l] & mask) != 0 ? 0 : 4;
+            float wval = d * (float)scales[n / 16] * (float)(low - sign_adjust);
+            for (int t = 0; t < batch; t++) {
+                acc[t] += wval * x[t * cols + col];
+            }
+        }
+    }
+    for (int t = 0; t < batch; t++) {
+        out[t * rows + i] = acc[t];
+    }
+}
+"#
+            )
+        })?;
+        let cfg = cudarc::driver::LaunchConfig {
+            grid_dim: ((rows as u32).div_ceil(256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut launch = self.stream.launch_builder(&f);
+        launch.arg(w);
+        launch.arg(x);
+        launch.arg(out);
+        let b = batch as i32;
+        let r = rows as i32;
+        let c = cols as i32;
+        launch.arg(&b);
+        launch.arg(&r);
+        launch.arg(&c);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        Ok(())
+    }
+
     /// Batched Q4_K matmul for prefill (`1 <= batch <= MAX_PREFILL_BATCH`).
     pub fn matmul_q4_k_dev_into(
         &self,
@@ -5292,6 +5587,83 @@ mod tests {
                 assert!(
                     (mm_q5k[t * rows + r] - mv_t[r]).abs() < 1e-4,
                     "q5k mismatch t={t} r={r}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn q2k_and_q3k_matvec_and_matmul_match_cpu() {
+        let Ok(handle) = CudaDeviceHandle::new() else {
+            eprintln!("skipping CUDA q2k/q3k test: no CUDA device");
+            return;
+        };
+        let rows = 4usize;
+        let cols = 256usize;
+        let batch = 2usize;
+        let x: Vec<f32> = (0..batch * cols)
+            .map(|i| ((i % 17) as f32 - 8.0) * 0.1)
+            .collect();
+        let d_x = handle.upload_f32(&x).unwrap();
+
+        // Q2_K: 84 bytes per 256 values (valid f16 d/dmin at bytes 80..84)
+        let mut q2k_w = vec![0u8; rows * 84];
+        for r in 0..rows {
+            for i in 0..80 {
+                q2k_w[r * 84 + i] = ((r * 37 + i * 13) % 251) as u8;
+            }
+            let d = half::f16::from_f32(0.125).to_le_bytes();
+            let dmin = half::f16::from_f32(0.0625).to_le_bytes();
+            q2k_w[r * 84 + 80..r * 84 + 82].copy_from_slice(&d);
+            q2k_w[r * 84 + 82..r * 84 + 84].copy_from_slice(&dmin);
+        }
+        let mut q2k_cpu = vec![0.0f32; rows * cols];
+        quarrel_gguf::quant::dequantize_q2_k(&q2k_w, &mut q2k_cpu).unwrap();
+        let d_q2k = handle.upload_u8(&q2k_w).unwrap();
+        let mut d_out_q2k = handle.alloc_f32(batch * rows).unwrap();
+        handle
+            .matmul_q2_k_dev_into(&d_q2k, &d_x, &mut d_out_q2k, batch, rows, cols)
+            .unwrap();
+        let gpu_q2k = handle.download_f32(&d_out_q2k).unwrap();
+        for t in 0..batch {
+            for r in 0..rows {
+                let cpu: f32 = (0..cols)
+                    .map(|c| q2k_cpu[r * cols + c] * x[t * cols + c])
+                    .sum();
+                assert!(
+                    (gpu_q2k[t * rows + r] - cpu).abs() < 1e-4,
+                    "q2k mismatch t={t} r={r} gpu={} cpu={cpu}",
+                    gpu_q2k[t * rows + r]
+                );
+            }
+        }
+
+        // Q3_K: 110 bytes per 256 values (valid f16 d at bytes 108..110)
+        let mut q3k_w = vec![0u8; rows * 110];
+        for r in 0..rows {
+            for i in 0..108 {
+                q3k_w[r * 110 + i] = ((r * 29 + i * 19) % 251) as u8;
+            }
+            let d = half::f16::from_f32(0.0625).to_le_bytes();
+            q3k_w[r * 110 + 108..r * 110 + 110].copy_from_slice(&d);
+        }
+        let mut q3k_cpu = vec![0.0f32; rows * cols];
+        quarrel_gguf::quant::dequantize_q3_k(&q3k_w, &mut q3k_cpu).unwrap();
+        let d_q3k = handle.upload_u8(&q3k_w).unwrap();
+        let mut d_out_q3k = handle.alloc_f32(batch * rows).unwrap();
+        handle
+            .matmul_q3_k_dev_into(&d_q3k, &d_x, &mut d_out_q3k, batch, rows, cols)
+            .unwrap();
+        let gpu_q3k = handle.download_f32(&d_out_q3k).unwrap();
+        for t in 0..batch {
+            for r in 0..rows {
+                let cpu: f32 = (0..cols)
+                    .map(|c| q3k_cpu[r * cols + c] * x[t * cols + c])
+                    .sum();
+                assert!(
+                    (gpu_q3k[t * rows + r] - cpu).abs() < 1e-4,
+                    "q3k mismatch t={t} r={r} gpu={} cpu={cpu}",
+                    gpu_q3k[t * rows + r]
                 );
             }
         }

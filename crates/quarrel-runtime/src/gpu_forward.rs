@@ -24,6 +24,8 @@ enum GpuWeight {
     F32(CudaSlice<f32>),
     F16(CudaSlice<u16>),
     BF16(CudaSlice<u16>),
+    Q2K(CudaSlice<u8>),
+    Q3K(CudaSlice<u8>),
     Q4K(CudaSlice<u8>),
     Q5K(CudaSlice<u8>),
     Q5_0(CudaSlice<u8>),
@@ -45,6 +47,8 @@ impl GpuWeight {
             Self::F32(w) => cuda.matvec_f32_dev_into(w, x, out, rows, cols),
             Self::F16(w) => cuda.matvec_f16_dev_into(w, x, out, rows, cols),
             Self::BF16(w) => cuda.matvec_bf16_dev_into(w, x, out, rows, cols),
+            Self::Q2K(w) => cuda.matvec_q2_k_dev_into(w, x, out, rows, cols),
+            Self::Q3K(w) => cuda.matvec_q3_k_dev_into(w, x, out, rows, cols),
             Self::Q4K(w) => cuda.matvec_q4_k_dev_into(w, x, out, rows, cols),
             Self::Q5K(w) => cuda.matvec_q5_k_dev_into(w, x, out, rows, cols),
             Self::Q5_0(w) => cuda.matvec_q5_0_dev_into(w, x, out, rows, cols),
@@ -67,6 +71,8 @@ impl GpuWeight {
             Self::F32(w) => cuda.matmul_f32_dev_into(w, x, out, batch, rows, cols),
             Self::F16(w) => cuda.matmul_f16_dev_into(w, x, out, batch, rows, cols),
             Self::BF16(w) => cuda.matmul_bf16_dev_into(w, x, out, batch, rows, cols),
+            Self::Q2K(w) => cuda.matmul_q2_k_dev_into(w, x, out, batch, rows, cols),
+            Self::Q3K(w) => cuda.matmul_q3_k_dev_into(w, x, out, batch, rows, cols),
             Self::Q4K(w) => cuda.matmul_q4_k_dev_into(w, x, out, batch, rows, cols),
             Self::Q5K(w) => cuda.matmul_q5_k_dev_into(w, x, out, batch, rows, cols),
             Self::Q5_0(w) => cuda.matmul_q5_0_dev_into(w, x, out, batch, rows, cols),
@@ -1336,6 +1342,12 @@ fn upload_projection(
         });
     }
     match tensor.dtype() {
+        DType::Q2_K => Ok(GpuWeight::Q2K(
+            cuda.upload_u8(tensor.as_bytes()).map_err(map_cuda)?,
+        )),
+        DType::Q3_K => Ok(GpuWeight::Q3K(
+            cuda.upload_u8(tensor.as_bytes()).map_err(map_cuda)?,
+        )),
         DType::Q4_K => Ok(GpuWeight::Q4K(
             cuda.upload_u8(tensor.as_bytes()).map_err(map_cuda)?,
         )),
