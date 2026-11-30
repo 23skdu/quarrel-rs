@@ -601,6 +601,81 @@ extern "C" __global__ void mv_f16_w(const unsigned short* __restrict__ w, const 
         Ok(d_out)
     }
 
+    /// Device-resident BF16 weights x FP32 activations matvec into a pre-allocated
+    /// output buffer: `out = W @ x`. BF16 weights are converted to F32 on device.
+    pub fn matvec_bf16_dev_into(
+        &self,
+        w: &CudaSlice<u16>,
+        x: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), CudaError> {
+        let total = checked_matvec_elems(rows, cols)?;
+        if w.len() != total || x.len() != cols || out.len() != rows {
+            return Err(CudaError::InvalidInput(format!(
+                "matvec_bf16 shape mismatch: w={}, x={}, out={}, expected w={}, x={}, out={}",
+                w.len(),
+                x.len(),
+                out.len(),
+                total,
+                cols,
+                rows
+            )));
+        }
+        let f = self.load_fn_cached("mv_bf16_w", "mv_bf16_w", || {
+            r#"
+extern "C" __global__ void mv_bf16_w(const unsigned short* __restrict__ w, const float* __restrict__ x, float* __restrict__ out, int rows, int cols) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int i = blockIdx.x * 4 + warp_id;
+    if (i >= rows) return;
+    float acc = 0.0f;
+    long long base = (long long)i * (long long)cols;
+    for (int j = lane; j < cols; j += 32) {
+        float wv = __uint_as_float((unsigned int)w[base + j] << 16);
+        acc += wv * x[j];
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    if (lane == 0) out[i] = acc;
+}
+"#
+            .to_owned()
+        })?;
+        let stream = self.ctx.default_stream();
+        let cfg = warp4_launch_cfg(rows);
+        let mut launch = stream.launch_builder(&f);
+        launch.arg(w);
+        launch.arg(x);
+        launch.arg(out);
+        let r = rows as i32;
+        let c = cols as i32;
+        launch.arg(&r);
+        launch.arg(&c);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        Ok(())
+    }
+
+    /// Device-resident BF16 weights x FP32 activations matvec (`out` is FP32).
+    pub fn matvec_bf16_dev(
+        &self,
+        w: &CudaSlice<u16>,
+        x: &CudaSlice<f32>,
+        rows: usize,
+        cols: usize,
+    ) -> Result<CudaSlice<f32>, CudaError> {
+        checked_matvec_elems(rows, cols)?;
+        let mut d_out = self
+            .ctx
+            .default_stream()
+            .alloc_zeros::<f32>(rows)
+            .map_err(CudaError::from)?;
+        self.matvec_bf16_dev_into(w, x, &mut d_out, rows, cols)?;
+        Ok(d_out)
+    }
+
     /// Device-resident Q4_K matvec into `out`, supporting aligned and straddling rows.
     pub fn matvec_q4_k_dev_into(
         &self,
@@ -3437,6 +3512,25 @@ extern "C" __global__ void add_assign_d(float* dst, const float* rhs, int n) {
         let d_w = stream.clone_htod(weights_f16).map_err(CudaError::from)?;
         let d_x = stream.clone_htod(x).map_err(CudaError::from)?;
         let d_out = self.matvec_f16_dev(&d_w, &d_x, rows, cols)?;
+        self.download_f32(&d_out)
+    }
+
+    /// BF16 weights × FP32 activations matrix-vector product on the device.
+    pub fn matvec_bf16(
+        &self,
+        weights_bf16: &[u16],
+        x: &[f32],
+        rows: usize,
+        cols: usize,
+    ) -> Result<Vec<f32>, CudaError> {
+        let total = checked_matvec_elems(rows, cols)?;
+        if weights_bf16.len() != total || x.len() != cols {
+            return Err(CudaError::InvalidInput("shape mismatch".to_owned()));
+        }
+        let stream = self.ctx.default_stream();
+        let d_w = stream.clone_htod(weights_bf16).map_err(CudaError::from)?;
+        let d_x = stream.clone_htod(x).map_err(CudaError::from)?;
+        let d_out = self.matvec_bf16_dev(&d_w, &d_x, rows, cols)?;
         self.download_f32(&d_out)
     }
 
