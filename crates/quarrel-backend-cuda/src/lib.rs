@@ -338,6 +338,24 @@ impl CudaDeviceHandle {
         }
     }
 
+    /// Allocate zeroed `u8` device memory.
+    pub fn alloc_u8(&self, n: usize) -> Result<CudaSlice<u8>, CudaError> {
+        if n == 0 {
+            return Err(CudaError::InvalidInput(
+                "cannot allocate zero u8 elements".to_owned(),
+            ));
+        }
+        let bytes = n as u64;
+        self.reserve_vram(bytes)?;
+        match self.ctx.default_stream().alloc_zeros::<u8>(n) {
+            Ok(slice) => Ok(slice),
+            Err(err) => {
+                self.release_vram_bytes(bytes);
+                Err(CudaError::from(err))
+            }
+        }
+    }
+
     /// Copy host `f32` data into the leading prefix `dst[..src.len()]` without allocating.
     pub fn copy_htod_prefix(&self, src: &[f32], dst: &mut CudaSlice<f32>) -> Result<(), CudaError> {
         if src.is_empty() || src.len() > dst.len() {
@@ -375,6 +393,14 @@ impl CudaDeviceHandle {
 
     /// Download device `u32` memory to a host vector.
     pub fn download_u32(&self, s: &CudaSlice<u32>) -> Result<Vec<u32>, CudaError> {
+        self.ctx
+            .default_stream()
+            .clone_dtoh(s)
+            .map_err(CudaError::from)
+    }
+
+    /// Download device `u8` memory to a host vector.
+    pub fn download_u8(&self, s: &CudaSlice<u8>) -> Result<Vec<u8>, CudaError> {
         self.ctx
             .default_stream()
             .clone_dtoh(s)
@@ -4210,6 +4236,230 @@ extern "C" __global__ void add_assign_d(float* dst, const float* rhs, int n) {
         self.download_f32(&d_out)
     }
 
+    /// Device-resident TurboQuant PolarQuant encoding matching `quarrel_simd::turboquant::polar_quant`.
+    ///
+    /// Returns `(quantized_i8_as_u8, scale, residual_in_original_space)`.
+    pub fn turboquant_polar_quant_dev(
+        &self,
+        input: &CudaSlice<f32>,
+        rotation: Option<&CudaSlice<f32>>,
+        n: usize,
+        bits: usize,
+    ) -> Result<(CudaSlice<u8>, f32, CudaSlice<f32>), CudaError> {
+        if n == 0 || input.len() < n {
+            return Err(CudaError::InvalidInput(format!(
+                "turboquant_polar_quant invalid n={n}, input={}",
+                input.len()
+            )));
+        }
+        if let Some(rot) = rotation
+            && rot.len() < n * n
+        {
+            return Err(CudaError::InvalidInput(format!(
+                "turboquant_polar_quant rotation length {} < {}",
+                rot.len(),
+                n * n
+            )));
+        }
+        let bits = bits.max(2);
+        let max_quant_val = ((1i32 << (bits - 1)) - 1) as f32;
+
+        let mut rotated = self.alloc_f32(n)?;
+        if let Some(rot) = rotation {
+            let f_rot = self.load_fn_cached("tq_fwd_rot", "tq_fwd_rot", || {
+                r#"
+extern "C" __global__ void tq_fwd_rot(const float* __restrict__ rot, const float* __restrict__ inp, float* __restrict__ out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float sum = 0.0f;
+    long long base = (long long)i * (long long)n;
+    for (int j = 0; j < n; j++) {
+        sum += rot[base + j] * inp[j];
+    }
+    out[i] = sum;
+}
+"#
+                .to_owned()
+            })?;
+            let cfg = cudarc::driver::LaunchConfig {
+                grid_dim: ((n as u32).div_ceil(256), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut launch = self.stream.launch_builder(&f_rot);
+            launch.arg(rot);
+            launch.arg(input);
+            launch.arg(&mut rotated);
+            let ni = n as i32;
+            launch.arg(&ni);
+            unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        } else {
+            self.stream
+                .memcpy_dtod(&input.slice(0..n), &mut rotated)
+                .map_err(CudaError::from)?;
+        }
+
+        let rotated_host = self.download_f32(&rotated)?;
+        let max_abs = rotated_host.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
+        let mut scale = if max_abs == 0.0 {
+            1.0
+        } else {
+            max_abs / max_quant_val
+        };
+        if scale == 0.0 {
+            scale = 1.0;
+        }
+        let inv_scale = 1.0 / scale;
+
+        let mut quantized = self.alloc_u8(n)?;
+        let mut res_rotated = self.alloc_f32(n)?;
+        let f_q = self.load_fn_cached("tq_quant_res", "tq_quant_res", || {
+            r#"
+extern "C" __global__ void tq_quant_res(const float* __restrict__ rotated, unsigned char* __restrict__ quant, float* __restrict__ res_rot, float inv_scale, float scale, float max_q, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float q = rintf(rotated[i] * inv_scale);
+    if (q < -max_q) q = -max_q;
+    if (q > max_q) q = max_q;
+    quant[i] = (unsigned char)((signed char)q);
+    res_rot[i] = rotated[i] - (q * scale);
+}
+"#
+            .to_owned()
+        })?;
+        let cfg = cudarc::driver::LaunchConfig {
+            grid_dim: ((n as u32).div_ceil(256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut launch = self.stream.launch_builder(&f_q);
+        launch.arg(&rotated);
+        launch.arg(&mut quantized);
+        launch.arg(&mut res_rotated);
+        launch.arg(&inv_scale);
+        launch.arg(&scale);
+        launch.arg(&max_quant_val);
+        let ni = n as i32;
+        launch.arg(&ni);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+
+        let mut residual = self.alloc_f32(n)?;
+        if let Some(rot) = rotation {
+            let f_inv = self.load_fn_cached("tq_inv_rot", "tq_inv_rot", || {
+                r#"
+extern "C" __global__ void tq_inv_rot(const float* __restrict__ rot, const float* __restrict__ inp, float* __restrict__ out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float sum = 0.0f;
+    for (int j = 0; j < n; j++) {
+        sum += rot[(long long)j * (long long)n + i] * inp[j];
+    }
+    out[i] = sum;
+}
+"#
+                .to_owned()
+            })?;
+            let mut launch = self.stream.launch_builder(&f_inv);
+            launch.arg(rot);
+            launch.arg(&res_rotated);
+            launch.arg(&mut residual);
+            launch.arg(&ni);
+            unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        } else {
+            self.stream
+                .memcpy_dtod(&res_rotated, &mut residual)
+                .map_err(CudaError::from)?;
+        }
+
+        Ok((quantized, scale, residual))
+    }
+
+    /// Device-resident TurboQuant dequantization matching `quarrel_simd::turboquant::dequantize_turbo_quant`.
+    pub fn turboquant_dequantize_dev(
+        &self,
+        quantized: &CudaSlice<u8>,
+        scale: f32,
+        rotation: Option<&CudaSlice<f32>>,
+        out: &mut CudaSlice<f32>,
+        n: usize,
+    ) -> Result<(), CudaError> {
+        if n == 0 || quantized.len() < n || out.len() < n {
+            return Err(CudaError::InvalidInput(format!(
+                "turboquant_dequantize invalid n={n}, quant={}, out={}",
+                quantized.len(),
+                out.len()
+            )));
+        }
+        if !scale.is_finite() || scale == 0.0 {
+            return Err(CudaError::InvalidInput(format!(
+                "turboquant_dequantize invalid scale={scale}"
+            )));
+        }
+        if let Some(rot) = rotation
+            && rot.len() < n * n
+        {
+            return Err(CudaError::InvalidInput(format!(
+                "turboquant_dequantize rotation length {} < {}",
+                rot.len(),
+                n * n
+            )));
+        }
+
+        let mut scaled = self.alloc_f32(n)?;
+        let f_sc = self.load_fn_cached("tq_dequant_scale", "tq_dequant_scale", || {
+            r#"
+extern "C" __global__ void tq_dequant_scale(const unsigned char* __restrict__ quant, float* __restrict__ out, float scale, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    out[i] = (float)((signed char)quant[i]) * scale;
+}
+"#
+            .to_owned()
+        })?;
+        let cfg = cudarc::driver::LaunchConfig {
+            grid_dim: ((n as u32).div_ceil(256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut launch = self.stream.launch_builder(&f_sc);
+        launch.arg(quantized);
+        launch.arg(&mut scaled);
+        launch.arg(&scale);
+        let ni = n as i32;
+        launch.arg(&ni);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+
+        if let Some(rot) = rotation {
+            let f_inv = self.load_fn_cached("tq_inv_rot", "tq_inv_rot", || {
+                r#"
+extern "C" __global__ void tq_inv_rot(const float* __restrict__ rot, const float* __restrict__ inp, float* __restrict__ out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float sum = 0.0f;
+    for (int j = 0; j < n; j++) {
+        sum += rot[(long long)j * (long long)n + i] * inp[j];
+    }
+    out[i] = sum;
+}
+"#
+                .to_owned()
+            })?;
+            let mut launch = self.stream.launch_builder(&f_inv);
+            launch.arg(rot);
+            launch.arg(&scaled);
+            launch.arg(out);
+            launch.arg(&ni);
+            unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        } else {
+            let mut view = out.slice_mut(0..n);
+            self.stream
+                .memcpy_dtod(&scaled, &mut view)
+                .map_err(CudaError::from)?;
+        }
+
+        Ok(())
+    }
+
     /// BF16 weights × FP32 activations matrix-vector product on the device.
     pub fn matvec_bf16(
         &self,
@@ -5666,6 +5916,57 @@ mod tests {
                     gpu_q3k[t * rows + r]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn turboquant_gpu_matches_simd_reference() {
+        let Ok(handle) = CudaDeviceHandle::new() else {
+            eprintln!("skipping CUDA turboquant test: no CUDA device");
+            return;
+        };
+        let n = 32usize;
+        let input: Vec<f32> = (0..n).map(|i| ((i as f32) - 15.5) * 0.37).collect();
+        // Orthonormal-ish DCT-II rotation matrix
+        let mut rot = vec![0.0f32; n * n];
+        let s0 = (1.0 / n as f64).sqrt() as f32;
+        let sn = (2.0 / n as f64).sqrt() as f32;
+        for i in 0..n {
+            let s = if i == 0 { s0 } else { sn };
+            for j in 0..n {
+                rot[i * n + j] = s
+                    * (std::f64::consts::PI * i as f64 * (j as f64 + 0.5) / n as f64).cos() as f32;
+            }
+        }
+
+        let (cpu_q, cpu_scale, cpu_res) =
+            quarrel_simd::turboquant::polar_quant(&input, &rot, n, 4).unwrap();
+        let cpu_deq =
+            quarrel_simd::turboquant::dequantize_turbo_quant(&cpu_q, cpu_scale, &rot, n).unwrap();
+
+        let d_in = handle.upload_f32(&input).unwrap();
+        let d_rot = handle.upload_f32(&rot).unwrap();
+        let (d_q, gpu_scale, d_res) = handle
+            .turboquant_polar_quant_dev(&d_in, Some(&d_rot), n, 4)
+            .unwrap();
+        let gpu_q: Vec<i8> = handle
+            .download_u8(&d_q)
+            .unwrap()
+            .into_iter()
+            .map(|b| b as i8)
+            .collect();
+        let gpu_res = handle.download_f32(&d_res).unwrap();
+        let mut d_deq = handle.alloc_f32(n).unwrap();
+        handle
+            .turboquant_dequantize_dev(&d_q, gpu_scale, Some(&d_rot), &mut d_deq, n)
+            .unwrap();
+        let gpu_deq = handle.download_f32(&d_deq).unwrap();
+
+        assert!((cpu_scale - gpu_scale).abs() < 1e-5);
+        assert_eq!(cpu_q, gpu_q);
+        for i in 0..n {
+            assert!((cpu_res[i] - gpu_res[i]).abs() < 1e-4, "res mismatch i={i}");
+            assert!((cpu_deq[i] - gpu_deq[i]).abs() < 1e-4, "deq mismatch i={i}");
         }
     }
 }
