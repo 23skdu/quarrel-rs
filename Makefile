@@ -467,6 +467,10 @@ allocation-gate:
 leak-gate:
 	$(CARGO) test --locked -p quarrel-server --test leak_gate -- --nocapture
 
+## G5 RSS gate: 4B Q8_0 model stays within 20 MB of mapped weights (skips without QUARREL_MODEL_DIR)
+rss-gate:
+	$(CARGO) test --locked -p quarrel-server --test rss_gate -- --nocapture
+
 ## Lint the Helm chart
 helm-lint:
 	$(HELM) lint helm/quarrel --strict
