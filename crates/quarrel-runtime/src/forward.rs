@@ -613,6 +613,60 @@ fn gelu_tanh(value: f32) -> f32 {
     0.5 * value * (1.0 + inner.tanh() as f32)
 }
 
+/// Bridge exposing an [`InferenceSession`] as a [`quarrel_engine::Backend`].
+///
+/// The bridge resets and re-runs the forward pass over the supplied token slice
+/// on every call, so it is O(n) per invocation; it exists to let
+/// `quarrel-engine` primitives (speculative decoding, grammar PDA, continuous
+/// batching) drive real GGUF models. Stateful/mutable access is handled through
+/// interior mutability.
+pub struct SessionBackend<'a> {
+    session: std::cell::RefCell<InferenceSession<'a>>,
+}
+
+impl<'a> SessionBackend<'a> {
+    /// Wrap a mutable session.
+    #[must_use]
+    pub fn new(session: InferenceSession<'a>) -> Self {
+        Self {
+            session: std::cell::RefCell::new(session),
+        }
+    }
+
+    /// Borrow the inner session mutably.
+    pub fn session_mut(&self) -> std::cell::RefMut<'_, InferenceSession<'a>> {
+        self.session.borrow_mut()
+    }
+}
+
+impl quarrel_engine::backend::Backend for SessionBackend<'_> {
+    fn name(&self) -> &'static str {
+        "quarrel-runtime"
+    }
+
+    fn forward(&self, tokens: &[i32]) -> Result<Vec<f32>, quarrel_engine::EngineError> {
+        if tokens.is_empty() {
+            return Err(quarrel_engine::EngineError::InvalidParams {
+                reason: "empty token slice",
+            });
+        }
+        let mut session = self.session.borrow_mut();
+        session.reset();
+        let mut logits = Vec::new();
+        for (pos, &t) in tokens.iter().enumerate() {
+            logits = session.forward(t as u32, pos).map_err(|_| {
+                quarrel_engine::EngineError::InvalidParams {
+                    reason: "forward failed",
+                }
+            })?;
+        }
+        // logits currently hold the prediction for the *next* token after the
+        // last supplied token. Return them; callers that want the last-token
+        // logits are responsible for slicing the prompt accordingly.
+        Ok(logits)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

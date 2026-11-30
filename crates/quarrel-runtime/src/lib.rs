@@ -17,7 +17,7 @@ pub mod model;
 pub mod tokenizer;
 
 pub use error::RuntimeError;
-pub use forward::{InferenceSession, KvCache};
+pub use forward::{InferenceSession, KvCache, SessionBackend};
 pub use generate::{GenerationOptions, generate, generate_stream, generate_with_grammar};
 #[cfg(feature = "cuda")]
 pub use generate::{generate_gpu, generate_gpu_stream};
