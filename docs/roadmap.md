@@ -301,22 +301,20 @@ context holds constant VRAM; `loom` concurrency tests pass (`make loom`).
 
 | Gap | Priority | Area | Remaining gap | Remediation |
 |-----|----------|------|---------------|-------------|
-| **GAP-04** | P1 | Live runtime wiring for `quarrel-engine` primitives | `SessionBackend` bridge and `quarrel-runtime::generate_with_grammar` landed, but live HTTP/Flight serving in `quarrel-api/src/native.rs` still runs single-request workers without continuous batching, paged KV, speculative decoding, or grammar-constrained logits on tool calls. | `P13-04` |
-| **GAP-05** | P1 | `quarrel-runtime` architectures, CUDA quants & long-context KV | Jinja2 chat templates and `mistral`/`qwen2`/`phi3`/`granite`/`gemma4` forward routing + CUDA `BF16`/`Q5_K` kernels landed in `quarrel-backend-cuda`; remaining: `qwen35` hybrid SSM + full attention, `Q3_K`/`Q2_K` CUDA kernels + wiring `BF16`/`Q5_K` into `GpuForwardPass`, ring-buffer sliding-window KV for 100k+ tokens, and SIMD/CUDA `turboquant`. | `P13-05` |
-| **GAP-06** | P1 | Multimodal `mmproj` weights & vector index | Real GGUF hidden-state embeddings and `/v1/rerank` landed; remaining: real `mmproj` CLIP/SigLIP/audio weight execution in `quarrel-runtime` and `quarrel-engine::vector` IVF/HNSW backing. | `P13-06` |
+| **GAP-04** | P1 | Live runtime wiring for `quarrel-engine` primitives | `SessionBackend`, `quarrel-runtime::generate_with_grammar`, `generate_gpu_with_grammar`, and native GGUF tool-call grammar PDA decoding in `quarrel-api/src/native.rs` landed; remaining: continuous batching (`scheduler` + paged `kv`) and speculative decoding in live HTTP/Flight workers. | `P13-04` |
+| **GAP-05** | P1 | `quarrel-runtime` architectures, CUDA quants & long-context KV | Ring-buffer sliding-window KV (CPU + CUDA), `Qwen35` architecture routing, and native `BF16`/`Q5_K` CUDA `matvec`+`matmul` wiring in `GpuForwardPass` landed; remaining: `qwen35` hybrid SSM attention, `Q3_K`/`Q2_K` CUDA kernels, and CUDA `turboquant`. | `P13-05` |
+| **GAP-06** | P1 | Multimodal `mmproj` weights & vector index | `quarrel-engine::vector` (`VectorStore` + IVF coarse search) and `/v1/rerank` wiring landed; remaining: real `mmproj` CLIP/SigLIP/audio weight execution in `quarrel-runtime`. | `P13-06` |
 | **GAP-07** | P1 | Open v1.0 parity, hardware & verification gates | `make coverage-floors`, `make geiger`, `make rss-gate`, `make loom`, `docs/parity.md`, and `quarrel-backend-metal` skeleton landed; remaining: Go oracle fixtures (`P1-03`), Metal MSL kernels (`P6-03`/`P3-09`), zero actionable mutants (`P8-02`), real 4B Q8_0 `< 20 MB` RSS gate run, and `P9-01`. | `P13-08` |
 | **GAP-09** | P2 | `unsafe` confinement audit (Goal G7) | Eliminate or document/justify non-SIMD/FFI `unsafe` blocks in `quarrel-gguf`, `quarrel-api`, and `quarrel-server` under `make geiger`. | `P13-08` |
 
 #### Remaining remediation steps
 
-- [ ] **P13-04** *(P0 · release blocker)* Wire `quarrel-engine` continuous batching (`scheduler` + paged `kv`),
-      `quarrel-engine::grammar` PDA logit masking for tool calling/`response_format`, and speculative
-      decoding into live `quarrel-runtime` HTTP/Flight serving (`GAP-04`).
-- [ ] **P13-05** *(P0 · release blocker)* Complete `quarrel-runtime` `qwen35` (hybrid SSM + full attention),
-      native CUDA `Q3_K`/`Q2_K` kernels and `GpuForwardPass` wiring for `Q5_K`/`BF16`, ring-buffer
-      sliding-window KV eviction for 100k+ tokens, and SIMD/CUDA `turboquant` (`GAP-05`).
+- [ ] **P13-04** *(P0 · release blocker)* Wire `quarrel-engine` continuous batching (`scheduler` + paged `kv`)
+      and speculative decoding into live `quarrel-runtime` HTTP/Flight serving (`GAP-04`).
+- [ ] **P13-05** *(P0 · release blocker)* Complete `quarrel-runtime` `qwen35` hybrid SSM attention,
+      native CUDA `Q3_K`/`Q2_K` kernels, and CUDA `turboquant` (`GAP-05`).
 - [ ] **P13-06** *(P0 · release blocker)* Load real GGUF `mmproj` CLIP/SigLIP vision and audio adapter
-      weights into `quarrel-runtime`, and back `/v1/rerank` with `quarrel-engine::vector` (`GAP-06`).
+      weights into `quarrel-runtime` (`GAP-06`).
 - [ ] **P13-08** *(P0 · release blocker)* Close remaining v1.0 quality, platform, and release gates (`GAP-07`, `GAP-09`):
       capture real Go oracle fixtures (`P1-03`); implement Metal MSL kernels + LoRA (`P6-03`, `P3-09`);
       drive `cargo mutants` to zero actionable surviving mutants (`P8-02`); run real 4B Q8_0 `< 20 MB`
