@@ -29,6 +29,12 @@ pub enum Architecture {
     Mistral,
     /// Qwen2 models (Llama-family transformer with NeoX RoPE).
     Qwen2,
+    /// Phi-3 models (Llama-family transformer).
+    Phi3,
+    /// Granite models (Llama-family transformer).
+    Granite,
+    /// Gemma 4 text models (treated as Gemma 3-family for now).
+    Gemma4,
     /// Gemma 3 text models with q/k normalization and per-layer attention windows.
     Gemma3,
 }
@@ -41,6 +47,9 @@ impl Architecture {
             Self::Llama => "llama",
             Self::Mistral => "mistral",
             Self::Qwen2 => "qwen2",
+            Self::Phi3 => "phi3",
+            Self::Granite => "granite",
+            Self::Gemma4 => "gemma4",
             Self::Gemma3 => "gemma3",
         }
     }
@@ -52,6 +61,9 @@ impl Architecture {
             Self::Llama => RopeType::Interleaved,
             Self::Mistral => RopeType::Interleaved,
             Self::Qwen2 => RopeType::NeoX,
+            Self::Phi3 => RopeType::Interleaved,
+            Self::Granite => RopeType::Interleaved,
+            Self::Gemma4 => RopeType::NeoX,
             Self::Gemma3 => RopeType::NeoX,
         }
     }
@@ -134,8 +146,12 @@ impl ModelConfig {
     #[must_use]
     pub const fn is_global_layer(&self, index: usize) -> bool {
         match self.architecture {
-            Architecture::Llama | Architecture::Mistral | Architecture::Qwen2 => true,
-            Architecture::Gemma3 => {
+            Architecture::Llama
+            | Architecture::Mistral
+            | Architecture::Qwen2
+            | Architecture::Phi3
+            | Architecture::Granite => true,
+            Architecture::Gemma3 | Architecture::Gemma4 => {
                 self.sliding_window_pattern > 0
                     && (index + 1).is_multiple_of(self.sliding_window_pattern)
             }
@@ -164,7 +180,9 @@ impl ModelConfig {
     /// global base only on its periodic full-attention layers.
     #[must_use]
     pub fn rope_theta_for_layer(&self, index: usize) -> f32 {
-        if self.architecture == Architecture::Gemma3 && !self.is_global_layer(index) {
+        if (self.architecture == Architecture::Gemma3 || self.architecture == Architecture::Gemma4)
+            && !self.is_global_layer(index)
+        {
             self.sliding_rope_theta
         } else {
             self.rope_theta
@@ -178,10 +196,12 @@ impl ModelConfig {
     #[must_use]
     pub fn attention_scale(&self) -> f32 {
         match self.architecture {
-            Architecture::Llama | Architecture::Mistral | Architecture::Qwen2 => {
-                1.0 / (self.key_length as f32).sqrt()
-            }
-            Architecture::Gemma3 => 1.0,
+            Architecture::Llama
+            | Architecture::Mistral
+            | Architecture::Qwen2
+            | Architecture::Phi3
+            | Architecture::Granite => 1.0 / (self.key_length as f32).sqrt(),
+            Architecture::Gemma3 | Architecture::Gemma4 => 1.0,
         }
     }
 
@@ -191,6 +211,9 @@ impl ModelConfig {
             "llama" => Architecture::Llama,
             "mistral" => Architecture::Mistral,
             "qwen2" => Architecture::Qwen2,
+            "phi3" => Architecture::Phi3,
+            "granite" => Architecture::Granite,
+            "gemma4" => Architecture::Gemma4,
             "gemma3" => Architecture::Gemma3,
             other => return Err(RuntimeError::UnsupportedArchitecture(other.to_owned())),
         };
@@ -200,6 +223,10 @@ impl ModelConfig {
             .contains_key(&format!("{prefix}.embedding_length"))
         {
             prefix
+        } else if architecture == Architecture::Gemma4
+            && header.metadata.contains_key("gemma3.embedding_length")
+        {
+            "gemma3"
         } else {
             "llama"
         };
