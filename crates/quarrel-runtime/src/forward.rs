@@ -185,6 +185,57 @@ impl<'a> InferenceSession<'a> {
         self.logits(&normalized)
     }
 
+    /// Run the forward pass for `token` at `position` and return the
+    /// L2-normalised hidden state (of width `hidden_size`) instead of the
+    /// vocabulary logits. Used for real GGUF embedding models.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::forward`].
+    pub fn hidden_state(&mut self, token: u32, position: usize) -> Result<Vec<f32>, RuntimeError> {
+        let config = self.model.config();
+        if token as usize >= config.vocab_size {
+            return Err(RuntimeError::TokenId {
+                id: token,
+                vocab_size: config.vocab_size,
+            });
+        }
+        if position >= config.context_length {
+            return Err(RuntimeError::ContextLength {
+                actual: position + 1,
+                limit: config.context_length,
+            });
+        }
+        if position != self.kv.len() {
+            return Err(RuntimeError::Generation(format!(
+                "session is at token {}, cannot run position {position}",
+                self.kv.len()
+            )));
+        }
+
+        let mut x = vec![0.0f32; config.hidden_size];
+        self.embedding(token, &mut x)?;
+        if config.architecture == Architecture::Gemma3 {
+            let scale = (config.hidden_size as f32).sqrt();
+            for value in &mut x {
+                *value *= scale;
+            }
+        }
+
+        for layer in 0..config.block_count {
+            self.transformer_layer(layer, position, &mut x)?;
+        }
+
+        let mut normalized = vec![0.0f32; config.hidden_size];
+        rmsnorm(
+            &x,
+            self.model.output_norm(),
+            config.rms_epsilon,
+            &mut normalized,
+        )?;
+        Ok(normalized)
+    }
+
     fn embedding(&self, token: u32, out: &mut [f32]) -> Result<(), RuntimeError> {
         self.model.embedding(token, out)
     }

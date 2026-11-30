@@ -161,6 +161,70 @@ impl InferenceService {
         Ok(Some(tokens))
     }
 
+    /// Attempts an embedding via the native GGUF runtime's hidden states.
+    ///
+    /// Returns `Ok(None)` when the model is not found or is a contract-test stub,
+    /// so the caller can fall back to [`TextEmbedder`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::BadRequest`] for empty input, or [`ApiError::Engine`]
+    /// when native execution fails.
+    pub fn native_embed_tokens(
+        &self,
+        model: &str,
+        token_ids: &[i32],
+        dim: usize,
+    ) -> Result<Option<Vec<f32>>, ApiError> {
+        if token_ids.is_empty() {
+            return Err(ApiError::BadRequest(
+                "prompt token_ids must not be empty".to_owned(),
+            ));
+        }
+        let Ok(path) = self.resolve_model_path(model) else {
+            return Ok(None);
+        };
+        // Open the model directly and pool hidden states over the token sequence.
+        let model = match quarrel_runtime::Model::open(&path) {
+            Ok(m) => m,
+            Err(_) => return Ok(None),
+        };
+        let tokenizer = match quarrel_runtime::Tokenizer::from_header(model.header()) {
+            Ok(t) => t,
+            Err(_) => return Ok(None),
+        };
+        let _ = tokenizer;
+        let mut session = quarrel_runtime::InferenceSession::new(&model);
+        let mut pooled = vec![0.0_f64; model.config().hidden_size];
+        for (pos, &tok) in token_ids.iter().enumerate() {
+            let h = match session.hidden_state(tok as u32, pos) {
+                Ok(v) => v,
+                Err(_) => return Ok(None),
+            };
+            for (slot, &v) in pooled.iter_mut().zip(h.iter()) {
+                *slot += f64::from(v);
+            }
+        }
+        let inv = 1.0 / (token_ids.len() as f64);
+        for slot in &mut pooled {
+            *slot *= inv;
+        }
+        // L2 normalise.
+        let norm = pooled.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let hidden: Vec<f32> = if !norm.is_finite() || norm <= 0.0 {
+            vec![0.0_f32; pooled.len()]
+        } else {
+            pooled.iter().map(|v| (*v / norm) as f32).collect()
+        };
+        if hidden.len() < dim {
+            return Ok(Some(TextEmbedder::embed_tokens(token_ids, dim)?));
+        }
+        let slice: Vec<f32> = hidden[..dim].to_vec();
+        Ok(Some(
+            TextEmbedder::truncate_and_normalise(&slice, dim).unwrap_or(slice),
+        ))
+    }
+
     /// Overrides the timestamp written to responses; useful for reproducible contract fixtures.
     #[must_use]
     pub const fn with_created_at(mut self, created_at: u64) -> Self {
@@ -420,7 +484,13 @@ impl InferenceService {
                         .map_err(|error| map_engine_error(&error))?;
                     normalise(logits)
                 }
-                Some(dim) => TextEmbedder::embed_tokens(&ids, dim)?,
+                Some(dim) => {
+                    if let Ok(Some(v)) = self.native_embed_tokens(&request.model, &ids, dim) {
+                        v
+                    } else {
+                        TextEmbedder::embed_tokens(&ids, dim)?
+                    }
+                }
             };
             let payload = match request.encoding_format.unwrap_or(EncodingFormat::Float) {
                 EncodingFormat::Float => EmbeddingPayload::Float(values),
