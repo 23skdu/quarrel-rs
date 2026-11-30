@@ -799,6 +799,126 @@ extern "C" __global__ void matvec_q4k_w(const unsigned char* __restrict__ w, con
         Ok(d_out)
     }
 
+    /// Device-resident Q5_K matvec into a pre-allocated output buffer.
+    ///
+    /// Matches `quarrel_gguf::matvec::decode_q5_k` (176-byte blocks, 256 values).
+    pub fn matvec_q5_k_dev_into(
+        &self,
+        w: &CudaSlice<u8>,
+        x: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), CudaError> {
+        checked_matvec_elems(rows, cols)?;
+        // Q5_K: 176 bytes per 256 values.
+        let blocks_per_row = cols.div_ceil(256);
+        let expected_w = rows * blocks_per_row * 176;
+        if w.len() != expected_w || x.len() != cols || out.len() != rows {
+            return Err(CudaError::InvalidInput(format!(
+                "matvec_q5_k shape mismatch: w={}, x={}, out={}, expected w={}, x={}, out={}",
+                w.len(),
+                x.len(),
+                out.len(),
+                expected_w,
+                cols,
+                rows
+            )));
+        }
+        let f = self.load_fn_cached("matvec_q5k_w", "matvec_q5k_w", || {
+            format!(
+                "{F16_TO_F32_DEVICE_FN}\n{}",
+                r#"
+extern "C" __global__ void matvec_q5k_w(const unsigned char* __restrict__ w, const float* __restrict__ x, float* __restrict__ out, int rows, int cols) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows) return;
+    long long row_off = (long long)i * (long long)cols;
+    int blocks_per_row = (cols + 255) / 256;
+    float acc = 0.0f;
+    for (int b = 0; b < blocks_per_row; b++) {
+        const unsigned char* block = w + ((long long)i * blocks_per_row + b) * 176;
+        // d, dmin as f16
+        unsigned short dh = (unsigned short)block[0] | ((unsigned short)block[1] << 8);
+        unsigned short dmh = (unsigned short)block[2] | ((unsigned short)block[3] << 8);
+        float d = f16_to_f32(dh);
+        float dmin = f16_to_f32(dmh);
+        const unsigned char* packed = block + 4;
+        const unsigned char* qh = block + 16;
+        const unsigned char* qs = block + 48;
+        int base = b * 256;
+        for (int n = 0; n < 256; n++) {
+            int col = base + n;
+            if (col >= cols) break;
+            int half = n / 64;
+            int l = n % 32;
+            unsigned char bit = (unsigned char)(1u << (2 * half + (n % 64) / 32));
+            unsigned char high = (qh[l] & bit) != 0 ? 16 : 0;
+            unsigned char byte = qs[32 * half + l];
+            unsigned char q = ((n % 64) < 32) ? (byte & 0x0f) : (byte >> 4);
+            q += high;
+            // scale/min params
+            int j = n / 32;
+            unsigned char sc, m;
+            if (j < 4) {
+                sc = packed[j] & 0x3f;
+                m = packed[j + 4] & 0x3f;
+            } else {
+                sc = (packed[j + 4] & 0x0f) | ((packed[j - 4] >> 6) << 4);
+                m = (packed[j + 4] >> 4) | ((packed[j] >> 6) << 4);
+            }
+            float dl = d * (float)sc;
+            float ml = dmin * (float)m;
+            float wval = dl * (float)q - ml;
+            acc += wval * x[row_off + col];
+        }
+    }
+    out[i] = acc;
+}
+"#,
+            )
+            .to_owned()
+        })?;
+        let stream = self.ctx.default_stream();
+        // launch one thread per row
+        let cfg = cudarc::driver::LaunchConfig {
+            grid_dim: ((rows as u32).div_ceil(256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut launch = stream.launch_builder(&f);
+        launch.arg(w);
+        launch.arg(x);
+        launch.arg(out);
+        let r = rows as i32;
+        let c = cols as i32;
+        launch.arg(&r);
+        launch.arg(&c);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        Ok(())
+    }
+
+    /// Device-resident Q5_K matvec.
+    pub fn matvec_q5_k_dev(
+        &self,
+        w: &CudaSlice<u8>,
+        x: &CudaSlice<f32>,
+        rows: usize,
+        cols: usize,
+    ) -> Result<CudaSlice<f32>, CudaError> {
+        let blocks_per_row = cols.div_ceil(256);
+        let expected_w = rows * blocks_per_row * 176;
+        if w.len() != expected_w || x.len() != cols {
+            return Err(CudaError::InvalidInput("shape mismatch".to_owned()));
+        }
+        let mut d_out = self
+            .ctx
+            .default_stream()
+            .alloc_zeros::<f32>(rows)
+            .map_err(CudaError::from)?;
+        self.matvec_q5_k_dev_into(w, x, &mut d_out, rows, cols)?;
+        Ok(d_out)
+    }
+
     /// Device-resident Q5_0 matvec into `out`, supporting aligned and straddling rows.
     ///
     /// Matches `quarrel_gguf::matvec::decode_q5_0` (22-byte blocks: 2B f16 scale,
@@ -3566,6 +3686,26 @@ extern "C" __global__ void add_assign_d(float* dst, const float* rhs, int n) {
         self.download_f32(&d_out)
     }
 
+    /// Q5_K matrix-vector product on the device.
+    pub fn matvec_q5_k(
+        &self,
+        weights: &[u8],
+        x: &[f32],
+        rows: usize,
+        cols: usize,
+    ) -> Result<Vec<f32>, CudaError> {
+        let blocks_per_row = cols.div_ceil(256);
+        let expected_w = rows * blocks_per_row * 176;
+        if weights.len() != expected_w || x.len() != cols {
+            return Err(CudaError::InvalidInput("shape mismatch".to_owned()));
+        }
+        let stream = self.ctx.default_stream();
+        let d_w = stream.clone_htod(weights).map_err(CudaError::from)?;
+        let d_x = stream.clone_htod(x).map_err(CudaError::from)?;
+        let d_out = self.matvec_q5_k_dev(&d_w, &d_x, rows, cols)?;
+        self.download_f32(&d_out)
+    }
+
     /// Q8_0 matrix-vector product on the device.
     pub fn matvec_q8_0(
         &self,
@@ -4070,6 +4210,45 @@ mod tests {
         }
         assert!(matches!(
             handle.matvec_q5_0(&[], &[1.0; 5], 1, 5),
+            Err(CudaError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn matvec_q5_k_matches_cpu() {
+        let Ok(handle) = CudaDeviceHandle::new() else {
+            eprintln!("skipping CUDA test: no device");
+            return;
+        };
+        use quarrel_gguf::matvec::matvec_q5_k as cpu;
+        // One 256-wide block, one row.
+        let mut bytes = vec![0u8; 176];
+        // d = 1.0 f16
+        let d = half::f16::from_f32(1.0);
+        bytes[0..2].copy_from_slice(&d.to_le_bytes());
+        // dmin = 0.0
+        // packed scales: sc=1, m=0 for all 8 sub-blocks (each 32 values)
+        for j in 0..8usize {
+            // set sc=1 in low 6 bits
+            bytes[4 + (if j < 4 { j } else { j + 4 })] = 1;
+        }
+        // qs: all 0x11 -> low nibble 1, high nibble 1
+        for byte in &mut bytes[48..176] {
+            *byte = 0x11;
+        }
+        let x: Vec<f32> = (0..256).map(|i| (i as f32) * 0.01).collect();
+        let mut cpu_out = vec![0.0f32; 1];
+        cpu(&bytes, &x, &mut cpu_out).unwrap();
+        let gpu_out = handle.matvec_q5_k(&bytes, &x, 1, 256).unwrap();
+        for (a, b) in cpu_out.iter().zip(&gpu_out) {
+            assert!(
+                (a - b).abs() < 1e-2,
+                "q5_k diff {} (cpu={a}, gpu={b})",
+                (a - b).abs()
+            );
+        }
+        assert!(matches!(
+            handle.matvec_q5_k(&[], &[1.0; 5], 1, 5),
             Err(CudaError::InvalidInput(_))
         ));
     }
