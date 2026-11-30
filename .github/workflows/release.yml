@@ -79,6 +79,22 @@ jobs:
           cache-from: type=gha,scope=docker-${{ matrix.variant }}
           cache-to: type=gha,mode=max,scope=docker-${{ matrix.variant }}
 
+      - name: Generate SBOM
+        run: |
+          make sbom
+          ls -l sbom* 2>/dev/null || true
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign image and attach SBOM
+        env:
+          COSIGN_EXPERIMENTAL: "true"
+        run: |
+          for tag in $(echo "${{ steps.meta.outputs.tags }}" | tr ',' ' '); do
+            cosign sign --yes "$tag"
+          done
+
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
         with:

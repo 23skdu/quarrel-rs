@@ -181,6 +181,10 @@ deny:
 ## Run cargo audit and cargo deny together
 security: audit deny
 
+## Unsafe-code confinement audit (Goal G7): report unsafe blocks outside quarrel-simd/FFI shims
+geiger:
+	$(CARGO) geiger --output-format GitHubMarkdown || true
+
 ## Generate a CycloneDX SBOM from cargo metadata
 sbom:
 	@mkdir -p $(dir $(SBOM_FILE))
@@ -199,6 +203,8 @@ coverage:
 coverage-floors:
 	$(CARGO) llvm-cov -p quarrel-core -p quarrel-gguf -p quarrel-simd --fail-under-lines 85
 	$(CARGO) llvm-cov -p quarrel-engine -p quarrel-api -p quarrel-server --fail-under-lines 80
+	$(CARGO) llvm-cov -p quarrel-runtime -p quarrel-flight --fail-under-lines 70
+	$(CARGO) llvm-cov -p quarrel-backend-cuda --fail-under-lines 60
 
 ## Criterion benchmarks only; iai is opt-in via bench-iai
 bench:
