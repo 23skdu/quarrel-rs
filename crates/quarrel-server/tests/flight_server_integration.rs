@@ -265,7 +265,7 @@ async fn mounted_flight_server_executes_native_gguf_kv_blocks_and_embed() {
 
     // 1. Health action reports native runtime backend + schema hashes.
     let health_results: Vec<_> = client
-        .do_action(Action::new(HEALTH_ACTION, bytes::Bytes::new()))
+        .do_action(Action::new(HEALTH_ACTION, Vec::<u8>::new()))
         .await
         .unwrap()
         .try_collect()
