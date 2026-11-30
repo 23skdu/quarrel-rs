@@ -2166,6 +2166,7 @@ dependencies = [
  "clap",
  "half",
  "quarrel-backend-cuda",
+ "quarrel-core",
  "quarrel-gguf",
  "quarrel-simd",
  "thiserror",

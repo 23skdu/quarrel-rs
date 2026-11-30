@@ -51,6 +51,7 @@ pub struct Tokenizer {
     add_space_prefix: bool,
     byte_to_char: HashMap<u8, char>,
     char_to_byte: HashMap<char, u8>,
+    chat_template: Option<String>,
 }
 
 impl Tokenizer {
@@ -161,6 +162,9 @@ impl Tokenizer {
             add_space_prefix,
             byte_to_char,
             char_to_byte,
+            chat_template: optional_metadata_string(header, "tokenizer.chat_template")
+                .ok()
+                .flatten(),
         })
     }
 
@@ -527,6 +531,31 @@ impl Tokenizer {
     ///
     /// Returns an error when a message cannot be tokenized.
     pub fn encode_chat(&self, messages: &[ChatMessage]) -> Result<Vec<u32>, RuntimeError> {
+        if let Some(template) = &self.chat_template {
+            let core_messages: Vec<quarrel_core::chat_template::ChatMessage> = messages
+                .iter()
+                .map(|m| quarrel_core::chat_template::ChatMessage {
+                    role: m.role.clone(),
+                    content: m.content.clone(),
+                })
+                .collect();
+            let mut context = std::collections::BTreeMap::new();
+            if (self.bos as usize) < self.tokens.len() {
+                context.insert(
+                    "bos_token".to_owned(),
+                    self.tokens[self.bos as usize].clone(),
+                );
+            }
+            if (self.eos as usize) < self.tokens.len() {
+                context.insert(
+                    "eos_token".to_owned(),
+                    self.tokens[self.eos as usize].clone(),
+                );
+            }
+            let rendered = quarrel_core::chat_template::render(template, &context, &core_messages)
+                .unwrap_or_else(|_| quarrel_core::chat_template::fallback(&core_messages));
+            return self.encode(&rendered, true);
+        }
         let mut text = String::new();
         match self.kind {
             TokenizerKind::Bpe => {
@@ -923,5 +952,22 @@ mod tests {
             decoded,
             "<bos><start_of_turn>user\nWrite a haiku.<end_of_turn>\n<start_of_turn>model\n"
         );
+    }
+
+    #[test]
+    fn encode_chat_uses_gguf_chat_template_when_present() {
+        let mut header = spm_header(false);
+        header.metadata.insert(
+            "tokenizer.chat_template".to_owned(),
+            MetadataValue::String(
+                "{% for message in messages %}{{ message.role }} {{ message.content }}{% endfor %}"
+                    .to_owned(),
+            ),
+        );
+        let tok = Tokenizer::from_header(&header).unwrap();
+        let ids = tok.encode_chat(&[ChatMessage::new("user", "a")]).unwrap();
+        let decoded = tok.decode(&ids);
+        assert!(decoded.contains("user"));
+        assert!(decoded.contains("a"));
     }
 }

@@ -14,6 +14,7 @@ cuda = ["dep:half", "dep:quarrel-backend-cuda"]
 [dependencies]
 clap.workspace = true
 half = { workspace = true, optional = true }
+quarrel-core.workspace = true
 quarrel-gguf.workspace = true
 quarrel-simd.workspace = true
 quarrel-backend-cuda = { workspace = true, optional = true }
