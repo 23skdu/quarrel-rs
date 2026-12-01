@@ -49,6 +49,11 @@ all metric names against the Rust registry and alert rules.
 | `config.logJson` | `true` | Render `QUARREL_LOG_JSON` in the ConfigMap |
 | `config.rustLog` | `info,quarrel_server=debug` | Render `RUST_LOG` in the ConfigMap |
 | `config.apiKey` | `""` | When set, render a Secret and require a Bearer token for `/v1/*` |
+| `config.cuda` | `""` | Optional `QUARREL_CUDA` setting (`1`/`0`) in the ConfigMap |
+| `config.gpuLayers` | `""` | Optional `QUARREL_GPU_LAYERS` layer offload count in the ConfigMap |
+| `config.draftModel` | `""` | Optional `QUARREL_DRAFT_MODEL` path/name for speculative decoding |
+| `config.longbowEndpoint` | `""` | Optional `QUARREL_LONGBOW_ENDPOINT` vector-store endpoint |
+| `config.longbowMetaEndpoint` | `""` | Optional `QUARREL_LONGBOW_META_ENDPOINT` metadata endpoint |
 | `config.extraEnv` | `{}` | Extra environment variables in the ConfigMap (for example `OTEL_EXPORTER_OTLP_*`) |
 | `persistence.enabled` | `true` | Create a PVC when `existingClaim` is empty |
 | `persistence.existingClaim` | `""` | Reuse an existing, populated model PVC (no PVC is created) |

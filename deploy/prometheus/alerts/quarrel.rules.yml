@@ -124,3 +124,17 @@ groups:
           summary: "quarrel RSS is growing steadily"
           description: "Resident set size has grown by more than 100 kB/s for thirty minutes (~10 GB/hour); investigate a slow leak."
           dashboard: "quarrel-overview"
+
+      - alert: QuarrelSpeculativeLowAcceptance
+        expr: |
+          sum by (model) (rate(quarrel_speculative_tokens_total{outcome="accepted"}[10m]))
+            / clamp_min(sum by (model) (rate(quarrel_speculative_tokens_total[10m])), 1) < 0.25
+          and sum by (model) (rate(quarrel_speculative_tokens_total[10m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+          service: quarrel
+        annotations:
+          summary: "quarrel speculative decoding acceptance rate below 25%"
+          description: "Speculative acceptance rate for {{ $labels.model }} has stayed below 25% for ten minutes."
+          dashboard: "quarrel-overview"

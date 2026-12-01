@@ -1,5 +1,6 @@
 suite: quarrel deployment and security defaults
 templates:
+  - configmap.yaml
   - deployment.yaml
   - secret.yaml
   - service.yaml
@@ -82,3 +83,29 @@ tests:
           content:
             secretRef:
               name: RELEASE-NAME-quarrel-secret
+
+  - it: renders optional CUDA, draft-model, and Longbow config keys in ConfigMap when set
+    template: configmap.yaml
+    set:
+      config:
+        cuda: "true"
+        gpuLayers: 24
+        draftModel: /models/draft.gguf
+        longbowEndpoint: http://longbow:3000
+        longbowMetaEndpoint: http://longbow:3001
+    asserts:
+      - equal:
+          path: data.QUARREL_CUDA
+          value: "true"
+      - equal:
+          path: data.QUARREL_GPU_LAYERS
+          value: "24"
+      - equal:
+          path: data.QUARREL_DRAFT_MODEL
+          value: /models/draft.gguf
+      - equal:
+          path: data.QUARREL_LONGBOW_ENDPOINT
+          value: http://longbow:3000
+      - equal:
+          path: data.QUARREL_LONGBOW_META_ENDPOINT
+          value: http://longbow:3001

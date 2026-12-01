@@ -28,6 +28,36 @@ spec:
             severity: critical
           annotations:
             summary: "quarrel target is down"
+        - alert: QuarrelHighTtftP95
+          expr: |
+            histogram_quantile(
+              0.95,
+              sum by (le, model) (rate(quarrel_time_to_first_token_seconds_bucket[5m]))
+            ) > 0.5
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "quarrel time-to-first-token p95 above 500 ms"
+        - alert: QuarrelKvCacheSaturation
+          expr: |
+            sum by (model, pool) (quarrel_kv_cache_blocks_used)
+              / clamp_min(sum by (model, pool) (quarrel_kv_cache_blocks_capacity), 1) > 0.9
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "quarrel KV-cache pool above 90% capacity"
+        - alert: QuarrelSpeculativeLowAcceptance
+          expr: |
+            sum by (model) (rate(quarrel_speculative_tokens_total{outcome="accepted"}[10m]))
+              / clamp_min(sum by (model) (rate(quarrel_speculative_tokens_total[10m])), 1) < 0.25
+            and sum by (model) (rate(quarrel_speculative_tokens_total[10m])) > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "quarrel speculative decoding acceptance rate below 25%"
       {{- with .Values.monitoring.prometheusRule.additionalRules }}
       {{- toYaml . | nindent 8 }}
       {{- end }}

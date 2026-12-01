@@ -45,6 +45,15 @@ config:
   rustLog: "info,quarrel_server=debug"
   # When set, rendered into a Secret and required for every /v1/* request.
   apiKey: ""
+  # Enable CUDA offload when running a CUDA image (empty omits QUARREL_CUDA).
+  cuda: ""
+  # Optional number of transformer layers offloaded to CUDA (-ngl).
+  gpuLayers: ""
+  # Optional draft GGUF model path for speculative decoding.
+  draftModel: ""
+  # Optional Longbow Arrow Flight data-plane and meta-plane endpoints.
+  longbowEndpoint: ""
+  longbowMetaEndpoint: ""
   # Extra environment variables rendered into the ConfigMap. Use this for the
   # standard OTEL_EXPORTER_OTLP_* variables when the image has the `otel` feature.
   extraEnv: {}

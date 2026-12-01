@@ -7,6 +7,21 @@ metadata:
 data:
   QUARREL_LOG_JSON: {{ .Values.config.logJson | quote }}
   RUST_LOG: {{ .Values.config.rustLog | quote }}
+  {{- if ne (toString .Values.config.cuda) "" }}
+  QUARREL_CUDA: {{ .Values.config.cuda | quote }}
+  {{- end }}
+  {{- if ne (toString .Values.config.gpuLayers) "" }}
+  QUARREL_GPU_LAYERS: {{ .Values.config.gpuLayers | quote }}
+  {{- end }}
+  {{- with .Values.config.draftModel }}
+  QUARREL_DRAFT_MODEL: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.longbowEndpoint }}
+  QUARREL_LONGBOW_ENDPOINT: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.longbowMetaEndpoint }}
+  QUARREL_LONGBOW_META_ENDPOINT: {{ . | quote }}
+  {{- end }}
   {{- with .Values.config.extraEnv }}
   {{- toYaml . | nindent 2 }}
   {{- end }}
