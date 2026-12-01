@@ -17,6 +17,7 @@ struct LayerKv {
 pub struct KvCache {
     layers: Vec<LayerKv>,
     windows: Vec<usize>,
+    sinks: usize,
     len: usize,
 }
 
@@ -38,6 +39,7 @@ impl KvCache {
         Self {
             layers,
             windows,
+            sinks: config.attention_sinks,
             len: 0,
         }
     }
@@ -95,7 +97,12 @@ impl KvCache {
             RuntimeError::Generation(format!("layer {layer} is outside the KV cache"))
         })?;
         if window < usize::MAX && position >= window {
-            let slot = position % window;
+            let sinks = self.sinks.min(window.saturating_sub(1));
+            let slot = if sinks > 0 {
+                sinks + ((position - sinks) % (window - sinks))
+            } else {
+                position % window
+            };
             let k_off = slot * key.len();
             let v_off = slot * value.len();
             entry.keys[k_off..k_off + key.len()].copy_from_slice(key);
@@ -675,8 +682,24 @@ fn attention(
     out: &mut [f32],
 ) -> Result<(), RuntimeError> {
     let window = config.attention_window(layer);
-    let start = position.saturating_sub(window.saturating_sub(1));
-    let count = position - start + 1;
+    let sinks = if window < usize::MAX {
+        config.attention_sinks.min(window.saturating_sub(1))
+    } else {
+        0
+    };
+    let visible_slots: Vec<usize> = if window < usize::MAX && position >= window && sinks > 0 {
+        let ring_len = window - sinks;
+        let local_start = position + 1 - ring_len;
+        (0..sinks)
+            .chain((local_start..=position).map(|t| sinks + ((t - sinks) % ring_len)))
+            .collect()
+    } else {
+        let start = position.saturating_sub(window.saturating_sub(1));
+        (start..=position)
+            .map(|t| if window < usize::MAX { t % window } else { t })
+            .collect()
+    };
+    let count = visible_slots.len();
     let key_total = config.key_dim();
     let value_total = config.value_dim();
     let expected_slots = if window < usize::MAX {
@@ -702,12 +725,7 @@ fn attention(
     for head in 0..config.head_count {
         let q = &query[head * config.key_length..(head + 1) * config.key_length];
         let kv_head = head / kv_group;
-        for (slot, token) in (start..=position).enumerate() {
-            let ring_slot = if window < usize::MAX {
-                token % window
-            } else {
-                token
-            };
+        for (slot, &ring_slot) in visible_slots.iter().enumerate() {
             let offset = ring_slot * key_total + kv_head * config.key_length;
             let key = &cache.keys[offset..offset + config.key_length];
             scores[slot] = dot_f32(q, key).map_err(|error| RuntimeError::Numeric {
@@ -721,12 +739,7 @@ fn attention(
         })?;
         let dst = &mut out[head * config.value_length..(head + 1) * config.value_length];
         dst.fill(0.0);
-        for (slot, token) in (start..=position).enumerate() {
-            let ring_slot = if window < usize::MAX {
-                token % window
-            } else {
-                token
-            };
+        for (slot, &ring_slot) in visible_slots.iter().enumerate() {
             let offset = ring_slot * value_total + kv_head * config.value_length;
             let value = &cache.values[offset..offset + config.value_length];
             for (dst, &value) in dst.iter_mut().zip(value) {
@@ -1100,6 +1113,227 @@ mod tests {
             assert!(session.kv.layers[1].keys.is_empty());
         }
         assert_eq!(session.kv.len(), 4);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sliding_window_with_attention_sinks_preserves_sink_tokens_across_wraps() {
+        use quarrel_gguf::{DType, GgufVersion, GgufWriter, MetadataValue};
+        let path =
+            std::env::temp_dir().join(format!("quarrel-gemma3-sinks-{}.gguf", std::process::id()));
+        let vocab = 8usize;
+        let hidden = 8usize;
+        let intermediate = 16usize;
+        let heads = 2usize;
+        let kv_heads = 2usize;
+
+        let mut writer = GgufWriter::new(GgufVersion::V3);
+        writer
+            .set_metadata(
+                "general.architecture",
+                MetadataValue::String("gemma3".to_owned()),
+            )
+            .unwrap();
+        writer
+            .set_metadata("gemma3.block_count", MetadataValue::Uint32(1))
+            .unwrap();
+        writer
+            .set_metadata(
+                "gemma3.embedding_length",
+                MetadataValue::Uint32(hidden as u32),
+            )
+            .unwrap();
+        writer
+            .set_metadata(
+                "gemma3.feed_forward_length",
+                MetadataValue::Uint32(intermediate as u32),
+            )
+            .unwrap();
+        writer
+            .set_metadata(
+                "gemma3.attention.head_count",
+                MetadataValue::Uint32(heads as u32),
+            )
+            .unwrap();
+        writer
+            .set_metadata(
+                "gemma3.attention.head_count_kv",
+                MetadataValue::Uint32(kv_heads as u32),
+            )
+            .unwrap();
+        writer
+            .set_metadata("gemma3.attention.key_length", MetadataValue::Uint32(4))
+            .unwrap();
+        writer
+            .set_metadata("gemma3.attention.value_length", MetadataValue::Uint32(4))
+            .unwrap();
+        writer
+            .set_metadata("gemma3.context_length", MetadataValue::Uint32(16))
+            .unwrap();
+        writer
+            .set_metadata("gemma3.attention.sliding_window", MetadataValue::Uint32(4))
+            .unwrap();
+        writer
+            .set_metadata("gemma3.attention.sink_tokens", MetadataValue::Uint32(1))
+            .unwrap();
+        writer
+            .set_metadata("gemma3.sliding_window_pattern", MetadataValue::Uint32(6))
+            .unwrap();
+        writer
+            .set_metadata("gemma3.vocab_size", MetadataValue::Uint32(vocab as u32))
+            .unwrap();
+        writer
+            .set_metadata("gemma3.rope.freq_base", MetadataValue::Float32(10_000.0))
+            .unwrap();
+        writer
+            .set_metadata(
+                "gemma3.attention.layer_norm_rms_epsilon",
+                MetadataValue::Float32(1e-5),
+            )
+            .unwrap();
+        writer
+            .set_metadata(
+                "tokenizer.ggml.model",
+                MetadataValue::String("llama".to_owned()),
+            )
+            .unwrap();
+        let tokens: Vec<MetadataValue> = (0..vocab)
+            .map(|i| MetadataValue::String(format!("t{i}")))
+            .collect();
+        writer
+            .set_metadata("tokenizer.ggml.tokens", MetadataValue::Array(tokens))
+            .unwrap();
+
+        let f32_bytes =
+            |vals: &[f32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let ones_h = f32_bytes(&vec![1.0f32; hidden]);
+        let ones_hd = f32_bytes(&[1.0f32; 4]);
+        let w_hh = f32_bytes(&vec![0.05f32; hidden * hidden]);
+        let w_hi = f32_bytes(&vec![0.05f32; hidden * intermediate]);
+        let w_ih = f32_bytes(&vec![0.05f32; intermediate * hidden]);
+        writer
+            .add_tensor(
+                "token_embd.weight",
+                vec![hidden as u64, vocab as u64],
+                DType::F32,
+                f32_bytes(
+                    &(0..vocab * hidden)
+                        .map(|i| ((i % 7) as f32 - 3.0) * 0.1)
+                        .collect::<Vec<_>>(),
+                ),
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "output_norm.weight",
+                vec![hidden as u64],
+                DType::F32,
+                ones_h.clone(),
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.0.attn_norm.weight",
+                vec![hidden as u64],
+                DType::F32,
+                ones_h.clone(),
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.0.ffn_norm.weight",
+                vec![hidden as u64],
+                DType::F32,
+                ones_h.clone(),
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.0.post_attention_norm.weight",
+                vec![hidden as u64],
+                DType::F32,
+                ones_h.clone(),
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.0.post_ffw_norm.weight",
+                vec![hidden as u64],
+                DType::F32,
+                ones_h,
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.0.attn_q_norm.weight",
+                vec![4],
+                DType::F32,
+                ones_hd.clone(),
+            )
+            .unwrap();
+        writer
+            .add_tensor("blk.0.attn_k_norm.weight", vec![4], DType::F32, ones_hd)
+            .unwrap();
+        for name in [
+            "blk.0.attn_q.weight",
+            "blk.0.attn_k.weight",
+            "blk.0.attn_v.weight",
+            "blk.0.attn_output.weight",
+        ] {
+            writer
+                .add_tensor(
+                    name,
+                    vec![hidden as u64, hidden as u64],
+                    DType::F32,
+                    w_hh.clone(),
+                )
+                .unwrap();
+        }
+        writer
+            .add_tensor(
+                "blk.0.ffn_gate.weight",
+                vec![hidden as u64, intermediate as u64],
+                DType::F32,
+                w_hi.clone(),
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.0.ffn_up.weight",
+                vec![hidden as u64, intermediate as u64],
+                DType::F32,
+                w_hi,
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.0.ffn_down.weight",
+                vec![intermediate as u64, hidden as u64],
+                DType::F32,
+                w_ih,
+            )
+            .unwrap();
+
+        let mut f = std::fs::File::create(&path).unwrap();
+        writer.write_to(&mut f).unwrap();
+
+        let model = Model::open(&path).unwrap();
+        assert_eq!(model.config().attention_sinks, 1);
+        let mut session = InferenceSession::new(&model);
+        let mut sink_slot_k = Vec::new();
+        for pos in 0..7 {
+            let logits = session.forward((pos + 1) as u32, pos).unwrap();
+            assert!(logits.iter().all(|v| v.is_finite()));
+            if pos == 0 {
+                sink_slot_k = session.kv.layers[0].keys[..hidden].to_vec();
+            } else {
+                // Slot 0 (the sink token) must remain untouched across all wraps!
+                assert_eq!(&session.kv.layers[0].keys[..hidden], sink_slot_k.as_slice());
+            }
+        }
+        // Total KV slots never exceed sliding_window (4).
+        assert_eq!(session.kv.layers[0].keys.len(), 4 * hidden);
 
         let _ = std::fs::remove_file(&path);
     }

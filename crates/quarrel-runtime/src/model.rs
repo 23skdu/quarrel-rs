@@ -108,6 +108,8 @@ pub struct ModelConfig {
     pub sliding_window: Option<usize>,
     /// Period of full-attention layers in Gemma 3.
     pub sliding_window_pattern: usize,
+    /// Number of initial KV sink tokens retained across sliding-window wraps.
+    pub attention_sinks: usize,
     /// Beginning-of-sequence token id.
     pub bos_token: u32,
     /// End-of-sequence token id.
@@ -275,6 +277,8 @@ impl ModelConfig {
             sliding_window,
             sliding_window_pattern: optional_usize(header, "gemma3.sliding_window_pattern")?
                 .unwrap_or(6),
+            attention_sinks: optional_usize(header, &format!("{prefix}.attention.sink_tokens"))?
+                .unwrap_or(0),
             bos_token: optional_u32(header, "tokenizer.ggml.bos_token_id")?.unwrap_or(0),
             eos_token: optional_u32(header, "tokenizer.ggml.eos_token_id")?.unwrap_or(0),
             eot_token: optional_u32(header, "tokenizer.ggml.eot_token_id")?
@@ -301,6 +305,14 @@ impl ModelConfig {
             return Err(RuntimeError::Metadata {
                 key: "model geometry".to_owned(),
                 reason: "all model dimensions must be non-zero".to_owned(),
+            });
+        }
+        if let Some(window) = self.sliding_window
+            && self.attention_sinks >= window
+        {
+            return Err(RuntimeError::Metadata {
+                key: "attention.sink_tokens".to_owned(),
+                reason: "sink_tokens must be smaller than sliding_window".to_owned(),
             });
         }
         if !self.rope_theta.is_finite()
