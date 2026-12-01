@@ -287,8 +287,8 @@ context holds constant VRAM; `loom` concurrency tests pass (`make loom`).
 
 - [ ] **P9-01** *(P0 · release blocker)* Publish v1.0.0 with complete parity report (`docs/parity.md`) against upstream v0.3.0.
 - [ ] **P9-02** *(P0 · release blocker)* Post-v1.0 follow-ons: AMD ROCm, GPTQ/AWQ, Vulkan, multi-LoRA batch fusion,
-      persistent grouped GEMM for MoE, AMX kernels, tree-style speculative decoding, sliding-window
-      attention with sinks, adaptive `nprobe` and FP16 IVF for vector search.
+      persistent grouped GEMM for MoE, AMX kernels, tree-style speculative decoding (sliding-window
+      attention with sinks, adaptive `nprobe`, and FP16 IVF have landed).
 
 ### Phase 13 — Remaining production wiring & parity gaps
 
