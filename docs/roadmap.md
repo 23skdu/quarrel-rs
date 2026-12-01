@@ -260,8 +260,9 @@ Contract rules:
 
 ## 4. Remaining open work
 
-Completed phases (Phases 0, 2, 4, 5, 7, 8, 10, 11, 12, and closed items `P13-01`..`P13-07`) have been
-removed from the active checklist. Only open or partially implemented items remain below.
+Completed phases (Phases 0, 2, 4, 5, 7, 8, 10, 11, 12, and closed items `P13-01`..`P13-07`,
+`P13-09`..`P13-11`) have been removed from the active checklist. Only open or partially implemented
+items remain below.
 
 ### Phase 1 — Oracle parity (open)
 
@@ -296,18 +297,12 @@ context holds constant VRAM; `loom` concurrency tests pass (`make loom`).
 | Gap | Priority | Area | Remaining gap | Remediation |
 |-----|----------|------|---------------|-------------|
 | **GAP-07** | P1 | Open v1.0 parity, hardware & verification gates | `make coverage-floors`, `make rss-gate`, `make loom`, `docs/parity.md`, `quarrel-backend-metal` skeleton, zero actionable mutants in `quarrel-core`/`quarrel-simd`/`quarrel-engine::sampler` (`P8-02`), and `unsafe` confinement audit (`0` in `quarrel-api`/`quarrel-runtime`; `MmapOptions::map` + test `CountingAllocator` in `quarrel-gguf`; `sysconf`/`task_info` RSS helpers in `quarrel-server`) landed; remaining: Go oracle fixtures (`P1-03`), Metal MSL kernels (`P6-03`/`P3-09`), real 4B Q8_0 `< 20 MB` RSS gate run, and `P9-01`. | `P13-08` |
-| **GAP-10** | P1 | `MmprojProjector` live API wiring | `quarrel_runtime::MmprojProjector` loads `mmproj` GGUFs, but `quarrel-api` does not yet auto-discover companion `mmproj*.gguf` files or project vision/audio features through it. | `P13-09` |
-| **GAP-11** | P1 | Speculative decoding live pool wiring | `quarrel_runtime::generate_speculative` exists, but `NativeRuntimePool` in `quarrel-api` does not yet expose `generate_speculative` with a draft GGUF model. | `P13-10` |
-| **GAP-12** | P2 | IVF scaling on `/v1/rerank` | `/v1/rerank` always runs flat exact scan on `VectorStore` instead of building and probing `IvfIndex` for large document batches (`>= 64` docs). | `P13-11` |
 
 #### Remaining remediation steps
 
 - [ ] **P13-08** *(P0 · release blocker)* Close remaining v1.0 quality, platform, and release gates (`GAP-07`):
       capture real Go oracle fixtures (`P1-03`); implement Metal MSL kernels + LoRA (`P6-03`, `P3-09`);
       run real 4B Q8_0 `< 20 MB` RSS gate; finalize `docs/parity.md` and `P9-01`.
-- [ ] **P13-09** *(P1)* Wire companion `mmproj*.gguf` discovery and `MmprojProjector` projection into `quarrel-api` (`GAP-10`).
-- [ ] **P13-10** *(P1)* Wire `generate_speculative` into `NativeRuntimePool` in `quarrel-api` (`GAP-11`).
-- [ ] **P13-11** *(P2)* Use `VectorStore::build_ivf` + `search_ivf` in `/v1/rerank` for large document sets (`GAP-12`).
 
 **Acceptance:** all `make ci`, `make allocation-gate`, `make leak-gate`, `make coverage-floors`,
 `make oracle-gate`, `make loom`, and `make mutants` gates are green; `docs/parity.md` matches
