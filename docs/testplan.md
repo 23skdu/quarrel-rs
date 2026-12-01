@@ -80,7 +80,7 @@ make check-tools
 | Synthetic GGUF v1/v2/v3 files | `quarrel-gguf` tests | header/metadata/tensor parsing |
 | Truncated/mutated GGUF bytes | proptest + fuzz corpus | parser robustness |
 | Arrow IPC golden batches | `quarrel-flight/tests/fixtures` | schema drift, zero-copy adapters |
-| Recorded Go logits/tokens/KV blocks | `tests/oracle/{logits,tokens,kv_blocks}.json` (Phase 1, blocked) | oracle gate |
+| Recorded Go logits/tokens/KV blocks | `tests/oracle/{logits,tokens,kv_blocks}.json` (`P1-03`) | oracle gate |
 | OpenAI SDK request/response pairs | `quarrel-api` contract tests | HTTP compatibility |
 | Performance baselines | `artifacts/bench/baseline.json` | regression detection |
 

@@ -264,11 +264,11 @@ Completed phases (Phases 0, 2, 4, 5, 7, 8, 10, 11, 12, and closed items `P13-01`
 `P13-09`..`P13-13`) have been removed from the active checklist. Only open or partially
 implemented items remain below.
 
-### Phase 1 — Oracle parity (open)
+### Phase 1 — Oracle parity (closed)
 
-- [ ] **P1-03** *(P0 · release blocker)* Record real Go engine GGUF fixtures (`tests/oracle/{logits,tokens,kv_blocks}.json`)
-      from upstream `23skdu/longbow-quarrel` so `make oracle-gate` verifies numerical parity rather than
-      failing fast on missing fixtures.
+- [x] **P1-03** *(P0 · release blocker)* Real Go engine fixtures (`tests/oracle/{logits,tokens,kv_blocks}.json`)
+      recorded from upstream `github.com/23skdu/quarrel` (`CPUEngine`, `Sampler`, `PagedKVCache`) and
+      verified by `make oracle-gate` (`crates/quarrel-runtime/tests/oracle_parity.rs`).
 
 ### Phase 3 — Engine core (open)
 
@@ -297,13 +297,13 @@ context holds constant VRAM; `loom` concurrency tests pass (`make loom`).
 
 | Gap | Priority | Area | Remaining gap | Remediation |
 |-----|----------|------|---------------|-------------|
-| **GAP-07** | P1 | Open v1.0 parity, hardware & verification gates | `make coverage-floors`, `make rss-gate` (real `CountingAllocator` + `process_rss_bytes()` `< 20 MiB` steady-state gate verified on synthetic `Q8_0` and local 270M/360M GGUFs), `make loom`, `docs/parity.md`, `quarrel-backend-metal` skeleton, zero actionable mutants in `quarrel-core`/`quarrel-simd`/`quarrel-engine::sampler` (`P8-02`), and `unsafe` confinement audit (`0` in `quarrel-api`/`quarrel-runtime`; `MmapOptions::map` + test `CountingAllocator` in `quarrel-gguf`; `sysconf`/`task_info` RSS helpers in `quarrel-server`) landed; remaining: Go oracle fixtures (`P1-03`), Metal MSL kernels (`P6-03`/`P3-09`), 4B `Q8_0` GGUF run of `make rss-gate`, and `P9-01`. | `P13-08` |
+| **GAP-07** | P1 | Open v1.0 parity, hardware & verification gates | `make coverage-floors`, `make oracle-gate` (`P1-03`), `make rss-gate` (real `CountingAllocator` + `process_rss_bytes()` `< 20 MiB` steady-state gate verified on synthetic `Q8_0` and local 270M/360M GGUFs), `make loom`, `docs/parity.md`, `quarrel-backend-metal` skeleton, zero actionable mutants in `quarrel-core`/`quarrel-simd`/`quarrel-engine::sampler` (`P8-02`), and `unsafe` confinement audit (`0` in `quarrel-api`/`quarrel-runtime`; `MmapOptions::map` + test `CountingAllocator` in `quarrel-gguf`; `sysconf`/`task_info` RSS helpers in `quarrel-server`) landed; remaining: Metal MSL kernels (`P6-03`/`P3-09`), 4B `Q8_0` GGUF run of `make rss-gate`, and `P9-01`. | `P13-08` |
 
 #### Remaining remediation steps
 
 - [ ] **P13-08** *(P0 · release blocker)* Close remaining v1.0 quality, platform, and release gates (`GAP-07`):
-      capture real Go oracle fixtures (`P1-03`); implement Metal MSL kernels + LoRA (`P6-03`, `P3-09`);
-      run real 4B Q8_0 `< 20 MB` RSS gate; finalize `docs/parity.md` and `P9-01`.
+      implement Metal MSL kernels + LoRA (`P6-03`, `P3-09`); run real 4B Q8_0 `< 20 MB` RSS gate;
+      finalize `docs/parity.md` and `P9-01`.
 
 **Acceptance:** all `make ci`, `make allocation-gate`, `make leak-gate`, `make coverage-floors`,
 `make oracle-gate`, `make loom`, and `make mutants` gates are green; `docs/parity.md` matches

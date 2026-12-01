@@ -336,7 +336,7 @@ accuracy-gate:
 	done
 	$(CARGO) test --release --locked -p quarrel-runtime --test real_models -- --nocapture
 
-## Check that recorded Go oracle fixtures exist; parity harness stays blocked by P1-03
+## Verify recorded Go oracle fixtures exist and pass numerical parity against quarrel-runtime (P1-03)
 oracle-gate:
 	@missing=0; \
 	for fixture in $(ORACLE_FIXTURES); do \
@@ -347,8 +347,8 @@ oracle-gate:
 	if [ $$missing -ne 0 ]; then \
 		echo "Go oracle gate is blocked until recorded logits/tokens/KV fixtures land (P1-03)."; \
 		exit 1; \
-	fi; \
-	echo "Go oracle fixtures are present; parity comparison is tracked by P1-03"
+	fi
+	$(CARGO) test --locked -p quarrel-runtime --test oracle_parity -- --nocapture
 
 ## Apply rustfmt to the excluded fuzz crate with the pinned stable toolchain
 fuzz-fmt:

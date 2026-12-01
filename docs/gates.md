@@ -146,7 +146,7 @@ These are not required for every commit, but are required before a release tag.
 | Leak | `make leak-gate` | 16 load/search/close cycles with < 5 MB heap growth |
 | RSS | `make rss-gate` | Steady-state heap and RSS within 20 MiB of mapped weights |
 | Loom | `make loom` | Deterministic concurrency permutation check on `SequenceScheduler` |
-| Oracle | `make oracle-gate` | Presence check for recorded Go logits/tokens/KV fixtures; parity remains blocked by P1-03 until those fixtures exist |
+| Oracle | `make oracle-gate` | Verifies recorded Go logits/tokens/KV fixtures in `tests/oracle/` against `quarrel-runtime` (`P1-03`) |
 | Accuracy | `make accuracy-gate` | Replays the real Q4_K_M greedy goldens from `QUARREL_MODEL_DIR` in release mode |
 
 The fuzz targets live in the root `fuzz/` crate and are excluded from the main workspace. Each
@@ -195,7 +195,7 @@ make fuzz               # 60 s per fuzz target
 make fuzz-smoke         # 5 s per fuzz target
 make fuzz-coverage      # corpus coverage per fuzz target
 make accuracy-gate      # real-model goldens (QUARREL_MODEL_DIR required)
-make oracle-gate        # blocked until Go fixtures are recorded
+make oracle-gate        # Go oracle logits/tokens/KV parity check
 make security           # audit + deny
 make openapi-check      # API contract drift
 make metrics-check      # metric-name drift

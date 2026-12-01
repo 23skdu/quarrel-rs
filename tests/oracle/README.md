@@ -1,8 +1,8 @@
-# Go oracle fixtures (blocked)
+# Go oracle fixtures (`P1-03`)
 
-This directory is reserved for the recorded Go-engine vectors required by roadmap P1-03 and P2-06.
-No parity claim is made until real fixtures land here; the absence of these files makes
-`make oracle-gate` fail with an explicit blocked message rather than a false pass.
+This directory holds the recorded Go-engine vectors for roadmap `P1-03` and `P2-06`, captured
+from upstream `github.com/23skdu/quarrel` (`CPUEngine`, `Sampler`, and `PagedKVCache`) and
+verified by `make oracle-gate` (`cargo test --locked -p quarrel-runtime --test oracle_parity`).
 
 Expected files:
 

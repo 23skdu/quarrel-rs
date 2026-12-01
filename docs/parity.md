@@ -11,17 +11,16 @@ only when this document is current (see `docs/gates.md` §5.4).
 
 ## 2. Oracle fixtures (`P1-03`)
 
-The Go oracle fixtures live under `tests/oracle/` and are consumed by
-`make oracle-gate` (a fail-fast presence check).
+The Go oracle fixtures live under `tests/oracle/` and are verified by
+`make oracle-gate` (`quarrel-runtime --test oracle_parity`).
 
 | Fixture | Status | Notes |
 |---|---|---|
-| `tests/oracle/logits.json` | pending | requires a Go-oracle capture run |
-| `tests/oracle/tokens.json` | pending | requires a Go-oracle capture run |
-| `tests/oracle/kv_blocks.json` | pending | requires a Go-oracle capture run |
+| `tests/oracle/logits.json` | verified | FP32 logits from upstream Go `CPUEngine` (`testmodel_llama_f32_2l_v32`, `atol=1e-4`, `rtol=1e-3`) |
+| `tests/oracle/tokens.json` | verified | Greedy and seeded (`seed=42`) Go `Sampler` outputs |
+| `tests/oracle/kv_blocks.json` | verified | SHA-256 digests and byte lengths from Go `PagedKVCache` |
 
-`make oracle-gate` currently reports these as missing; recording them is tracked
-under `P13-08` / `P1-03`.
+`make oracle-gate` passes against all three recorded fixtures (`P1-03` closed).
 
 ## 3. Kernel parity
 
@@ -56,7 +55,6 @@ under `P13-08` / `P1-03`.
 
 ## 6. Open gaps
 
-- Go oracle fixtures unrecorded (`P1-03`).
 - Metal backend absent (`P6-03`, `P3-09`).
 - `make rss-gate` (`CountingAllocator` + `process_rss_bytes()` `< 20 MiB` steady-state overhead gate)
   passes on synthetic `Q8_0` GGUF and local real models (`smollm2-360m-q4_k_m.gguf`: `5.0 MiB`
