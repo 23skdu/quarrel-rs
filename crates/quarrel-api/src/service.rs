@@ -304,16 +304,7 @@ impl InferenceService {
             ));
         }
         let model = self.validate_model(&request.model)?;
-        let mmproj = if request.messages.iter().any(ChatMessage::has_media) {
-            self.resolve_model_path(model.as_str())
-                .ok()
-                .as_deref()
-                .and_then(discover_mmproj_path)
-                .and_then(|p| quarrel_runtime::MmprojProjector::open(&p).ok())
-        } else {
-            None
-        };
-        let messages = prepare_chat_messages_with_mmproj(&request.messages, mmproj.as_ref())?;
+        let messages = self.prepare_chat_messages_for_model(&model, &request.messages)?;
         let prompt = chat_template::fallback(&messages);
         if let Some(plan) = plan_tool_call(request, &prompt)? {
             return self.tool_call_response(request, &model, &prompt, &plan);
@@ -1012,16 +1003,7 @@ impl InferenceService {
             ));
         }
         let model = self.validate_model(&request.model)?;
-        let mmproj = if request.messages.iter().any(ChatMessage::has_media) {
-            self.resolve_model_path(model.as_str())
-                .ok()
-                .as_deref()
-                .and_then(discover_mmproj_path)
-                .and_then(|p| quarrel_runtime::MmprojProjector::open(&p).ok())
-        } else {
-            None
-        };
-        let messages = prepare_chat_messages_with_mmproj(&request.messages, mmproj.as_ref())?;
+        let messages = self.prepare_chat_messages_for_model(&model, &request.messages)?;
         let prompt = chat_template::fallback(&messages);
         if plan_tool_call(request, &prompt)?.is_some() {
             return Ok(None);
@@ -1158,16 +1140,7 @@ impl InferenceService {
             ));
         }
         let model = self.validate_model(&request.model)?;
-        let mmproj = if request.messages.iter().any(ChatMessage::has_media) {
-            self.resolve_model_path(model.as_str())
-                .ok()
-                .as_deref()
-                .and_then(discover_mmproj_path)
-                .and_then(|p| quarrel_runtime::MmprojProjector::open(&p).ok())
-        } else {
-            None
-        };
-        let messages = prepare_chat_messages_with_mmproj(&request.messages, mmproj.as_ref())?;
+        let messages = self.prepare_chat_messages_for_model(&model, &request.messages)?;
         let params = sampling_params(
             request.temperature,
             request.top_p,
@@ -1303,16 +1276,7 @@ impl InferenceService {
             ));
         }
         let model = self.validate_model(&request.model)?;
-        let mmproj = if request.messages.iter().any(ChatMessage::has_media) {
-            self.resolve_model_path(model.as_str())
-                .ok()
-                .as_deref()
-                .and_then(discover_mmproj_path)
-                .and_then(|p| quarrel_runtime::MmprojProjector::open(&p).ok())
-        } else {
-            None
-        };
-        let messages = prepare_chat_messages_with_mmproj(&request.messages, mmproj.as_ref())?;
+        let messages = self.prepare_chat_messages_for_model(&model, &request.messages)?;
         let prompt = chat_template::fallback(&messages);
         if let Some(plan) = plan_tool_call(request, &prompt)? {
             return self.tool_call_events(request, &model, &prompt, &plan);
@@ -1378,6 +1342,23 @@ impl InferenceService {
         )));
         events.push(StreamEvent::Done);
         Ok(events)
+    }
+
+    fn prepare_chat_messages_for_model(
+        &self,
+        model: &ModelId,
+        messages: &[ChatMessage],
+    ) -> Result<Vec<chat_template::ChatMessage>, ApiError> {
+        let mmproj = if messages.iter().any(ChatMessage::has_media) {
+            self.resolve_model_path(model.as_str())
+                .ok()
+                .as_deref()
+                .and_then(discover_mmproj_path)
+                .and_then(|p| quarrel_runtime::MmprojProjector::open(&p).ok())
+        } else {
+            None
+        };
+        prepare_chat_messages_with_mmproj(messages, mmproj.as_ref())
     }
 
     fn tool_call_response(
