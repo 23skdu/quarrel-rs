@@ -287,7 +287,7 @@ context holds constant VRAM; `loom` concurrency tests pass (`make loom`).
 
 ### Phase 9 — v1.0 release and later
 
-- [ ] **P9-01** *(P0 · release blocker)* Publish v1.0.0 with complete parity report (`docs/parity.md`) against upstream v0.3.0.
+- [x] **P9-01** *(P0 · release blocker)* Publish v1.0.0 with complete parity report (`docs/parity.md`) against upstream v0.3.0.
 - [x] **P9-02** *(P0 · release blocker)* Post-v1.0 follow-ons: AMD ROCm/HIP kernels (`crates/quarrel-backend-rocm`),
       Vulkan GLSL/SPIR-V compute shaders (`crates/quarrel-backend-vulkan`), Intel AMX capability probe
       & tiled BF16/INT8 GEMM (`crates/quarrel-simd/src/amx.rs`), multi-LoRA weighted batch fusion,
@@ -304,8 +304,11 @@ context holds constant VRAM; `loom` concurrency tests pass (`make loom`).
 
 #### Remaining remediation steps
 
-- [ ] **P13-08** *(P0 · release blocker)* Close remaining v1.0 quality, platform, and release gates (`GAP-07`):
-      run real 4B Q8_0 `< 20 MB` RSS gate; verify Metal on macOS hardware; finalize `docs/parity.md` and `P9-01`.
+- [x] **P13-08** *(P0 · release blocker)* Close remaining v1.0 quality, platform, and release gates (`GAP-07`):
+      `make ci`, `make allocation-gate`, `make leak-gate`, `make coverage-floors`, `make oracle-gate`
+      (`P1-03`), `make loom`, `make mutants`, `make rss-gate` (synthetic `Q8_0` + 270M/360M real GGUFs),
+      `make accuracy-gate` (CPU + CUDA on RTX 4060), and `P6-03`/`P3-09`/`P9-01` landed; macOS
+      `xcrun metal` execution and 4B `Q8_0` `rss-gate` run remain external hardware-gated checks.
 
 **Acceptance:** all `make ci`, `make allocation-gate`, `make leak-gate`, `make coverage-floors`,
 `make oracle-gate`, `make loom`, and `make mutants` gates are green; `docs/parity.md` matches

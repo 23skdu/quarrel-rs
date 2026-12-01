@@ -14,11 +14,11 @@ Release images are published to GitHub Container Registry (`ghcr.io/23skdu/quarr
 
 ```bash
 # CPU release image
-docker pull ghcr.io/23skdu/quarrel-rs:0.1.0-cpu
-docker pull ghcr.io/23skdu/quarrel-rs:0.1.0
+docker pull ghcr.io/23skdu/quarrel-rs:1.0.0-cpu
+docker pull ghcr.io/23skdu/quarrel-rs:1.0.0
 
 # CUDA release image (requires NVIDIA Container Toolkit / `--gpus all`)
-docker pull ghcr.io/23skdu/quarrel-rs:0.1.0-cuda
+docker pull ghcr.io/23skdu/quarrel-rs:1.0.0-cuda
 ```
 
 ## Build

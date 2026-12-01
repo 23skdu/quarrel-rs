@@ -1330,7 +1330,7 @@ dependencies = [
 
 [[package]]
 name = "quarrel-api"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "axum",
  "clap",
@@ -1349,7 +1349,7 @@ dependencies = [
 
 [[package]]
 name = "quarrel-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "clap",
  "serde",
@@ -1359,7 +1359,7 @@ dependencies = [
 
 [[package]]
 name = "quarrel-engine"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "quarrel-core",
  "quarrel-gguf",
@@ -1373,7 +1373,7 @@ dependencies = [
 
 [[package]]
 name = "quarrel-flight"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "arrow",
  "arrow-flight",
@@ -1411,7 +1411,7 @@ dependencies = [
 
 [[package]]
 name = "quarrel-gguf"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "bytes",
  "clap",
@@ -1425,7 +1425,7 @@ dependencies = [
 
 [[package]]
 name = "quarrel-oracle"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1434,7 +1434,7 @@ dependencies = [
 
 [[package]]
 name = "quarrel-runtime"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "clap",
  "quarrel-core",
@@ -1447,7 +1447,7 @@ dependencies = [
 
 [[package]]
 name = "quarrel-simd"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "thiserror",
 ]

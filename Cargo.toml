@@ -20,7 +20,7 @@ members = [
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.100.0"
 license = "Unlicense"
@@ -29,15 +29,15 @@ authors = ["quarrel-rs contributors"]
 
 [workspace.dependencies]
 # Local crates — versions are explicit so cargo-deny does not treat them as wildcards.
-quarrel-api = { path = "crates/quarrel-api", version = "0.1.0" }
-quarrel-core = { path = "crates/quarrel-core", version = "0.1.0" }
-quarrel-engine = { path = "crates/quarrel-engine", version = "0.1.0" }
-quarrel-flight = { path = "crates/quarrel-flight", version = "0.1.0" }
-quarrel-gguf = { path = "crates/quarrel-gguf", version = "0.1.0" }
-quarrel-runtime = { path = "crates/quarrel-runtime", version = "0.1.0" }
-quarrel-server = { path = "crates/quarrel-server", version = "0.1.0" }
-quarrel-backend-cuda = { path = "crates/quarrel-backend-cuda", version = "0.1.0" }
-quarrel-simd = { path = "crates/quarrel-simd", version = "0.1.0" }
+quarrel-api = { path = "crates/quarrel-api", version = "1.0.0" }
+quarrel-core = { path = "crates/quarrel-core", version = "1.0.0" }
+quarrel-engine = { path = "crates/quarrel-engine", version = "1.0.0" }
+quarrel-flight = { path = "crates/quarrel-flight", version = "1.0.0" }
+quarrel-gguf = { path = "crates/quarrel-gguf", version = "1.0.0" }
+quarrel-runtime = { path = "crates/quarrel-runtime", version = "1.0.0" }
+quarrel-server = { path = "crates/quarrel-server", version = "1.0.0" }
+quarrel-backend-cuda = { path = "crates/quarrel-backend-cuda", version = "1.0.0" }
+quarrel-simd = { path = "crates/quarrel-simd", version = "1.0.0" }
 
 # External crates — all versions are pinned here and inherited by member crates.
 arrow = { version = "60", features = ["ipc", "ipc_compression", "async"] }

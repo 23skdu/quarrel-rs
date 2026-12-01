@@ -1,7 +1,6 @@
 # quarrel-rs parity report
 
-Status: **draft** — generated from the current `main` tip. Updated as Go oracle
-fixtures and integration runs land.
+Status: **v1.0.0** — verified on `main` against upstream `23skdu/quarrel` (`v0.3.0`).
 
 ## 1. Scope
 

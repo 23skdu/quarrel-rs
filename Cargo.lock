@@ -2047,7 +2047,7 @@ dependencies = [
 
 [[package]]
 name = "quarrel-api"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "axum",
  "clap",
@@ -2070,7 +2070,7 @@ dependencies = [
 
 [[package]]
 name = "quarrel-backend-cpu"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "quarrel-engine",
  "quarrel-simd",
@@ -2078,7 +2078,7 @@ dependencies = [
 
 [[package]]
 name = "quarrel-backend-cuda"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "cudarc",
  "half",
@@ -2089,7 +2089,7 @@ dependencies = [
 
 [[package]]
 name = "quarrel-backend-metal"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "half",
  "thiserror",
@@ -2097,7 +2097,7 @@ dependencies = [
 
 [[package]]
 name = "quarrel-backend-rocm"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "half",
  "quarrel-gguf",
@@ -2106,7 +2106,7 @@ dependencies = [
 
 [[package]]
 name = "quarrel-backend-vulkan"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "half",
  "quarrel-gguf",
@@ -2115,7 +2115,7 @@ dependencies = [
 
 [[package]]
 name = "quarrel-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "clap",
  "quarrel-gguf",
@@ -2126,7 +2126,7 @@ dependencies = [
 
 [[package]]
 name = "quarrel-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "clap",
  "insta",
@@ -2138,7 +2138,7 @@ dependencies = [
 
 [[package]]
 name = "quarrel-engine"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "criterion",
  "insta",
@@ -2156,7 +2156,7 @@ dependencies = [
 
 [[package]]
 name = "quarrel-flight"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "arrow",
  "arrow-flight",
@@ -2186,7 +2186,7 @@ dependencies = [
 
 [[package]]
 name = "quarrel-gguf"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "bytes",
  "clap",
@@ -2203,7 +2203,7 @@ dependencies = [
 
 [[package]]
 name = "quarrel-oracle"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "proptest",
  "serde",
@@ -2213,7 +2213,7 @@ dependencies = [
 
 [[package]]
 name = "quarrel-runtime"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "clap",
  "half",
@@ -2230,7 +2230,7 @@ dependencies = [
 
 [[package]]
 name = "quarrel-server"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "arrow-flight",
  "axum",
@@ -2263,7 +2263,7 @@ dependencies = [
 
 [[package]]
 name = "quarrel-simd"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "criterion",
  "proptest",
