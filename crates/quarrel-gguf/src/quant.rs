@@ -359,6 +359,108 @@ pub fn dequantize_q5_k(bytes: &[u8], out: &mut [f32]) -> Result<(), GgufError> {
     Ok(())
 }
 
+fn validate_group_4bit(
+    qweight_len: usize,
+    scales_len: usize,
+    qzeros_len: usize,
+    group_size: usize,
+    out_len: usize,
+) -> Result<(), GgufError> {
+    if group_size == 0 || !out_len.is_multiple_of(8) {
+        return Err(GgufError::LengthMismatch {
+            quant: out_len,
+            lhs: out_len.next_multiple_of(8).max(8),
+        });
+    }
+    let expected_words = out_len / 8;
+    if qweight_len != expected_words {
+        return Err(GgufError::LengthMismatch {
+            quant: qweight_len,
+            lhs: expected_words,
+        });
+    }
+    let groups = out_len.div_ceil(group_size);
+    if scales_len != groups {
+        return Err(GgufError::LengthMismatch {
+            quant: scales_len,
+            lhs: groups,
+        });
+    }
+    let expected_zwords = groups.div_ceil(8);
+    if qzeros_len != expected_zwords {
+        return Err(GgufError::LengthMismatch {
+            quant: qzeros_len,
+            lhs: expected_zwords,
+        });
+    }
+    Ok(())
+}
+
+/// Dequantize GPTQ 4-bit group-quantized weights (`qweight` packs 8 sequential 4-bit nibbles per
+/// `u32`, `qzeros` packs 8 zero-points per `u32` stored as `zero - 1`, and `scales` holds one
+/// `f32` scale per group of `group_size` elements).
+///
+/// # Errors
+///
+/// Returns [`GgufError`] when `group_size == 0`, `out.len()` is not a multiple of 8, or `qweight`,
+/// `scales`, or `qzeros` have mismatched lengths.
+pub fn dequantize_gptq_4bit(
+    qweight: &[u32],
+    scales: &[f32],
+    qzeros: &[u32],
+    group_size: usize,
+    out: &mut [f32],
+) -> Result<(), GgufError> {
+    validate_group_4bit(
+        qweight.len(),
+        scales.len(),
+        qzeros.len(),
+        group_size,
+        out.len(),
+    )?;
+    for (idx, dst) in out.iter_mut().enumerate() {
+        let q = ((qweight[idx / 8] >> ((idx % 8) * 4)) & 0x0f) as i32;
+        let g = idx / group_size;
+        let z = (((qzeros[g / 8] >> ((g % 8) * 4)) & 0x0f) as i32) + 1;
+        *dst = ((q - z) as f32) * scales[g];
+    }
+    Ok(())
+}
+
+/// Dequantize AWQ 4-bit group-quantized weights (`qweight` packs 8 4-bit nibbles per `u32` using
+/// AWQ's `[0, 2, 4, 6, 1, 3, 5, 7]` nibble order, `qzeros` packs 8 zero-points per `u32`, and
+/// `scales` holds one `f32` scale per group of `group_size` elements).
+///
+/// # Errors
+///
+/// Returns [`GgufError`] when `group_size == 0`, `out.len()` is not a multiple of 8, or `qweight`,
+/// `scales`, or `qzeros` have mismatched lengths.
+pub fn dequantize_awq_4bit(
+    qweight: &[u32],
+    scales: &[f32],
+    qzeros: &[u32],
+    group_size: usize,
+    out: &mut [f32],
+) -> Result<(), GgufError> {
+    const AWQ_ORDER: [usize; 8] = [0, 2, 4, 6, 1, 3, 5, 7];
+    validate_group_4bit(
+        qweight.len(),
+        scales.len(),
+        qzeros.len(),
+        group_size,
+        out.len(),
+    )?;
+    for (idx, dst) in out.iter_mut().enumerate() {
+        let shift = AWQ_ORDER[idx % 8] * 4;
+        let q = ((qweight[idx / 8] >> shift) & 0x0f) as i32;
+        let g = idx / group_size;
+        let z_shift = AWQ_ORDER[g % 8] * 4;
+        let z = ((qzeros[g / 8] >> z_shift) & 0x0f) as i32;
+        *dst = ((q - z) as f32) * scales[g];
+    }
+    Ok(())
+}
+
 /// Dequantize any tensor supported by the runtime into a caller-provided F32 buffer.
 ///
 /// This is the whole-tensor counterpart of [`embedding_lookup`]. It is intended
@@ -1101,5 +1203,42 @@ mod tests {
         }
         assert!(quantize_f32_to_q4_k(&[f32::MAX; K_BLOCK_ELEMENTS]).is_err());
         assert!(quantize_f32_to_q6_k(&[f32::MAX; K_BLOCK_ELEMENTS]).is_err());
+    }
+
+    #[test]
+    fn gptq_and_awq_4bit_dequantizers_unpack_correctly() {
+        // GPTQ: 8 sequential nibbles [0..8], zero-point stored as z-1 = 3 -> effective zero = 4, scale = 0.5
+        let mut qweight = 0u32;
+        for i in 0..8u32 {
+            qweight |= i << (i * 4);
+        }
+        let mut out_gptq = [0.0f32; 8];
+        dequantize_gptq_4bit(&[qweight], &[0.5], &[3u32], 8, &mut out_gptq).unwrap();
+        for (i, &val) in out_gptq.iter().enumerate() {
+            let expected = ((i as i32 - 4) as f32) * 0.5;
+            assert!(
+                (val - expected).abs() < 1e-6,
+                "gptq i={i} got={val} exp={expected}"
+            );
+        }
+
+        // AWQ: nibble shifts [0, 2, 4, 6, 1, 3, 5, 7], zero-point = 8, scale = 0.25
+        let awq_order = [0u32, 2, 4, 6, 1, 3, 5, 7];
+        let mut awq_w = 0u32;
+        for (i, &slot) in awq_order.iter().enumerate() {
+            awq_w |= (i as u32 + 4) << (slot * 4);
+        }
+        let mut out_awq = [0.0f32; 8];
+        dequantize_awq_4bit(&[awq_w], &[0.25], &[8u32], 8, &mut out_awq).unwrap();
+        for (i, &val) in out_awq.iter().enumerate() {
+            let expected = (((i as i32 + 4) - 8) as f32) * 0.25;
+            assert!(
+                (val - expected).abs() < 1e-6,
+                "awq i={i} got={val} exp={expected}"
+            );
+        }
+
+        assert!(dequantize_gptq_4bit(&[qweight], &[0.5], &[3], 0, &mut out_gptq).is_err());
+        assert!(dequantize_awq_4bit(&[awq_w], &[0.25], &[8], 0, &mut out_awq).is_err());
     }
 }
