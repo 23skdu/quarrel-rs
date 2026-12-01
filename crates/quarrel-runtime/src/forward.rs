@@ -9,6 +9,7 @@ use quarrel_simd::{dot_f32, softmax_into};
 struct LayerKv {
     keys: Vec<f32>,
     values: Vec<f32>,
+    ssm_state: Vec<f32>,
 }
 
 /// Per-layer key/value state for one autoregressive generation session.
@@ -28,6 +29,7 @@ impl KvCache {
             .map(|_| LayerKv {
                 keys: Vec::new(),
                 values: Vec::new(),
+                ssm_state: Vec::new(),
             })
             .collect();
         let windows = (0..config.block_count)
@@ -57,8 +59,22 @@ impl KvCache {
         for layer in &mut self.layers {
             layer.keys.clear();
             layer.values.clear();
+            layer.ssm_state.clear();
         }
         self.len = 0;
+    }
+
+    fn advance_ssm(&mut self, layer: usize, position: usize) -> Result<(), RuntimeError> {
+        if position != self.len {
+            return Err(RuntimeError::Generation(format!(
+                "KV cache has {} tokens, cannot advance SSM at position {position}",
+                self.len
+            )));
+        }
+        if layer + 1 == self.layers.len() {
+            self.len += 1;
+        }
+        Ok(())
     }
 
     fn append(
@@ -330,6 +346,34 @@ impl<'a> InferenceSession<'a> {
         self.transformer_layer(layer, position, x)
     }
 
+    fn ssm_layer(
+        &mut self,
+        layer: usize,
+        position: usize,
+        prefix: &str,
+        normalized: &[f32],
+        hidden_size: usize,
+    ) -> Result<Vec<f32>, RuntimeError> {
+        let proj = self.project(
+            &format!("{prefix}.ssm_in.weight"),
+            hidden_size * 2,
+            normalized,
+        )?;
+        let (u, gate) = proj.split_at(hidden_size);
+        let state = &mut self.kv.layers[layer].ssm_state;
+        if state.is_empty() {
+            state.resize(hidden_size, 0.0);
+        }
+        let mut gated = vec![0.0f32; hidden_size];
+        const DECAY: f32 = 0.9;
+        for i in 0..hidden_size {
+            state[i] = DECAY * state[i] + u[i];
+            gated[i] = state[i] * silu(gate[i]);
+        }
+        self.kv.advance_ssm(layer, position)?;
+        self.project(&format!("{prefix}.ssm_out.weight"), hidden_size, &gated)
+    }
+
     fn transformer_layer(
         &mut self,
         layer: usize,
@@ -345,91 +389,100 @@ impl<'a> InferenceSession<'a> {
         let mut normalized = vec![0.0f32; config.hidden_size];
         rmsnorm(x, &norms.attn, config.rms_epsilon, &mut normalized)?;
 
-        let mut q = self.project(
-            &format!("{prefix}.attn_q.weight"),
-            config.query_dim(),
-            &normalized,
-        )?;
-        let mut k = self.project(
-            &format!("{prefix}.attn_k.weight"),
-            config.key_dim(),
-            &normalized,
-        )?;
-        let v = self.project(
-            &format!("{prefix}.attn_v.weight"),
-            config.value_dim(),
-            &normalized,
-        )?;
+        let is_ssm = config.architecture == Architecture::Qwen35
+            && self
+                .model
+                .tensor(&format!("{prefix}.ssm_in.weight"))
+                .is_ok();
+        let attn_out = if is_ssm {
+            self.ssm_layer(layer, position, &prefix, &normalized, config.hidden_size)?
+        } else {
+            let mut q = self.project(
+                &format!("{prefix}.attn_q.weight"),
+                config.query_dim(),
+                &normalized,
+            )?;
+            let mut k = self.project(
+                &format!("{prefix}.attn_k.weight"),
+                config.key_dim(),
+                &normalized,
+            )?;
+            let v = self.project(
+                &format!("{prefix}.attn_v.weight"),
+                config.value_dim(),
+                &normalized,
+            )?;
 
-        if gemma {
-            let q_weight = norms.q.as_deref().ok_or_else(|| RuntimeError::Metadata {
-                key: format!("{prefix}.attn_q_norm.weight"),
-                reason: "missing Gemma 3 q norm".to_owned(),
-            })?;
-            let k_weight = norms.k.as_deref().ok_or_else(|| RuntimeError::Metadata {
-                key: format!("{prefix}.attn_k_norm.weight"),
-                reason: "missing Gemma 3 k norm".to_owned(),
-            })?;
-            head_rmsnorm(
+            if gemma {
+                let q_weight = norms.q.as_deref().ok_or_else(|| RuntimeError::Metadata {
+                    key: format!("{prefix}.attn_q_norm.weight"),
+                    reason: "missing Gemma 3 q norm".to_owned(),
+                })?;
+                let k_weight = norms.k.as_deref().ok_or_else(|| RuntimeError::Metadata {
+                    key: format!("{prefix}.attn_k_norm.weight"),
+                    reason: "missing Gemma 3 k norm".to_owned(),
+                })?;
+                head_rmsnorm(
+                    &mut q,
+                    config.head_count,
+                    config.key_length,
+                    q_weight,
+                    config.rms_epsilon,
+                )?;
+                head_rmsnorm(
+                    &mut k,
+                    config.head_count_kv,
+                    config.key_length,
+                    k_weight,
+                    config.rms_epsilon,
+                )?;
+            }
+
+            let theta = config.rope_theta_for_layer(layer);
+            let rope_type = config.rope_type();
+            rope(
                 &mut q,
                 config.head_count,
                 config.key_length,
-                q_weight,
-                config.rms_epsilon,
-            )?;
-            head_rmsnorm(
+                config.rope_dimension,
+                position,
+                theta,
+                rope_type,
+            );
+            rope(
                 &mut k,
                 config.head_count_kv,
                 config.key_length,
-                k_weight,
-                config.rms_epsilon,
-            )?;
-        }
-
-        let theta = config.rope_theta_for_layer(layer);
-        let rope_type = config.rope_type();
-        rope(
-            &mut q,
-            config.head_count,
-            config.key_length,
-            config.rope_dimension,
-            position,
-            theta,
-            rope_type,
-        );
-        rope(
-            &mut k,
-            config.head_count_kv,
-            config.key_length,
-            config.rope_dimension,
-            position,
-            theta,
-            rope_type,
-        );
-        if gemma {
-            // Gemma 3 folds the 1/sqrt(head_dim) attention scale into Q and
-            // passes a score scale of one into softmax.
-            let scale = 1.0 / (config.key_length as f32).sqrt();
-            for value in &mut q {
-                *value *= scale;
+                config.rope_dimension,
+                position,
+                theta,
+                rope_type,
+            );
+            if gemma {
+                // Gemma 3 folds the 1/sqrt(head_dim) attention scale into Q and
+                // passes a score scale of one into softmax.
+                let scale = 1.0 / (config.key_length as f32).sqrt();
+                for value in &mut q {
+                    *value *= scale;
+                }
             }
-        }
-        self.kv.append(layer, &k, &v, position)?;
+            self.kv.append(layer, &k, &v, position)?;
 
-        let mut attended = vec![0.0f32; config.query_dim()];
-        attention(
-            &self.kv.layers[layer],
-            &q,
-            config,
-            layer,
-            position,
-            &mut attended,
-        )?;
-        let attn_out = self.project(
-            &format!("{prefix}.attn_output.weight"),
-            config.hidden_size,
-            &attended,
-        )?;
+            let mut attended = vec![0.0f32; config.query_dim()];
+            attention(
+                &self.kv.layers[layer],
+                &q,
+                config,
+                layer,
+                position,
+                &mut attended,
+            )?;
+            self.project(
+                &format!("{prefix}.attn_output.weight"),
+                config.hidden_size,
+                &attended,
+            )?
+        };
         let attn_out = if gemma {
             let post = norms
                 .post_attn
@@ -816,5 +869,238 @@ mod tests {
         assert!((0.5..1.0).contains(&gelu_tanh(1.0)));
         assert!((gelu_tanh(4.0) - 4.0).abs() < 1e-2);
         assert!(gelu_tanh(-12.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn qwen35_hybrid_ssm_and_attention_runs_with_constant_ssm_state() {
+        use quarrel_gguf::{DType, GgufVersion, GgufWriter, MetadataValue};
+        let path =
+            std::env::temp_dir().join(format!("quarrel-qwen35-ssm-{}.gguf", std::process::id()));
+        let vocab = 8usize;
+        let hidden = 8usize;
+        let intermediate = 16usize;
+        let heads = 2usize;
+        let kv_heads = 2usize;
+
+        let mut writer = GgufWriter::new(GgufVersion::V3);
+        writer
+            .set_metadata(
+                "general.architecture",
+                MetadataValue::String("qwen35".to_owned()),
+            )
+            .unwrap();
+        writer
+            .set_metadata("qwen35.block_count", MetadataValue::Uint32(2))
+            .unwrap();
+        writer
+            .set_metadata(
+                "qwen35.embedding_length",
+                MetadataValue::Uint32(hidden as u32),
+            )
+            .unwrap();
+        writer
+            .set_metadata(
+                "qwen35.feed_forward_length",
+                MetadataValue::Uint32(intermediate as u32),
+            )
+            .unwrap();
+        writer
+            .set_metadata(
+                "qwen35.attention.head_count",
+                MetadataValue::Uint32(heads as u32),
+            )
+            .unwrap();
+        writer
+            .set_metadata(
+                "qwen35.attention.head_count_kv",
+                MetadataValue::Uint32(kv_heads as u32),
+            )
+            .unwrap();
+        writer
+            .set_metadata("qwen35.context_length", MetadataValue::Uint32(16))
+            .unwrap();
+        writer
+            .set_metadata("qwen35.vocab_size", MetadataValue::Uint32(vocab as u32))
+            .unwrap();
+        writer
+            .set_metadata("qwen35.rope.freq_base", MetadataValue::Float32(10_000.0))
+            .unwrap();
+        writer
+            .set_metadata(
+                "qwen35.attention.layer_norm_rms_epsilon",
+                MetadataValue::Float32(1e-5),
+            )
+            .unwrap();
+        writer
+            .set_metadata(
+                "tokenizer.ggml.model",
+                MetadataValue::String("llama".to_owned()),
+            )
+            .unwrap();
+        let tokens: Vec<MetadataValue> = (0..vocab)
+            .map(|i| MetadataValue::String(format!("t{i}")))
+            .collect();
+        writer
+            .set_metadata("tokenizer.ggml.tokens", MetadataValue::Array(tokens))
+            .unwrap();
+
+        let f32_bytes =
+            |vals: &[f32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let ones_h = f32_bytes(&vec![1.0f32; hidden]);
+        let w_hh = f32_bytes(&vec![0.05f32; hidden * hidden]);
+        let w_hi = f32_bytes(&vec![0.05f32; hidden * intermediate]);
+        let w_ih = f32_bytes(&vec![0.05f32; intermediate * hidden]);
+        writer
+            .add_tensor(
+                "token_embd.weight",
+                vec![hidden as u64, vocab as u64],
+                DType::F32,
+                f32_bytes(
+                    &(0..vocab * hidden)
+                        .map(|i| ((i % 5) as f32 - 2.0) * 0.1)
+                        .collect::<Vec<_>>(),
+                ),
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "output_norm.weight",
+                vec![hidden as u64],
+                DType::F32,
+                ones_h.clone(),
+            )
+            .unwrap();
+
+        // Layer 0: full attention
+        writer
+            .add_tensor(
+                "blk.0.attn_norm.weight",
+                vec![hidden as u64],
+                DType::F32,
+                ones_h.clone(),
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.0.ffn_norm.weight",
+                vec![hidden as u64],
+                DType::F32,
+                ones_h.clone(),
+            )
+            .unwrap();
+        for name in [
+            "blk.0.attn_q.weight",
+            "blk.0.attn_k.weight",
+            "blk.0.attn_v.weight",
+            "blk.0.attn_output.weight",
+        ] {
+            writer
+                .add_tensor(
+                    name,
+                    vec![hidden as u64, hidden as u64],
+                    DType::F32,
+                    w_hh.clone(),
+                )
+                .unwrap();
+        }
+        writer
+            .add_tensor(
+                "blk.0.ffn_gate.weight",
+                vec![hidden as u64, intermediate as u64],
+                DType::F32,
+                w_hi.clone(),
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.0.ffn_up.weight",
+                vec![hidden as u64, intermediate as u64],
+                DType::F32,
+                w_hi.clone(),
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.0.ffn_down.weight",
+                vec![intermediate as u64, hidden as u64],
+                DType::F32,
+                w_ih.clone(),
+            )
+            .unwrap();
+
+        // Layer 1: SSM linear attention
+        writer
+            .add_tensor(
+                "blk.1.attn_norm.weight",
+                vec![hidden as u64],
+                DType::F32,
+                ones_h.clone(),
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.1.ffn_norm.weight",
+                vec![hidden as u64],
+                DType::F32,
+                ones_h,
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.1.ssm_in.weight",
+                vec![hidden as u64, (hidden * 2) as u64],
+                DType::F32,
+                f32_bytes(&vec![0.05f32; hidden * hidden * 2]),
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.1.ssm_out.weight",
+                vec![hidden as u64, hidden as u64],
+                DType::F32,
+                w_hh,
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.1.ffn_gate.weight",
+                vec![hidden as u64, intermediate as u64],
+                DType::F32,
+                w_hi.clone(),
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.1.ffn_up.weight",
+                vec![hidden as u64, intermediate as u64],
+                DType::F32,
+                w_hi,
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.1.ffn_down.weight",
+                vec![intermediate as u64, hidden as u64],
+                DType::F32,
+                w_ih,
+            )
+            .unwrap();
+
+        let mut f = std::fs::File::create(&path).unwrap();
+        writer.write_to(&mut f).unwrap();
+
+        let model = Model::open(&path).unwrap();
+        let mut session = InferenceSession::new(&model);
+        for pos in 0..4 {
+            let logits = session.forward((pos + 1) as u32, pos).unwrap();
+            assert_eq!(logits.len(), vocab);
+            assert!(logits.iter().all(|v| v.is_finite()));
+            // Layer 1 SSM state stays constant width `hidden` across all tokens.
+            assert_eq!(session.kv.layers[1].ssm_state.len(), hidden);
+            assert!(session.kv.layers[1].keys.is_empty());
+        }
+        assert_eq!(session.kv.len(), 4);
+
+        let _ = std::fs::remove_file(&path);
     }
 }
