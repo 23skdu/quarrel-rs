@@ -260,9 +260,8 @@ Contract rules:
 
 ## 4. Remaining open work
 
-Completed phases (Phases 0, 2, 4, 5, 7, 10, 11, 12, and closed items `P13-01`, `P13-02`, `P13-03`,
-`P13-05`, `P13-06`, `P13-07`) have been removed from the active checklist. Only open or partially
-implemented items remain below.
+Completed phases (Phases 0, 2, 4, 5, 7, 10, 11, 12, and closed items `P13-01`..`P13-07`) have been
+removed from the active checklist. Only open or partially implemented items remain below.
 
 ### Phase 1 — Oracle parity (open)
 
@@ -301,13 +300,10 @@ context holds constant VRAM; `loom` concurrency tests pass (`make loom`).
 
 | Gap | Priority | Area | Remaining gap | Remediation |
 |-----|----------|------|---------------|-------------|
-| **GAP-04** | P1 | Live runtime wiring for `quarrel-engine` primitives | `SessionBackend`, `generate_with_grammar`, `generate_gpu_with_grammar`, `generate_speculative`, and native GGUF tool-call grammar PDA decoding in `quarrel-api/src/native.rs` landed; remaining: continuous batching (`scheduler` + paged `kv`) in live HTTP/Flight workers. | `P13-04` |
-| **GAP-07** | P1 | Open v1.0 parity, hardware & verification gates | `make coverage-floors`, `make rss-gate`, `make loom`, `docs/parity.md`, `quarrel-backend-metal` skeleton, and `unsafe` confinement audit (`0` in `quarrel-api`/`quarrel-runtime`; `MmapOptions::map` + test `CountingAllocator` in `quarrel-gguf`; `sysconf`/`task_info` RSS helpers in `quarrel-server`) landed; remaining: Go oracle fixtures (`P1-03`), Metal MSL kernels (`P6-03`/`P3-09`), zero actionable mutants (`P8-02`), real 4B Q8_0 `< 20 MB` RSS gate run, and `P9-01`. | `P13-08` |
+| **GAP-07** | P1 | Open v1.0 parity, hardware & verification gates | `make coverage-floors`, `make rss-gate`, `make loom`, `docs/parity.md`, `quarrel-backend-metal` skeleton, and `unsafe` confinement audit (`0` in `quarrel-api`/`quarrel-runtime`; `MmapOptions::map` + test `CountingAllocator` in `quarrel-gguf`; `sysconf`/`task_info` RSS helpers in `quarrel-server`) landed; remaining: Go oracle fixtures (`P1-03`), Metal MSL kernels (`P6-03`/`P3-09`), remaining `cargo mutants` (`P8-02`), real 4B Q8_0 `< 20 MB` RSS gate run, and `P9-01`. | `P13-08` |
 
 #### Remaining remediation steps
 
-- [ ] **P13-04** *(P0 · release blocker)* Wire `quarrel-engine` continuous batching (`scheduler` + paged `kv`)
-      into live `quarrel-runtime` HTTP/Flight serving (`GAP-04`).
 - [ ] **P13-08** *(P0 · release blocker)* Close remaining v1.0 quality, platform, and release gates (`GAP-07`):
       capture real Go oracle fixtures (`P1-03`); implement Metal MSL kernels + LoRA (`P6-03`, `P3-09`);
       drive `cargo mutants` to zero actionable surviving mutants (`P8-02`); run real 4B Q8_0 `< 20 MB`
