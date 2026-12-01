@@ -25,36 +25,39 @@ under `P13-08` / `P1-03`.
 
 ## 3. Kernel parity
 
-- CPU SIMD: `quarrel-simd` dispatched kernels (dot, softmax, argmax) agree with
-  the scalar oracle up to floating-point rounding; see
-  `crates/quarrel-simd/src/tests.rs` (`all_available_kernels_match_scalar_oracle`,
-  `dispatch_forces_each_mode_and_is_stable`).
-- CUDA: `crates/quarrel-backend-cuda` matvec/RMSNorm/RoPE/SiLU/attention parity
-  tests pass against the CPU reference (see `tests/real_models.rs` and backend
-  unit tests).
+- CPU SIMD: `quarrel-simd` dispatched kernels (`dot`, `softmax`, `argmax`, `turboquant`) agree
+  with the scalar oracle up to floating-point rounding; see `crates/quarrel-simd/src/lib.rs`
+  (`all_available_kernels_match_scalar_oracle`, `dispatch_forces_each_mode_and_is_stable`).
+- CUDA: `crates/quarrel-backend-cuda` `matvec`/`matmul` (`F32`, `F16`, `BF16`, `Q4_0`, `Q5_0`,
+  `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`), `RMSNorm`, `RoPE`, `SiLU`, ring-buffer
+  sliding-window KV attention, and `TurboQuant` kernels pass parity tests against CPU references
+  (22/22 unit tests passing).
 - Metal: not yet implemented (`P6-03`).
 
 ## 4. Generation parity
 
-- Native runtime runs real Gemma 3 270M and SmolLM2 360M Q4_K_M models to
-  greedy, coherent output (`quarrel-runtime`, `real_models` integration tests
-  gated on `QUARREL_MODEL_DIR`).
-- `GpuForwardPass` produces bit-identical (within tolerance) logits to the CPU
-  path for Gemma 3 / SmolLM2 on real weights (`gpu_forward_pass_matches_cpu_logits`).
+- Native runtime runs Llama, Mistral, Qwen2, Qwen3.5 (including hybrid SSM linear-attention),
+  Phi-3, Granite, Gemma 3, and Gemma 4 models, plus `MmprojProjector` CLIP/SigLIP vision/audio
+  projectors, `generate_with_grammar` / `generate_gpu_with_grammar`, `generate_speculative`,
+  and `generate_continuous_batch` (`SequenceScheduler` + `BlockTableKvCache`).
+- Real Gemma 3 270M and SmolLM2 360M Q4_K_M models produce greedy, coherent output (`real_models`
+  integration tests gated on `QUARREL_MODEL_DIR`).
+- `GpuForwardPass` produces bit-identical (within tolerance) logits to the CPU path for Llama,
+  Qwen3.5, and Gemma 3 (including ring-buffer sliding-window wrap-around).
 
 ## 5. Flight / Agent plane parity
 
 - Arrow Flight `generate`, `embed`, and `kv/blocks` round-trip verified by
   `crates/quarrel-server/tests/flight_server_integration.rs`.
 - Embedding schema uses `FixedSizeList<Float32, D>` with `D` chosen per request.
+- `/v1/rerank` is backed by `quarrel-engine::vector::VectorStore` with cosine/dot/L2 and IVF search.
 
 ## 6. Open gaps
 
 - Go oracle fixtures unrecorded (`P1-03`).
-- Metal backend absent (`P6-03`).
-- Mutation testing not yet at zero surviving mutants (`P8-02`).
-- Coverage floors do not yet include `quarrel-runtime`, `quarrel-flight`, and
-  `quarrel-backend-cuda` runs in CI (targets added in `make coverage-floors`).
+- Metal backend absent (`P6-03`, `P3-09`).
+- Real 4B Q8_0 `< 20 MB` RSS gate requires local 4B GGUF weights (`QUARREL_MODEL_DIR`).
+- `make coverage-floors` requires `cargo-llvm-cov` in CI.
 
 ## 7. Reproduction
 
