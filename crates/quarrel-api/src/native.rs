@@ -18,9 +18,10 @@ use std::{
 };
 
 use quarrel_engine::grammar::{Grammar, TokenAlphabet};
+use quarrel_engine::scheduler::SchedulerConfig;
 use quarrel_runtime::{
-    ChatMessage as RuntimeChatMessage, GenerationOptions, InferenceSession, Model, Tokenizer,
-    generate_stream,
+    BatchGenerationRequest, ChatMessage as RuntimeChatMessage, GenerationOptions, InferenceSession,
+    Model, Tokenizer, generate_continuous_batch, generate_stream,
 };
 use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{info, warn};
@@ -133,6 +134,11 @@ enum WorkerJob {
         options: GenerationOptions,
         reply: mpsc::SyncSender<Result<NativeGrammarGeneration, ApiError>>,
     },
+    Batch {
+        inputs: Vec<(NativeInput, GenerationOptions)>,
+        scheduler_config: SchedulerConfig,
+        reply: mpsc::SyncSender<Result<Vec<NativeGeneration>, ApiError>>,
+    },
 }
 
 enum ActiveSession<'a> {
@@ -235,6 +241,34 @@ impl NativeRuntimePool {
             .recv()
             .map_err(|_| ApiError::Engine("native inference worker disconnected".to_owned()))??;
         Ok(Some(generation))
+    }
+
+    /// Runs a batch of generations concurrently using `quarrel-engine`'s continuous batching
+    /// scheduler and paged KV cache when `path` is a real GGUF supported by `quarrel-runtime`.
+    ///
+    /// Returns `Ok(None)` when `path` falls back to `ReferenceBackend`.
+    pub fn generate_batch(
+        &self,
+        path: &Path,
+        inputs: Vec<(NativeInput, GenerationOptions)>,
+        scheduler_config: SchedulerConfig,
+    ) -> Result<Option<Vec<NativeGeneration>>, ApiError> {
+        let Some(worker) = self.worker_for(path) else {
+            return Ok(None);
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        worker
+            .tx
+            .send(WorkerJob::Batch {
+                inputs,
+                scheduler_config,
+                reply: reply_tx,
+            })
+            .map_err(|_| ApiError::Engine("native inference worker stopped".to_owned()))?;
+        let generations = reply_rx
+            .recv()
+            .map_err(|_| ApiError::Engine("native inference worker disconnected".to_owned()))??;
+        Ok(Some(generations))
     }
 
     /// Reports approximate VRAM bytes held for a loaded model (`0` if unloaded or CPU-only).
@@ -375,6 +409,15 @@ fn spawn_worker(path: &Path, config: NativeRuntimeConfig) -> Option<ModelWorker>
                             &grammar,
                             &options,
                         );
+                        let _ = reply.send(result);
+                    }
+                    WorkerJob::Batch {
+                        inputs,
+                        scheduler_config,
+                        reply,
+                    } => {
+                        let result =
+                            run_batch(&model, &tokenizer, &model_name, &inputs, scheduler_config);
                         let _ = reply.send(result);
                     }
                 }
@@ -635,6 +678,56 @@ fn run_grammar(
         completion_tokens: token_ids.len() as u32,
         accepting: output.accepting,
     })
+}
+
+fn run_batch(
+    model: &Model,
+    tokenizer: &Tokenizer,
+    model_name: &str,
+    inputs: &[(NativeInput, GenerationOptions)],
+    scheduler_config: SchedulerConfig,
+) -> Result<Vec<NativeGeneration>, ApiError> {
+    let started = std::time::Instant::now();
+    let mut batch_reqs = Vec::with_capacity(inputs.len());
+    let mut prompt_counts = Vec::with_capacity(inputs.len());
+    for (input, options) in inputs {
+        let prompt_ids = encode_input(tokenizer, input)?;
+        prompt_counts.push(prompt_ids.len() as u32);
+        batch_reqs.push(BatchGenerationRequest {
+            prompt: prompt_ids,
+            options: options.clone(),
+        });
+    }
+    let outputs = generate_continuous_batch(model, &batch_reqs, scheduler_config)
+        .map_err(|error| ApiError::Engine(error.to_string()))?;
+    let mut results = Vec::with_capacity(outputs.len());
+    for ((token_ids, prompt_tokens), (_, options)) in
+        outputs.into_iter().zip(prompt_counts).zip(inputs.iter())
+    {
+        let text = tokenizer.decode(&token_ids);
+        let completion_tokens = token_ids.len() as u32;
+        let finish_reason = if token_ids.len() < options.max_new_tokens {
+            "stop"
+        } else {
+            "length"
+        };
+        record_native_inference_metrics(
+            model_name,
+            prompt_tokens,
+            completion_tokens,
+            started,
+            None,
+            false,
+        );
+        results.push(NativeGeneration {
+            text,
+            token_ids,
+            prompt_tokens,
+            completion_tokens,
+            finish_reason,
+        });
+    }
+    Ok(results)
 }
 
 fn run_stream(
@@ -1355,6 +1448,46 @@ mod tests {
         let args_val: serde_json::Value =
             serde_json::from_str(&calls[0].function.arguments).unwrap();
         assert!(args_val.is_object());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_synthetic_gguf_continuous_batch_matches_single_requests() {
+        let dir = temp_dir("batch");
+        let model_path = dir.join("tiny-batch.gguf");
+        write_tiny_spm_gguf(&model_path);
+
+        let pool = NativeRuntimePool::new(NativeRuntimeConfig {
+            use_cuda: false,
+            gpu_layers: None,
+        });
+        let opts = GenerationOptions {
+            max_new_tokens: 3,
+            temperature: 0.0,
+            stop_on_eos: false,
+            ..GenerationOptions::default()
+        };
+        let in1 = NativeInput::RawPrompt("hi".to_owned());
+        let in2 = NativeInput::RawPrompt("alpha".to_owned());
+        let single1 = pool
+            .generate(&model_path, in1.clone(), opts.clone(), vec![])
+            .unwrap()
+            .unwrap();
+        let single2 = pool
+            .generate(&model_path, in2.clone(), opts.clone(), vec![])
+            .unwrap()
+            .unwrap();
+        let batched = pool
+            .generate_batch(
+                &model_path,
+                vec![(in1, opts.clone()), (in2, opts)],
+                SchedulerConfig::new(4, 2, 4, 16),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(batched.len(), 2);
+        assert_eq!(batched[0].token_ids, single1.token_ids);
+        assert_eq!(batched[1].token_ids, single2.token_ids);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

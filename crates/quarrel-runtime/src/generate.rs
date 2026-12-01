@@ -547,6 +547,110 @@ pub fn generate_speculative(
     Ok(out)
 }
 
+/// Request item for [`generate_continuous_batch`].
+#[derive(Debug, Clone)]
+pub struct BatchGenerationRequest {
+    /// Prompt token IDs for this sequence.
+    pub prompt: Vec<u32>,
+    /// Generation and sampling options for this sequence.
+    pub options: GenerationOptions,
+}
+
+/// Runs multiple generation requests through [`quarrel_engine::scheduler::SequenceScheduler`]
+/// backed by [`crate::SessionBackend`] and its paged `BlockTableKvCache`.
+///
+/// Returns generated token IDs per request in input order.
+///
+/// # Errors
+///
+/// Propagates option validation, prompt-length, scheduler, and forward-pass errors.
+pub fn generate_continuous_batch(
+    model: &crate::Model,
+    requests: &[BatchGenerationRequest],
+    scheduler_config: quarrel_engine::scheduler::SchedulerConfig,
+) -> Result<Vec<Vec<u32>>, RuntimeError> {
+    use quarrel_engine::scheduler::{GenerationRequest, SequenceScheduler, StepOutcome};
+    use std::collections::HashMap;
+
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+    let config = model.config();
+    let mut scheduler = SequenceScheduler::new(scheduler_config)
+        .map_err(|e| RuntimeError::Generation(e.to_string()))?;
+    let mut seq_to_idx = HashMap::with_capacity(requests.len());
+
+    for (idx, req) in requests.iter().enumerate() {
+        req.options.validate()?;
+        if req.prompt.is_empty() || req.prompt.len() > config.context_length {
+            return Err(RuntimeError::Generation("invalid prompt".to_owned()));
+        }
+        let prompt_i32: Vec<i32> = req
+            .prompt
+            .iter()
+            .map(|&id| {
+                i32::try_from(id)
+                    .map_err(|_| RuntimeError::Generation("token id overflow".to_owned()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut stop_token_ids = Vec::new();
+        if req.options.stop_on_eos {
+            stop_token_ids.push(config.eos_token as i32);
+            if let Some(eot) = config.eot_token {
+                stop_token_ids.push(eot as i32);
+            }
+        }
+        let params = quarrel_core::SamplingParams {
+            temperature: req.options.temperature,
+            top_p: req.options.top_p,
+            top_k: req.options.top_k as u32,
+            repetition_penalty: 1.0,
+            max_tokens: req.options.max_new_tokens as u32,
+            stop_token_ids,
+        };
+        let req_id = quarrel_core::RequestId::new(&format!("batch-{idx}"))
+            .map_err(|e| RuntimeError::Generation(e.to_string()))?;
+        let gen_req = GenerationRequest::new(
+            req_id,
+            prompt_i32,
+            req.options.max_new_tokens,
+            params,
+            req.options.seed,
+        );
+        let seq = scheduler
+            .submit(gen_req)
+            .map_err(|e| RuntimeError::Generation(e.to_string()))?;
+        seq_to_idx.insert(seq, idx);
+    }
+
+    let backend = crate::SessionBackend::new(crate::InferenceSession::new(model));
+    let mut results = vec![Vec::new(); requests.len()];
+    let mut completed = 0usize;
+
+    while completed < requests.len() {
+        match scheduler
+            .step(&backend)
+            .map_err(|e| RuntimeError::Generation(e.to_string()))?
+        {
+            StepOutcome::Progress { .. } => {}
+            StepOutcome::Completed { seq, tokens, .. } => {
+                if let Some(&idx) = seq_to_idx.get(&seq) {
+                    results[idx] = tokens.into_iter().map(|t| t.id as u32).collect();
+                    completed += 1;
+                }
+            }
+            StepOutcome::Idle { .. } => break,
+            StepOutcome::Blocked { queued, running } => {
+                return Err(RuntimeError::Generation(format!(
+                    "continuous batch scheduler blocked (queued={queued}, running={running})"
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(results)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -866,6 +970,25 @@ mod tests {
         let greedy = generate(&mut sess, &[1, 2], &opts).unwrap();
         let spec = generate_speculative(&model, &model, &[1, 2], &opts, 2).unwrap();
         assert_eq!(spec, greedy);
+
+        // Also verify continuous batching over two concurrent prompts matches single-request runs.
+        let greedy_second = generate(&mut sess, &[2, 3], &opts).unwrap();
+        let batched = generate_continuous_batch(
+            &model,
+            &[
+                BatchGenerationRequest {
+                    prompt: vec![1, 2],
+                    options: opts.clone(),
+                },
+                BatchGenerationRequest {
+                    prompt: vec![2, 3],
+                    options: opts,
+                },
+            ],
+            quarrel_engine::scheduler::SchedulerConfig::new(4, 2, 4, 16),
+        )
+        .unwrap();
+        assert_eq!(batched, vec![greedy, greedy_second]);
 
         let _ = std::fs::remove_file(&path);
     }

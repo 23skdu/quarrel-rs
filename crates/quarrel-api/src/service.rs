@@ -404,6 +404,51 @@ impl InferenceService {
         let mut prompt_tokens = 0_u32;
         let mut completion_tokens = 0_u32;
 
+        if prompts.len() > 1
+            && let Some(path) = model_path.as_deref()
+        {
+            let batch_inputs: Vec<_> = prompts
+                .iter()
+                .enumerate()
+                .map(|(index, prompt)| {
+                    (
+                        NativeInput::RawPrompt(prompt.clone()),
+                        native_options(&params, Some(seed.wrapping_add(index as u64))),
+                    )
+                })
+                .collect();
+            let sched_cfg = quarrel_engine::scheduler::SchedulerConfig::new(
+                prompts.len().max(8),
+                prompts.len().clamp(1, 8),
+                16,
+                256,
+            );
+            if let Some(outputs) = self.native.generate_batch(path, batch_inputs, sched_cfg)? {
+                for (index, output) in outputs.into_iter().enumerate() {
+                    prompt_tokens += output.prompt_tokens;
+                    completion_tokens += output.completion_tokens;
+                    choices.push(CompletionChoice {
+                        index: index as u32,
+                        text: output.text,
+                        finish_reason: Some(output.finish_reason.to_owned()),
+                    });
+                }
+                return Ok(CompletionResponse::new(
+                    self.request_id(
+                        COMPLETION_ID_PREFIX,
+                        model.as_str(),
+                        prompts.first().map(String::as_str).unwrap_or_default(),
+                        &request.temperature,
+                        &request.seed,
+                    ),
+                    self.created_at,
+                    model.as_str().to_owned(),
+                    choices,
+                    Usage::new(prompt_tokens, completion_tokens),
+                ));
+            }
+        }
+
         for (index, prompt) in prompts.iter().enumerate() {
             if let Some(path) = model_path.as_deref()
                 && let Some(output) = self.native.generate(

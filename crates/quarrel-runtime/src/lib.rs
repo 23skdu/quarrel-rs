@@ -20,7 +20,8 @@ pub mod tokenizer;
 pub use error::RuntimeError;
 pub use forward::{InferenceSession, KvCache, SessionBackend};
 pub use generate::{
-    GenerationOptions, generate, generate_speculative, generate_stream, generate_with_grammar,
+    BatchGenerationRequest, GenerationOptions, generate, generate_continuous_batch,
+    generate_speculative, generate_stream, generate_with_grammar,
 };
 #[cfg(feature = "cuda")]
 pub use generate::{generate_gpu, generate_gpu_stream, generate_gpu_with_grammar};
