@@ -7,7 +7,7 @@ buffer.
 
 > **Serving boundary:** `quarrel-server` routes real GGUF models through `quarrel-runtime` (CPU or
 > CUDA when built with `--features cuda`), falling back to `ReferenceBackend` only for synthetic
-> fixture models. Standalone Arrow Flight RPC wiring is tracked in `P13-02`; see
+> fixture models. Standalone Arrow Flight RPC runs alongside HTTP on `--flight-listen`; see
 > [architecture](architecture.md) for the package graph.
 
 ## Supported models

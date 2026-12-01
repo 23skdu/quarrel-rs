@@ -84,14 +84,15 @@ flowchart TB
 | `quarrel-simd` | Scalar reference math and runtime-dispatched SIMD; the only home for hot-path `unsafe` | ✅ |
 | `quarrel-gguf` | GGUF v1–v3 parser/writer, `memmap2` ownership, typed tensor views, quant kernels, `quarrel-quantize` CLI | ✅ |
 | `quarrel-engine` | Scheduler, batch backend trait, paged KV cache, radix prefix cache, sampler with grammar PDA, health audit, architecture router, speculative decoding, reference backend | ✅ |
-| `quarrel-runtime` | Native GGUF loader/tokenizer/forward/generation for real Gemma 3 and SmolLM2 models; `quarrel-generate` and `quarrel-tokens` CLIs | ✅ |
+| `quarrel-runtime` | Native GGUF loader/tokenizer/forward/generation (Llama, Mistral, Qwen2, Qwen3.5 hybrid SSM, Phi-3, Granite, Gemma 3/4, `MmprojProjector`, multi-LoRA, MoE, speculative decoding); `quarrel-generate` and `quarrel-tokens` CLIs | ✅ |
 | `quarrel-flight` | Canonical Arrow schemas, zero-copy adapters, generate/embed Flight service and IPC golden fixtures | ✅ |
 | `pythonsdk` | `pyarrow.flight` client, pure-Python schema specs and notebook example | ✅ |
 | `quarrel-api` | OpenAI/Ollama DTOs, axum handlers, SSE/NDJSON streaming, grammar-constrained tool calls, generated OpenAPI document, embedded WebUI | ✅ |
 | `quarrel-server` | CLI/config parsing and process lifecycle; delegates to the libraries above | ✅ |
 | `quarrel-observability` | Metric constants, recorder, tracing layers and OTLP feature (currently living in `quarrel-server`) | ⏳ |
 | `quarrel-backend-cpu` | Batch-aware CPU backend using dispatched SIMD with a deterministic scalar fallback (surrogate weights, not Go parity) | ✅ |
-| `quarrel-backend-cuda` / `quarrel-backend-metal` | Partial offload behind feature flags | ⏳ |
+| `quarrel-backend-cuda` | CUDA GPU-resident forward pass and dynamic `-ngl` layer offload (`F32`/`F16`/`BF16`/`Q4_0`/`Q5_0`/`Q8_0`/`Q2_K`–`Q6_K`, MoE grouped GEMM, `TurboQuant`) behind `--features cuda` | ✅ |
+| `quarrel-backend-metal` | macOS Metal backend (not yet implemented) | ⏳ |
 
 `quarrel-server` is intentionally thin: all behaviour lives in libraries so integration tests and
 future binaries can reuse it without starting a process.

@@ -56,16 +56,16 @@ by live exposition tests in `crates/quarrel-server/src/metrics.rs`.
 | Server error rate | `sum(rate(quarrel_requests_total{status=~"5.."}[5m])) / clamp_min(sum(rate(quarrel_requests_total[5m])), 1)` | emitted | What share of requests are failing with 5xx? |
 | Resident memory | `quarrel_process_resident_bytes` | emitted | How large is the current process RSS? |
 | Build identity | `quarrel_build_info` | emitted | Which binary version, git commit, and Arrow schema revision is running? |
-| HTTP latency by endpoint | `histogram_quantile(0.50, sum by (le, endpoint) (rate(quarrel_request_duration_seconds_bucket[5m])))`<br>`histogram_quantile(0.95, sum by (le, endpoint) (rate(quarrel_request_duration_seconds_bucket[5m])))`<br>`histogram_quantile(0.99, sum by (le, endpoint) (rate(quarrel_request_duration_seconds_bucket[5m])))` | emitted | Are p50/p95/p99 latencies acceptable per endpoint? |
+| HTTP latency by endpoint | `histogram_quantile(0.50, sum by (le, endpoint) (rate(quarrel_request_duration_seconds_bucket[5m])))`; `histogram_quantile(0.95, sum by (le, endpoint) (rate(quarrel_request_duration_seconds_bucket[5m])))`; `histogram_quantile(0.99, sum by (le, endpoint) (rate(quarrel_request_duration_seconds_bucket[5m])))` | emitted | Are p50/p95/p99 latencies acceptable per endpoint? |
 | Requests by endpoint and status | `sum by (endpoint, status) (rate(quarrel_requests_total[5m]))` | emitted | Which endpoint/status combination generates the traffic or errors? |
 | Engine errors by code | `sum by (code) (rate(quarrel_engine_errors_total[5m]))` | emitted | Which typed engine error codes are occurring? |
 | Time to first token (p95) | `histogram_quantile(0.95, sum by (le, model) (rate(quarrel_time_to_first_token_seconds_bucket[5m])))` | emitted | How long do users wait before the first token, per model? |
-| Decode throughput (tokens/s) | `sum by (model) (quarrel_decode_tokens_per_second)`<br>`sum by (model) (rate(quarrel_inference_tokens_total{operation="decode"}[5m]))` | emitted | What decode rate is each model sustaining (latest gauge vs 5m average)? |
+| Decode throughput (tokens/s) | `sum by (model) (quarrel_decode_tokens_per_second)`; `sum by (model) (rate(quarrel_inference_tokens_total{operation="decode"}[5m]))` | emitted | What decode rate is each model sustaining (latest gauge vs 5m average)? |
 | KV-cache saturation | `sum by (model, pool) (quarrel_kv_cache_blocks_used) / clamp_min(sum by (model, pool) (quarrel_kv_cache_blocks_capacity), 1)` | emitted | Which KV pool is close to exhaustion and likely to evict? |
 | Flight payload bytes | `sum by (method, direction) (rate(quarrel_flight_bytes_total[5m]))` | emitted | How much Arrow payload traffic crosses each Flight method? |
 | Flight batches | `sum by (method, status) (rate(quarrel_flight_batches_total[5m]))` | emitted | What is the Flight batch rate and failure mix per method? |
 | Layer offload transfers | `sum by (direction) (rate(quarrel_layer_offload_transfers_total[5m]))` | emitted | How often are layers moved host-to-device or device-to-host? |
-| Active layers by device | `sum by (model) (quarrel_gpu_layers_active)`<br>`sum by (model) (quarrel_cpu_layers_active)` | emitted | Is the intended number of layers resident on GPU vs CPU? |
+| Active layers by device | `sum by (model) (quarrel_gpu_layers_active)`; `sum by (model) (quarrel_cpu_layers_active)` | emitted | Is the intended number of layers resident on GPU vs CPU? |
 | Layer offload latency (p95) | `histogram_quantile(0.95, sum by (le, direction) (rate(quarrel_layer_offload_duration_seconds_bucket[5m])))` | emitted | Are offload transfers adding tail latency? |
 | Model load duration (p95) | `histogram_quantile(0.95, sum by (le, model) (rate(quarrel_model_load_duration_seconds_bucket[5m])))` | emitted | How long do cold/warm model loads take at the tail? |
 | Resident memory trend | `max by (instance) (quarrel_process_resident_bytes)` | emitted | Is RSS trending upward over a longer window than the stat panel shows? |
@@ -98,6 +98,7 @@ section 7 alert rules:
 | `QuarrelFlightErrorRate` | Flight batches with error/failure status > 5% for 5m | active |
 | `QuarrelModelLoadFailures` | engine errors with a model/load/gguf code > 0 for 5m | active |
 | `QuarrelSustainedRssGrowth` | RSS derivative > 100 kB/s over 1h for 30m (slow leak) | active |
+| `QuarrelSpeculativeLowAcceptance` | speculative accepted token share < 25% over 10m | active |
 
 The Helm chart's optional `PrometheusRule` (`monitoring.prometheusRule.enabled`) ships a
 small baseline rule set; the full rules above come from `deploy/prometheus/alerts/`.

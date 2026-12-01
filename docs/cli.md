@@ -8,23 +8,25 @@ built with `cargo build --release` (or the `make build-release` target) and live
 The OpenAI-compatible HTTP + Arrow Flight control plane.
 
 ```sh
-quarrel-server [--listen 0.0.0.0:8080] [--models-dir ./models] [--log-json] [--api-key SECRET]
+quarrel-server [--listen 0.0.0.0:8080] [--flight-listen 0.0.0.0:50051] [--models-dir ./models] [--log-json] [--api-key SECRET] [--cuda] [--gpu-layers N] [--draft-model PATH]
 ```
 
 Environment variables (prefix `QUARREL_`): `QUARREL_LISTEN` (default `0.0.0.0:8080`),
-`QUARREL_MODELS_DIR` (default `./models`), `QUARREL_LOG_JSON` (default `false`),
-`QUARREL_API_KEY` (optional bearer token), and `QUARREL_PRINT_OPENAPI`. See
+`QUARREL_FLIGHT_LISTEN` (default `0.0.0.0:50051`), `QUARREL_MODELS_DIR` (default `./models`),
+`QUARREL_LOG_JSON` (default `false`), `QUARREL_API_KEY` (optional bearer token),
+`QUARREL_CUDA`, `QUARREL_GPU_LAYERS`, `QUARREL_DRAFT_MODEL`, `QUARREL_LONGBOW_ENDPOINT`,
+`QUARREL_LONGBOW_META_ENDPOINT`, and `QUARREL_PRINT_OPENAPI`. See
 `crates/quarrel-server/src/config.rs` and `crates/quarrel-core/src/config.rs` for the full surface.
 
 Endpoints: `/`, `/healthz`, `/readyz`, `/v1/models`, `/v1/chat/completions`, `/v1/completions`,
-`/v1/embeddings`, `/openapi.json`, `/docs`, `/metrics`, `/api/generate`, `/api/chat`.
+`/v1/embeddings`, `/v1/rerank`, `/openapi.json`, `/docs`, `/metrics`, `/api/generate`, `/api/chat`.
 
 ## `quarrel-generate`
 
 Generate text from a real GGUF model using the native runtime.
 
 ```sh
-quarrel-generate /path/to/model.gguf "prompt text" [--chat] [--ids] [--max-tokens N] [--temperature T] [--cuda] [--gpu-layers N]
+quarrel-generate /path/to/model.gguf "prompt text" [--chat] [--ids] [--max-tokens N] [--temperature T] [--cuda] [--gpu-layers N] [--draft-model PATH]
 ```
 
 Examples:
