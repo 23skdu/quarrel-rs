@@ -607,9 +607,19 @@ impl InferenceService {
                 .map_err(|error| ApiError::Engine(error.to_string()))?;
         }
         let top_n = request.top_n.unwrap_or(request.documents.len() as u32) as usize;
-        let hits = store
-            .search(&query_emb, top_n)
-            .map_err(|error| ApiError::Engine(error.to_string()))?;
+        let hits = if request.documents.len() >= 64 {
+            let n_lists = (request.documents.len() / 8).clamp(4, 64);
+            store
+                .build_ivf(n_lists)
+                .map_err(|error| ApiError::Engine(error.to_string()))?;
+            store
+                .search_ivf(&query_emb, top_n, (n_lists / 2).max(2))
+                .map_err(|error| ApiError::Engine(error.to_string()))?
+        } else {
+            store
+                .search(&query_emb, top_n)
+                .map_err(|error| ApiError::Engine(error.to_string()))?
+        };
         let results = hits
             .into_iter()
             .map(|hit| RerankResult {
@@ -3278,6 +3288,30 @@ mod tests {
             })
             .unwrap();
         assert_eq!(resp.choices.len(), 1);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rerank_uses_ivf_for_large_document_batches() {
+        let tmp = std::env::temp_dir().join(format!("quarrel-rerank-ivf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("tiny-rerank.gguf"), b"GGUF").unwrap();
+
+        let service = InferenceService::new(&tmp);
+        let mut docs: Vec<String> = (0..79).map(|i| format!("unrelated item {i}")).collect();
+        docs.insert(42, "exact rust tensor kernel match".to_owned());
+        let resp = service
+            .rerank(&RerankRequest {
+                model: "tiny-rerank".to_owned(),
+                query: "exact rust tensor kernel match".to_owned(),
+                documents: docs,
+                top_n: Some(5),
+            })
+            .unwrap();
+        assert_eq!(resp.results.len(), 5);
+        assert_eq!(resp.results[0].index, 42);
+        assert!(resp.results[0].relevance_score > 0.99);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
