@@ -552,9 +552,11 @@ impl Tokenizer {
                     self.tokens[self.eos as usize].clone(),
                 );
             }
-            let rendered = quarrel_core::chat_template::render(template, &context, &core_messages)
-                .unwrap_or_else(|_| quarrel_core::chat_template::fallback(&core_messages));
-            return self.encode(&rendered, true);
+            if let Ok(rendered) =
+                quarrel_core::chat_template::render(template, &context, &core_messages)
+            {
+                return self.encode(&rendered, true);
+            }
         }
         let mut text = String::new();
         match self.kind {
