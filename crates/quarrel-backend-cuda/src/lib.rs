@@ -302,6 +302,24 @@ impl CudaDeviceHandle {
         }
     }
 
+    /// Upload `u32` indices to device memory, charging the VRAM budget.
+    pub fn upload_u32(&self, data: &[u32]) -> Result<CudaSlice<u32>, CudaError> {
+        if data.is_empty() {
+            return Err(CudaError::InvalidInput(
+                "cannot upload an empty u32 slice".to_owned(),
+            ));
+        }
+        let bytes = std::mem::size_of_val(data) as u64;
+        self.reserve_vram(bytes)?;
+        match self.ctx.default_stream().clone_htod(data) {
+            Ok(slice) => Ok(slice),
+            Err(err) => {
+                self.release_vram_bytes(bytes);
+                Err(CudaError::from(err))
+            }
+        }
+    }
+
     /// Allocate zeroed `f32` device memory.
     pub fn alloc_f32(&self, n: usize) -> Result<CudaSlice<f32>, CudaError> {
         if n == 0 {
@@ -2293,6 +2311,92 @@ extern "C" __global__ void argmax_stage2(float* __restrict__ vals, unsigned int*
             ));
         }
         Ok(best_i[0])
+    }
+
+    /// Persistent grouped GEMM for Mixture-of-Experts (`P9-02`): executes `k = expert_ids.len()`
+    /// selected expert projections `out[g] = experts_w[expert_ids[g]] @ x` in a single kernel
+    /// launch (`grid_dim.y = k`), where each expert matrix has shape `[rows, cols]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn grouped_gemm_f32_dev_into(
+        &self,
+        experts_w: &CudaSlice<f32>,
+        expert_ids: &CudaSlice<u32>,
+        x: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        num_experts: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), CudaError> {
+        let k = expert_ids.len();
+        if k == 0 || num_experts == 0 || rows == 0 || cols == 0 {
+            return Err(CudaError::InvalidInput(
+                "grouped_gemm_f32 dimensions and expert count must be non-zero".to_owned(),
+            ));
+        }
+        let expected_w = num_experts
+            .checked_mul(rows)
+            .and_then(|v| v.checked_mul(cols))
+            .ok_or_else(|| {
+                CudaError::InvalidInput("grouped_gemm weight size overflow".to_owned())
+            })?;
+        if experts_w.len() != expected_w || x.len() != cols || out.len() != k * rows {
+            return Err(CudaError::InvalidInput(format!(
+                "grouped_gemm_f32 shape mismatch: w={} (expected {expected_w}), x={} (expected {cols}), out={} (expected {})",
+                experts_w.len(),
+                x.len(),
+                out.len(),
+                k * rows
+            )));
+        }
+        let f = self.load_fn_cached("grouped_gemm_f32", "grouped_gemm_f32", || {
+            r#"
+extern "C" __global__ void grouped_gemm_f32(
+    const float* __restrict__ experts_w,
+    const unsigned int* __restrict__ expert_ids,
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int num_experts,
+    int rows,
+    int cols
+) {
+    int g = blockIdx.y;
+    unsigned int eid = expert_ids[g];
+    if (eid >= (unsigned int)num_experts) return;
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int i = blockIdx.x * 4 + warp_id;
+    if (i >= rows) return;
+    long long expert_stride = (long long)rows * (long long)cols;
+    long long base = (long long)eid * expert_stride + (long long)i * (long long)cols;
+    float acc = 0.0f;
+    for (int j = lane; j < cols; j += 32) {
+        acc += experts_w[base + j] * x[j];
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    if (lane == 0) {
+        out[(long long)g * (long long)rows + i] = acc;
+    }
+}
+"#
+            .to_owned()
+        })?;
+        let mut cfg = warp4_launch_cfg(rows);
+        cfg.grid_dim.1 = k as u32;
+        let mut launch = self.stream.launch_builder(&f);
+        launch.arg(experts_w);
+        launch.arg(expert_ids);
+        launch.arg(x);
+        launch.arg(out);
+        let ne = num_experts as i32;
+        let r = rows as i32;
+        let c = cols as i32;
+        launch.arg(&ne);
+        launch.arg(&r);
+        launch.arg(&c);
+        unsafe { launch.launch(cfg) }.map_err(CudaError::from)?;
+        Ok(())
     }
 
     /// Batched F32 matmul for prefill (`1 <= batch <= MAX_PREFILL_BATCH`):
@@ -5967,6 +6071,42 @@ mod tests {
         for i in 0..n {
             assert!((cpu_res[i] - gpu_res[i]).abs() < 1e-4, "res mismatch i={i}");
             assert!((cpu_deq[i] - gpu_deq[i]).abs() < 1e-4, "deq mismatch i={i}");
+        }
+    }
+
+    #[test]
+    fn grouped_gemm_moe_matches_cpu() {
+        let Ok(handle) = CudaDeviceHandle::new() else {
+            eprintln!("skipping CUDA grouped GEMM test: no CUDA device");
+            return;
+        };
+        let num_experts = 4usize;
+        let rows = 6usize;
+        let cols = 16usize;
+        let experts_w: Vec<f32> = (0..num_experts * rows * cols)
+            .map(|i| ((i % 13) as f32 - 6.0) * 0.1)
+            .collect();
+        let x: Vec<f32> = (0..cols).map(|i| (i as f32 + 1.0) * 0.25).collect();
+        let selected = [2u32, 0u32];
+
+        let d_w = handle.upload_f32(&experts_w).unwrap();
+        let d_ids = handle.upload_u32(&selected).unwrap();
+        let d_x = handle.upload_f32(&x).unwrap();
+        let mut d_out = handle.alloc_f32(selected.len() * rows).unwrap();
+
+        handle
+            .grouped_gemm_f32_dev_into(&d_w, &d_ids, &d_x, &mut d_out, num_experts, rows, cols)
+            .unwrap();
+        let gpu = handle.download_f32(&d_out).unwrap();
+        for (g, &eid) in selected.iter().enumerate() {
+            for r in 0..rows {
+                let base = (eid as usize) * rows * cols + r * cols;
+                let cpu: f32 = (0..cols).map(|c| experts_w[base + c] * x[c]).sum();
+                assert!(
+                    (gpu[g * rows + r] - cpu).abs() < 1e-4,
+                    "grouped gemm mismatch g={g} r={r}"
+                );
+            }
         }
     }
 }

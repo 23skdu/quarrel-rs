@@ -15,6 +15,7 @@ pub mod gpu_forward;
 pub mod lora;
 pub mod mmproj;
 pub mod model;
+pub mod moe;
 pub mod tokenizer;
 
 pub use error::RuntimeError;
@@ -30,4 +31,5 @@ pub use gpu_forward::GpuForwardPass;
 pub use lora::LoraAdapter;
 pub use mmproj::{MmprojConfig, MmprojProjector};
 pub use model::{Architecture, Model, ModelConfig, RopeType};
+pub use moe::{ExpertWeights, MoeRouter, grouped_moe_ffn};
 pub use tokenizer::{ChatMessage, Tokenizer, TokenizerKind};
