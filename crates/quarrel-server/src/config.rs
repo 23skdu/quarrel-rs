@@ -53,6 +53,10 @@ pub struct Config {
     #[arg(long, env = "QUARREL_GPU_LAYERS")]
     pub gpu_layers: Option<usize>,
 
+    /// Optional draft GGUF model path for speculative decoding (`--draft-model`).
+    #[arg(long, env = "QUARREL_DRAFT_MODEL")]
+    pub draft_model: Option<PathBuf>,
+
     /// Print the generated OpenAPI document to stdout and exit.
     #[arg(long, env = "QUARREL_PRINT_OPENAPI", default_value_t = false)]
     pub print_openapi: bool,
@@ -75,6 +79,7 @@ mod tests {
         assert!(config.longbow_meta_endpoint.is_none());
         assert_eq!(config.cuda, cfg!(feature = "cuda"));
         assert!(config.gpu_layers.is_none());
+        assert!(config.draft_model.is_none());
         assert!(!config.print_openapi);
     }
 
@@ -97,6 +102,8 @@ mod tests {
             "--cuda",
             "--gpu-layers",
             "18",
+            "--draft-model",
+            "/models/draft.gguf",
         ]);
         assert_eq!(config.listen.to_string(), "127.0.0.1:9090");
         assert_eq!(config.flight_listen.to_string(), "127.0.0.1:50052");
@@ -112,5 +119,9 @@ mod tests {
         );
         assert!(config.cuda);
         assert_eq!(config.gpu_layers, Some(18));
+        assert_eq!(
+            config.draft_model,
+            Some(std::path::PathBuf::from("/models/draft.gguf"))
+        );
     }
 }

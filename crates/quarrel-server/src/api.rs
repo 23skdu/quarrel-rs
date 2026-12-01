@@ -58,9 +58,12 @@ impl AppState {
             gpu_layers: config.gpu_layers,
         };
         let longbow = crate::flight::longbow_config_from_server(&config);
-        let service = Arc::new(
-            InferenceService::new(config.models_dir.clone()).with_native_config(native_config),
-        );
+        let mut service =
+            InferenceService::new(config.models_dir.clone()).with_native_config(native_config);
+        if let Some(draft_model) = &config.draft_model {
+            service = service.with_draft_model(draft_model.clone());
+        }
+        let service = Arc::new(service);
         let limiter = Arc::new(RateLimiter::default());
         Self {
             config: Arc::new(config),

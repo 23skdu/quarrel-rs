@@ -250,6 +250,7 @@ fn cycle(runtime: &Runtime, metrics: &Metrics) {
         longbow_meta_endpoint: None,
         cuda: false,
         gpu_layers: None,
+        draft_model: None,
         print_openapi: false,
     };
 
