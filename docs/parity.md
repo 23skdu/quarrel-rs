@@ -34,7 +34,10 @@ The Go oracle fixtures live under `tests/oracle/` and are verified by
 - ROCm / Vulkan: `crates/quarrel-backend-rocm` (`quarrel_rocm.hip` kernels + KFD discovery) and
   `crates/quarrel-backend-vulkan` (GLSL 450 compute shaders compiled to SPIR-V via `glslc` +
   `vulkaninfo` discovery) pass unit and shader-compilation parity checks.
-- Metal: not yet implemented (`P6-03`).
+- Metal: `crates/quarrel-backend-metal` ships MSL compute kernels (`shaders/quarrel_metal.metal`:
+  `quarrel_matvec_f32`, `quarrel_matvec_q8_0`, `quarrel_rmsnorm_f32`, `quarrel_rope_f32`,
+  `quarrel_silu_f32`, `quarrel_lora_merge_f32`), `MetalTensorPool`, and `MetalLoraManager` with
+  passing host-verified unit tests; `xcrun -sdk macosx metal` execution requires macOS hardware.
 
 ## 4. Generation parity
 
@@ -58,7 +61,7 @@ The Go oracle fixtures live under `tests/oracle/` and are verified by
 
 ## 6. Open gaps
 
-- Metal backend absent (`P6-03`, `P3-09`).
+- Apple Metal hardware execution (`xcrun metal` / Apple Silicon GPU) requires a macOS host.
 - `make rss-gate` (`CountingAllocator` + `process_rss_bytes()` `< 20 MiB` steady-state overhead gate)
   passes on synthetic `Q8_0` GGUF and local real models (`smollm2-360m-q4_k_m.gguf`: `5.0 MiB`
   steady-state heap, `gemma-3-270m-it-q4_k_m.gguf`: `1.1 MiB` steady-state heap); running against

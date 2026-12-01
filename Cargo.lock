@@ -2090,6 +2090,10 @@ dependencies = [
 [[package]]
 name = "quarrel-backend-metal"
 version = "0.1.0"
+dependencies = [
+ "half",
+ "thiserror",
+]
 
 [[package]]
 name = "quarrel-backend-rocm"

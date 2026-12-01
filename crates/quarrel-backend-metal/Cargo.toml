@@ -1,6 +1,6 @@
 [package]
 name = "quarrel-backend-metal"
-description = "Metal backend for macOS (MSL kernels + tensor pool); stub on other platforms"
+description = "Apple Metal backend (MSL kernels, tensor pool, and Metal-resident LoRA) for quarrel-rs (P6-03, P3-09)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,3 +9,5 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+half.workspace = true
+thiserror.workspace = true

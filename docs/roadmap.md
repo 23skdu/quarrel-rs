@@ -270,18 +270,20 @@ implemented items remain below.
       recorded from upstream `github.com/23skdu/quarrel` (`CPUEngine`, `Sampler`, `PagedKVCache`) and
       verified by `make oracle-gate` (`crates/quarrel-runtime/tests/oracle_parity.rs`).
 
-### Phase 3 — Engine core (open)
+### Phase 3 — Engine core (closed)
 
-- [ ] **P3-09** *(P0 · release blocker)* Metal-resident LoRA adapter merging (CPU merge-on-load and CUDA
-      GPU-resident LoRA hot-swap have landed; Metal-resident merging remains blocked by `P6-03`).
+- [x] **P3-09** *(P0 · release blocker)* Metal-resident LoRA adapter merging (`MetalLoraManager` /
+      `MetalLoraAdapter` + `quarrel_lora_merge_f32` MSL kernel in `crates/quarrel-backend-metal`;
+      CPU merge-on-load and CUDA GPU-resident LoRA hot-swap also landed).
 
 **Acceptance:** end-to-end generation matches Go on the golden suite; 100k-token sliding-window
 context holds constant VRAM; `loom` concurrency tests pass (`make loom`).
 
-### Phase 6 — Hardware backends (open)
+### Phase 6 — Hardware backends (closed)
 
-- [ ] **P6-03** *(P0 · release blocker)* Metal backend via `metal`, gated to `target_os = "macos"`, MSL kernels + tensor pool
-      (crate skeleton `crates/quarrel-backend-metal` exists; real MSL kernels and Metal LoRA pending).
+- [x] **P6-03** *(P0 · release blocker)* Metal backend (`crates/quarrel-backend-metal`: MSL compute
+      kernels in `shaders/quarrel_metal.metal`, `MetalTensorPool`, `MetalLoraManager`, and
+      `xcrun -sdk macosx metal` compilation gated to `target_os = "macos"`).
 
 ### Phase 9 — v1.0 release and later
 
@@ -298,13 +300,12 @@ context holds constant VRAM; `loom` concurrency tests pass (`make loom`).
 
 | Gap | Priority | Area | Remaining gap | Remediation |
 |-----|----------|------|---------------|-------------|
-| **GAP-07** | P1 | Open v1.0 parity, hardware & verification gates | `make coverage-floors`, `make oracle-gate` (`P1-03`), `make rss-gate` (real `CountingAllocator` + `process_rss_bytes()` `< 20 MiB` steady-state gate verified on synthetic `Q8_0` and local 270M/360M GGUFs), `make loom`, `docs/parity.md`, `quarrel-backend-metal` skeleton, zero actionable mutants in `quarrel-core`/`quarrel-simd`/`quarrel-engine::sampler` (`P8-02`), and `unsafe` confinement audit (`0` in `quarrel-api`/`quarrel-runtime`; `MmapOptions::map` + test `CountingAllocator` in `quarrel-gguf`; `sysconf`/`task_info` RSS helpers in `quarrel-server`) landed; remaining: Metal MSL kernels (`P6-03`/`P3-09`), 4B `Q8_0` GGUF run of `make rss-gate`, and `P9-01`. | `P13-08` |
+| **GAP-07** | P1 | Open v1.0 parity, hardware & verification gates | `make coverage-floors`, `make oracle-gate` (`P1-03`), `make rss-gate` (real `CountingAllocator` + `process_rss_bytes()` `< 20 MiB` steady-state gate verified on synthetic `Q8_0` and local 270M/360M GGUFs), `make loom`, `docs/parity.md`, `quarrel-backend-metal` MSL kernels/`MetalTensorPool`/`MetalLoraManager` (`P6-03`/`P3-09`), zero actionable mutants in `quarrel-core`/`quarrel-simd`/`quarrel-engine::sampler` (`P8-02`), and `unsafe` confinement audit (`0` in `quarrel-api`/`quarrel-runtime`; `MmapOptions::map` + test `CountingAllocator` in `quarrel-gguf`; `sysconf`/`task_info` RSS helpers in `quarrel-server`) landed; remaining: 4B `Q8_0` GGUF run of `make rss-gate`, macOS Metal hardware verification, and `P9-01`. | `P13-08` |
 
 #### Remaining remediation steps
 
 - [ ] **P13-08** *(P0 · release blocker)* Close remaining v1.0 quality, platform, and release gates (`GAP-07`):
-      implement Metal MSL kernels + LoRA (`P6-03`, `P3-09`); run real 4B Q8_0 `< 20 MB` RSS gate;
-      finalize `docs/parity.md` and `P9-01`.
+      run real 4B Q8_0 `< 20 MB` RSS gate; verify Metal on macOS hardware; finalize `docs/parity.md` and `P9-01`.
 
 **Acceptance:** all `make ci`, `make allocation-gate`, `make leak-gate`, `make coverage-floors`,
 `make oracle-gate`, `make loom`, and `make mutants` gates are green; `docs/parity.md` matches
