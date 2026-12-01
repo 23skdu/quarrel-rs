@@ -511,6 +511,53 @@ impl Model {
         self.write_lora(|registry| registry.install(name, set))
     }
 
+    /// Fuse multiple weighted LoRA adapters per target tensor in one pass and install them under
+    /// `name` (`P9-02`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates missing-tensor, shape-mismatch, dequantization, and LoRA fusion errors.
+    pub fn install_fused_lora(
+        &self,
+        name: impl Into<String>,
+        adapters: &[(&LoraAdapter, f32)],
+    ) -> Result<(), RuntimeError> {
+        use std::collections::BTreeMap;
+        let name = name.into();
+        let mut by_target: BTreeMap<&str, Vec<(&LoraAdapter, f32)>> = BTreeMap::new();
+        for &(adapter, weight) in adapters {
+            by_target
+                .entry(adapter.target())
+                .or_default()
+                .push((adapter, weight));
+        }
+        let mut set = LoraSet::default();
+        for (target, group) in by_target {
+            let first = group[0].0;
+            let expected_len = first
+                .in_features()
+                .checked_mul(first.out_features())
+                .ok_or_else(|| RuntimeError::Lora {
+                    target: target.to_owned(),
+                    reason: "adapter geometry overflows usize".to_owned(),
+                })?;
+            let tensor = self.tensor(target)?;
+            let expected = vec![first.in_features() as u64, first.out_features() as u64];
+            if tensor.shape() != expected {
+                return Err(RuntimeError::TensorShape {
+                    name: target.to_owned(),
+                    shape: tensor.shape().to_vec(),
+                    expected,
+                });
+            }
+            let mut base = vec![0.0f32; expected_len];
+            dequantize(tensor.as_bytes(), tensor.dtype(), &mut base)?;
+            let merged = LoraAdapter::merge_weighted(&base, &group)?;
+            set.insert(target.to_owned(), merged);
+        }
+        self.write_lora(|registry| registry.install(name, set))
+    }
+
     /// Activate a previously installed LoRA set.
     ///
     /// # Errors

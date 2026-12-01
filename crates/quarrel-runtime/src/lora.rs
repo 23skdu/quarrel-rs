@@ -124,33 +124,64 @@ impl LoraAdapter {
     /// `out_features * in_features` entries or the merge produces a non-finite
     /// value.
     pub fn merge(&self, base: &[f32]) -> Result<Vec<f32>, RuntimeError> {
-        let in_features = self.in_features();
-        let out_features = self.out_features();
+        Self::merge_weighted(base, &[(self, 1.0)])
+    }
+
+    /// Merge multiple LoRA adapters with per-adapter `weight` multipliers into `base` in one pass.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Lora`] when `adapters` is empty, any adapter geometry mismatches
+    /// `base`, any weight is non-finite, or the fused weights become non-finite.
+    pub fn merge_weighted(
+        base: &[f32],
+        adapters: &[(&Self, f32)],
+    ) -> Result<Vec<f32>, RuntimeError> {
+        let Some(&(first, _)) = adapters.first() else {
+            return Err(RuntimeError::Lora {
+                target: String::new(),
+                reason: "at least one LoRA adapter is required for fusion".to_owned(),
+            });
+        };
+        let in_features = first.in_features();
+        let out_features = first.out_features();
         let expected = out_features
             .checked_mul(in_features)
-            .ok_or_else(|| self.invalid("adapter geometry overflows usize".to_owned()))?;
+            .ok_or_else(|| first.invalid("adapter geometry overflows usize".to_owned()))?;
         if base.len() != expected {
-            return Err(self.invalid(format!(
+            return Err(first.invalid(format!(
                 "base weight has {} entries, expected {expected}",
                 base.len()
             )));
         }
 
         let mut fused = base.to_vec();
-        let scale = self.scale();
-        for (out_index, row) in fused.chunks_exact_mut(in_features).enumerate() {
-            for (in_index, dst) in row.iter_mut().enumerate() {
-                let mut delta = 0.0f32;
-                for rank_index in 0..self.rank {
-                    let b = self.b[out_index * self.rank + rank_index];
-                    let a = self.a[rank_index * in_features + in_index];
-                    delta = b.mul_add(a, delta);
+        for &(adapter, weight) in adapters {
+            if !weight.is_finite() {
+                return Err(adapter.invalid("fusion weight must be finite".to_owned()));
+            }
+            if adapter.in_features() != in_features || adapter.out_features() != out_features {
+                return Err(adapter.invalid(format!(
+                    "adapter geometry ({}x{}) mismatches ({out_features}x{in_features})",
+                    adapter.out_features(),
+                    adapter.in_features()
+                )));
+            }
+            let scale = adapter.scale() * weight;
+            for (out_index, row) in fused.chunks_exact_mut(in_features).enumerate() {
+                for (in_index, dst) in row.iter_mut().enumerate() {
+                    let mut delta = 0.0f32;
+                    for rank_index in 0..adapter.rank {
+                        let b = adapter.b[out_index * adapter.rank + rank_index];
+                        let a = adapter.a[rank_index * in_features + in_index];
+                        delta = b.mul_add(a, delta);
+                    }
+                    *dst = delta.mul_add(scale, *dst);
                 }
-                *dst = delta.mul_add(scale, *dst);
             }
         }
         if fused.iter().any(|value| !value.is_finite()) {
-            return Err(self.invalid("merged weights are not finite".to_owned()));
+            return Err(first.invalid("merged weights are not finite".to_owned()));
         }
         Ok(fused)
     }
@@ -335,5 +366,40 @@ mod tests {
 
         registry.deactivate();
         assert!(registry.merged_weight("blk.0.attn_q.weight").is_none());
+    }
+
+    #[test]
+    fn multi_lora_weighted_fusion_matches_linear_superposition() {
+        let base = vec![1.0, 2.0, 3.0, 4.0];
+        let a1 = LoraAdapter::new(
+            "blk.0.attn_q.weight",
+            1,
+            2.0,
+            vec![1.0, -1.0],
+            vec![2.0, 0.5],
+        )
+        .unwrap();
+        let a2 = LoraAdapter::new(
+            "blk.0.attn_q.weight",
+            1,
+            1.0,
+            vec![0.5, 1.0],
+            vec![1.0, -2.0],
+        )
+        .unwrap();
+        let fused = LoraAdapter::merge_weighted(&base, &[(&a1, 0.5), (&a2, 0.25)]).unwrap();
+        // a1 scale = 2.0 * 0.5 = 1.0; delta1 = [[2, -2], [0.5, -0.5]]
+        // a2 scale = 1.0 * 0.25 = 0.25; delta2 = [[0.125, 0.25], [-0.25, -0.5]]
+        let expected = [
+            1.0 + 2.0 + 0.125,
+            2.0 - 2.0 + 0.25,
+            3.0 + 0.5 - 0.25,
+            4.0 - 0.5 - 0.5,
+        ];
+        for (got, exp) in fused.iter().zip(expected) {
+            assert!((got - exp).abs() < 1e-6, "got={got} exp={exp}");
+        }
+        assert!(LoraAdapter::merge_weighted(&base, &[]).is_err());
+        assert!(LoraAdapter::merge_weighted(&base, &[(&a1, f32::NAN)]).is_err());
     }
 }
