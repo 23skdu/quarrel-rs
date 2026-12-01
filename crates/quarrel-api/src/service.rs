@@ -601,10 +601,10 @@ impl InferenceService {
         let hits = if request.documents.len() >= 64 {
             let n_lists = (request.documents.len() / 8).clamp(4, 64);
             store
-                .build_ivf(n_lists)
+                .build_ivf_f16(n_lists)
                 .map_err(|error| ApiError::Engine(error.to_string()))?;
             store
-                .search_ivf(&query_emb, top_n, (n_lists / 2).max(2))
+                .search_ivf_adaptive(&query_emb, top_n, 2, n_lists)
                 .map_err(|error| ApiError::Engine(error.to_string()))?
         } else {
             store

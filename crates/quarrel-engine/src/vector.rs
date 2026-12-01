@@ -32,6 +32,7 @@ pub struct SearchHit {
 struct IvfIndex {
     centroids: Vec<Vec<f32>>,
     lists: Vec<Vec<usize>>,
+    f16_vectors: Option<Vec<Vec<u16>>>,
 }
 
 /// In-memory vector store supporting exact flat scan and coarse IVF search.
@@ -143,6 +144,7 @@ impl VectorStore {
             self.ivf = Some(IvfIndex {
                 centroids: Vec::new(),
                 lists: Vec::new(),
+                f16_vectors: None,
             });
             return Ok(());
         }
@@ -181,8 +183,94 @@ impl VectorStore {
         for (idx, &cluster) in assignments.iter().enumerate() {
             lists[cluster].push(idx);
         }
-        self.ivf = Some(IvfIndex { centroids, lists });
+        self.ivf = Some(IvfIndex {
+            centroids,
+            lists,
+            f16_vectors: None,
+        });
         Ok(())
+    }
+
+    /// Builds a coarse IVF index whose inverted-list vectors are stored in IEEE-754 FP16 (`u16`)
+    /// for 2x lower memory footprint during probing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidParams`] if `n_lists == 0`.
+    pub fn build_ivf_f16(&mut self, n_lists: usize) -> Result<(), EngineError> {
+        self.build_ivf(n_lists)?;
+        let f16_vecs: Vec<Vec<u16>> = self
+            .vectors
+            .iter()
+            .map(|v| v.iter().map(|&x| f32_to_f16(x)).collect())
+            .collect();
+        if let Some(ivf) = &mut self.ivf {
+            ivf.f16_vectors = Some(f16_vecs);
+        }
+        Ok(())
+    }
+
+    /// Searches IVF lists with adaptive `nprobe` between `min_probe` and `max_probe`, expanding
+    /// the probe budget until at least `k * 4` candidates (bounded by store size) are scored.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidParams`] if `min_probe == 0`, `max_probe < min_probe`,
+    /// `query.len() != self.dim()`, or `query` contains non-finite values.
+    pub fn search_ivf_adaptive(
+        &self,
+        query: &[f32],
+        k: usize,
+        min_probe: usize,
+        max_probe: usize,
+    ) -> Result<Vec<SearchHit>, EngineError> {
+        if min_probe == 0 || max_probe < min_probe {
+            return Err(EngineError::InvalidParams {
+                reason: "adaptive nprobe requires 0 < min_probe <= max_probe",
+            });
+        }
+        self.validate_vector(query)?;
+        if k == 0 || self.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(ivf) = &self.ivf else {
+            return self.search(query, k);
+        };
+        if ivf.centroids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut centroid_scores: Vec<(usize, f32)> = ivf
+            .centroids
+            .iter()
+            .enumerate()
+            .map(|(cid, c)| (cid, -squared_l2(query, c)))
+            .collect();
+        centroid_scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
+
+        let target_candidates = (k.saturating_mul(4)).min(self.len());
+        let mut hits = Vec::new();
+        let mut probed = 0usize;
+        for (cid, _) in centroid_scores.into_iter().take(max_probe) {
+            probed += 1;
+            for &row in &ivf.lists[cid] {
+                let score = if let Some(f16_vecs) = &ivf.f16_vectors {
+                    let decoded: Vec<f32> = f16_vecs[row].iter().map(|&b| f16_to_f32(b)).collect();
+                    self.score_pair(query, &decoded)
+                } else {
+                    self.score_pair(query, &self.vectors[row])
+                };
+                hits.push(SearchHit {
+                    id: self.ids[row],
+                    score,
+                });
+            }
+            if probed >= min_probe && hits.len() >= target_candidates {
+                break;
+            }
+        }
+        sort_and_truncate(&mut hits, k);
+        Ok(hits)
     }
 
     /// Searches at most `n_probe` nearest IVF lists and returns the top `k` hits.
@@ -226,9 +314,15 @@ impl VectorStore {
         let mut hits = Vec::new();
         for (cid, _) in centroid_scores.into_iter().take(n_probe) {
             for &row in &ivf.lists[cid] {
+                let score = if let Some(f16_vecs) = &ivf.f16_vectors {
+                    let decoded: Vec<f32> = f16_vecs[row].iter().map(|&b| f16_to_f32(b)).collect();
+                    self.score_pair(query, &decoded)
+                } else {
+                    self.score_pair(query, &self.vectors[row])
+                };
                 hits.push(SearchHit {
                     id: self.ids[row],
-                    score: self.score_pair(query, &self.vectors[row]),
+                    score,
                 });
             }
         }
@@ -301,6 +395,52 @@ fn sort_and_truncate(hits: &mut Vec<SearchHit>, k: usize) {
     hits.truncate(k);
 }
 
+fn f32_to_f16(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x7f_ffff;
+    if exp == 0xff {
+        return sign | 0x7c00 | if mant != 0 { 0x0200 } else { 0 };
+    }
+    let exp16 = exp - 127 + 15;
+    if exp16 >= 31 {
+        return sign | 0x7c00;
+    }
+    if exp16 <= 0 {
+        if exp16 < -10 {
+            return sign;
+        }
+        let m = (mant | 0x80_0000) >> (14 - exp16);
+        return sign | (m as u16);
+    }
+    sign | ((exp16 as u16) << 10) | ((mant >> 13) as u16)
+}
+
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let mant = u32::from(bits & 0x03ff);
+    let out = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e = 127 - 14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | (e << 23) | ((m & 0x03ff) << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7f80_0000 | (mant << 13)
+    } else {
+        sign | ((exp + 127 - 15) << 23) | (mant << 13)
+    };
+    f32::from_bits(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,5 +504,25 @@ mod tests {
         let approx = store.search_ivf(&query, 1, 2).unwrap();
         assert_eq!(exact[0].id, 1);
         assert_eq!(approx[0].id, exact[0].id);
+    }
+
+    #[test]
+    fn ivf_f16_and_adaptive_nprobe_match_exact_top_hits() {
+        let mut store = VectorStore::new(4, DistanceMetric::Cosine).unwrap();
+        for i in 0..48u64 {
+            let a = (i as f32) * 0.13;
+            store
+                .insert(i, vec![a.cos(), a.sin(), (i % 5) as f32 * 0.2, 0.5])
+                .unwrap();
+        }
+        store.build_ivf_f16(6).unwrap();
+        let query = [0.26f32.cos(), 0.26f32.sin(), 2.0 * 0.2, 0.5];
+        let exact = store.search(&query, 3).unwrap();
+        let adaptive = store.search_ivf_adaptive(&query, 3, 1, 6).unwrap();
+        assert_eq!(adaptive.len(), 3);
+        assert_eq!(adaptive[0].id, exact[0].id);
+        assert!((adaptive[0].score - exact[0].score).abs() < 1e-2);
+        assert!(store.search_ivf_adaptive(&query, 3, 0, 2).is_err());
+        assert!(store.search_ivf_adaptive(&query, 3, 3, 2).is_err());
     }
 }
