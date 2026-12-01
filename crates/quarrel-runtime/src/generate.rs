@@ -494,6 +494,59 @@ where
     .map_err(|e| RuntimeError::Generation(e.to_string()))
 }
 
+/// Generate tokens using speculative decoding over a target and draft [`Model`].
+///
+/// Wraps [`crate::SessionBackend`] with [`quarrel_engine::speculative::speculative_generate`].
+///
+/// # Errors
+///
+/// Propagates option validation, prompt-length, and speculative decoding errors.
+pub fn generate_speculative(
+    target: &crate::Model,
+    draft: &crate::Model,
+    prompt: &[u32],
+    options: &GenerationOptions,
+    draft_len: usize,
+) -> Result<Vec<u32>, RuntimeError> {
+    options.validate()?;
+    if prompt.is_empty() || prompt.len() > target.config().context_length {
+        return Err(RuntimeError::Generation("invalid prompt".to_owned()));
+    }
+    let target_backend = crate::SessionBackend::new(crate::InferenceSession::new(target));
+    let draft_backend = crate::SessionBackend::new(crate::InferenceSession::new(draft));
+    let config = quarrel_engine::speculative::SpeculativeConfig {
+        temperature: f64::from(options.temperature),
+        draft_len,
+        seed: options.seed,
+        max_tokens: options.max_new_tokens,
+    };
+    let prompt_i32: Vec<i32> = prompt
+        .iter()
+        .map(|&id| {
+            i32::try_from(id).map_err(|_| RuntimeError::Generation("token id overflow".to_owned()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let generated = quarrel_engine::speculative::speculative_generate(
+        &target_backend,
+        &draft_backend,
+        &prompt_i32,
+        &config,
+    )
+    .map_err(|e| RuntimeError::Generation(e.to_string()))?;
+    let eos = target.config().eos_token;
+    let eot = target.config().eot_token;
+    let mut out = Vec::with_capacity(generated.len());
+    for id in generated {
+        let tok = u32::try_from(id)
+            .map_err(|_| RuntimeError::Generation("negative token id".to_owned()))?;
+        if options.stop_on_eos && (tok == eos || eot == Some(tok)) {
+            break;
+        }
+        out.push(tok);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -642,5 +695,178 @@ mod tests {
         .unwrap();
         assert_eq!(streamed, vec![1]);
         assert_eq!(cancelled, vec![1]);
+    }
+
+    #[test]
+    fn generate_speculative_matches_greedy_reference() {
+        use quarrel_gguf::{DType, GgufVersion, GgufWriter, MetadataValue};
+        let path =
+            std::env::temp_dir().join(format!("quarrel-spec-test-{}.gguf", std::process::id()));
+        let vocab = 8usize;
+        let hidden = 8usize;
+        let intermediate = 16usize;
+        let heads = 2usize;
+        let kv_heads = 2usize;
+        let head_dim = 4usize;
+
+        let mut writer = GgufWriter::new(GgufVersion::V3);
+        writer
+            .set_metadata(
+                "general.architecture",
+                MetadataValue::String("llama".to_owned()),
+            )
+            .unwrap();
+        writer
+            .set_metadata("llama.block_count", MetadataValue::Uint32(1))
+            .unwrap();
+        writer
+            .set_metadata(
+                "llama.embedding_length",
+                MetadataValue::Uint32(hidden as u32),
+            )
+            .unwrap();
+        writer
+            .set_metadata(
+                "llama.feed_forward_length",
+                MetadataValue::Uint32(intermediate as u32),
+            )
+            .unwrap();
+        writer
+            .set_metadata(
+                "llama.attention.head_count",
+                MetadataValue::Uint32(heads as u32),
+            )
+            .unwrap();
+        writer
+            .set_metadata(
+                "llama.attention.head_count_kv",
+                MetadataValue::Uint32(kv_heads as u32),
+            )
+            .unwrap();
+        writer
+            .set_metadata("llama.context_length", MetadataValue::Uint32(16))
+            .unwrap();
+        writer
+            .set_metadata("llama.vocab_size", MetadataValue::Uint32(vocab as u32))
+            .unwrap();
+        writer
+            .set_metadata("llama.rope.freq_base", MetadataValue::Float32(10_000.0))
+            .unwrap();
+        writer
+            .set_metadata(
+                "llama.attention.layer_norm_rms_epsilon",
+                MetadataValue::Float32(1e-5),
+            )
+            .unwrap();
+        writer
+            .set_metadata(
+                "tokenizer.ggml.model",
+                MetadataValue::String("llama".to_owned()),
+            )
+            .unwrap();
+        let tokens: Vec<MetadataValue> = (0..vocab)
+            .map(|i| MetadataValue::String(format!("t{i}")))
+            .collect();
+        writer
+            .set_metadata("tokenizer.ggml.tokens", MetadataValue::Array(tokens))
+            .unwrap();
+
+        let f32_bytes =
+            |vals: &[f32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let ones_h = f32_bytes(&vec![1.0f32; hidden]);
+        let zeros_hh = f32_bytes(&vec![0.05f32; hidden * hidden]);
+        let zeros_hi = f32_bytes(&vec![0.05f32; hidden * intermediate]);
+        writer
+            .add_tensor(
+                "token_embd.weight",
+                vec![hidden as u64, vocab as u64],
+                DType::F32,
+                f32_bytes(
+                    &(0..vocab * hidden)
+                        .map(|i| ((i % 7) as f32 - 3.0) * 0.1)
+                        .collect::<Vec<_>>(),
+                ),
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "output_norm.weight",
+                vec![hidden as u64],
+                DType::F32,
+                ones_h.clone(),
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.0.attn_norm.weight",
+                vec![hidden as u64],
+                DType::F32,
+                ones_h.clone(),
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.0.ffn_norm.weight",
+                vec![hidden as u64],
+                DType::F32,
+                ones_h,
+            )
+            .unwrap();
+        for name in [
+            "blk.0.attn_q.weight",
+            "blk.0.attn_k.weight",
+            "blk.0.attn_v.weight",
+            "blk.0.attn_output.weight",
+        ] {
+            writer
+                .add_tensor(
+                    name,
+                    vec![hidden as u64, hidden as u64],
+                    DType::F32,
+                    zeros_hh.clone(),
+                )
+                .unwrap();
+        }
+        writer
+            .add_tensor(
+                "blk.0.ffn_gate.weight",
+                vec![hidden as u64, intermediate as u64],
+                DType::F32,
+                zeros_hi.clone(),
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.0.ffn_up.weight",
+                vec![hidden as u64, intermediate as u64],
+                DType::F32,
+                zeros_hi,
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.0.ffn_down.weight",
+                vec![intermediate as u64, hidden as u64],
+                DType::F32,
+                f32_bytes(&vec![0.05f32; intermediate * hidden]),
+            )
+            .unwrap();
+        let _ = head_dim;
+        let mut f = std::fs::File::create(&path).unwrap();
+        writer.write_to(&mut f).unwrap();
+
+        let model = crate::Model::open(&path).unwrap();
+        let opts = GenerationOptions {
+            max_new_tokens: 4,
+            temperature: 0.0,
+            stop_on_eos: false,
+            ..GenerationOptions::default()
+        };
+        let mut sess = crate::InferenceSession::new(&model);
+        let greedy = generate(&mut sess, &[1, 2], &opts).unwrap();
+        let spec = generate_speculative(&model, &model, &[1, 2], &opts, 2).unwrap();
+        assert_eq!(spec, greedy);
+
+        let _ = std::fs::remove_file(&path);
     }
 }
