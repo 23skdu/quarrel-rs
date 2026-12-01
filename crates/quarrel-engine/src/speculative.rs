@@ -432,6 +432,111 @@ pub fn speculative_generate(
     Ok(generated)
 }
 
+/// Largest number of candidate draft branches evaluated per tree-speculative step.
+pub const MAX_TREE_BRANCHES: usize = 8;
+
+/// Configuration for tree-style speculative decoding (`P9-02`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpeculativeTreeConfig {
+    /// Base speculative sampling/drafting configuration.
+    pub base: SpeculativeConfig,
+    /// Number of candidate draft branches evaluated per verification step.
+    pub branches: usize,
+}
+
+impl Default for SpeculativeTreeConfig {
+    fn default() -> Self {
+        Self {
+            base: SpeculativeConfig::default(),
+            branches: 3,
+        }
+    }
+}
+
+impl SpeculativeTreeConfig {
+    /// Validates the base configuration and branch count (`1..=MAX_TREE_BRANCHES`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidParams`] if `branches == 0 || branches > MAX_TREE_BRANCHES`,
+    /// or propagates [`SpeculativeConfig::validate`].
+    pub fn validate(&self) -> Result<(), EngineError> {
+        self.base.validate()?;
+        if self.branches == 0 || self.branches > MAX_TREE_BRANCHES {
+            return Err(EngineError::InvalidParams {
+                reason: "speculative tree branches must be in 1..=8",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Evaluates `config.branches` candidate draft branches against `target` and returns the
+/// decision with the longest accepted prefix (breaking ties deterministically).
+///
+/// # Errors
+///
+/// Propagates validation and backend forward-pass errors.
+pub fn speculative_tree_step(
+    target: &dyn Backend,
+    draft: &dyn Backend,
+    context: &[i32],
+    config: &SpeculativeTreeConfig,
+) -> Result<SpeculativeDecision, EngineError> {
+    config.validate()?;
+    let mut best: Option<SpeculativeDecision> = None;
+    for branch in 0..config.branches {
+        let seed = config
+            .base
+            .seed
+            .wrapping_add((branch as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let candidate = step_with_seed(target, draft, context, &config.base, seed)?;
+        let replace = match &best {
+            None => true,
+            Some(current) => candidate.accepted.len() > current.accepted.len(),
+        };
+        if replace {
+            best = Some(candidate);
+        }
+    }
+    best.ok_or(EngineError::InvalidParams {
+        reason: "speculative tree produced no branches",
+    })
+}
+
+/// Generates up to `config.base.max_tokens` tokens using tree-style speculative decoding.
+///
+/// # Errors
+///
+/// Propagates validation and backend forward-pass errors.
+pub fn speculative_tree_generate(
+    target: &dyn Backend,
+    draft: &dyn Backend,
+    prompt: &[i32],
+    config: &SpeculativeTreeConfig,
+) -> Result<Vec<i32>, EngineError> {
+    config.validate()?;
+    let mut context = prompt.to_vec();
+    let mut generated = Vec::new();
+    let mut step = 0usize;
+    while generated.len() < config.base.max_tokens {
+        let mut step_cfg = config.clone();
+        step_cfg.base.seed = config.base.seed.wrapping_add(step as u64);
+        let decision = speculative_tree_step(target, draft, &context, &step_cfg)?;
+        let tokens = decision.tokens();
+        if tokens.is_empty() {
+            break;
+        }
+        for token in tokens {
+            context.push(token);
+            generated.push(token);
+        }
+        step = step.saturating_add(1);
+    }
+    generated.truncate(config.base.max_tokens);
+    Ok(generated)
+}
+
 fn step_with_seed(
     target: &dyn Backend,
     draft: &dyn Backend,
@@ -871,5 +976,29 @@ mod tests {
             prop_assert!((ratio - expected).abs() < 1e-12);
             prop_assert!(ratio >= target - 1e-12);
         }
+    }
+
+    #[test]
+    fn tree_speculative_validates_branches_and_matches_greedy() {
+        let bad = SpeculativeTreeConfig {
+            base: SpeculativeConfig::default(),
+            branches: 0,
+        };
+        assert!(bad.validate().is_err());
+
+        let target = ReferenceBackend::new();
+        let draft = ReferenceBackend::new();
+        let cfg = SpeculativeTreeConfig {
+            base: SpeculativeConfig {
+                temperature: 0.0,
+                draft_len: 3,
+                seed: 7,
+                max_tokens: 6,
+            },
+            branches: 3,
+        };
+        let tree_tokens = speculative_tree_generate(&target, &draft, &[1, 2, 3], &cfg).unwrap();
+        let seq_tokens = speculative_generate(&target, &draft, &[1, 2, 3], &cfg.base).unwrap();
+        assert_eq!(tree_tokens, seq_tokens);
     }
 }
