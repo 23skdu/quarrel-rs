@@ -297,7 +297,16 @@ impl InferenceService {
             ));
         }
         let model = self.validate_model(&request.model)?;
-        let messages = prepare_chat_messages(&request.messages)?;
+        let mmproj = if request.messages.iter().any(ChatMessage::has_media) {
+            self.resolve_model_path(model.as_str())
+                .ok()
+                .as_deref()
+                .and_then(discover_mmproj_path)
+                .and_then(|p| quarrel_runtime::MmprojProjector::open(&p).ok())
+        } else {
+            None
+        };
+        let messages = prepare_chat_messages_with_mmproj(&request.messages, mmproj.as_ref())?;
         let prompt = chat_template::fallback(&messages);
         if let Some(plan) = plan_tool_call(request, &prompt)? {
             return self.tool_call_response(request, &model, &prompt, &plan);
@@ -974,7 +983,16 @@ impl InferenceService {
             ));
         }
         let model = self.validate_model(&request.model)?;
-        let messages = prepare_chat_messages(&request.messages)?;
+        let mmproj = if request.messages.iter().any(ChatMessage::has_media) {
+            self.resolve_model_path(model.as_str())
+                .ok()
+                .as_deref()
+                .and_then(discover_mmproj_path)
+                .and_then(|p| quarrel_runtime::MmprojProjector::open(&p).ok())
+        } else {
+            None
+        };
+        let messages = prepare_chat_messages_with_mmproj(&request.messages, mmproj.as_ref())?;
         let prompt = chat_template::fallback(&messages);
         if plan_tool_call(request, &prompt)?.is_some() {
             return Ok(None);
@@ -1111,7 +1129,16 @@ impl InferenceService {
             ));
         }
         let model = self.validate_model(&request.model)?;
-        let messages = prepare_chat_messages(&request.messages)?;
+        let mmproj = if request.messages.iter().any(ChatMessage::has_media) {
+            self.resolve_model_path(model.as_str())
+                .ok()
+                .as_deref()
+                .and_then(discover_mmproj_path)
+                .and_then(|p| quarrel_runtime::MmprojProjector::open(&p).ok())
+        } else {
+            None
+        };
+        let messages = prepare_chat_messages_with_mmproj(&request.messages, mmproj.as_ref())?;
         let params = sampling_params(
             request.temperature,
             request.top_p,
@@ -1247,7 +1274,16 @@ impl InferenceService {
             ));
         }
         let model = self.validate_model(&request.model)?;
-        let messages = prepare_chat_messages(&request.messages)?;
+        let mmproj = if request.messages.iter().any(ChatMessage::has_media) {
+            self.resolve_model_path(model.as_str())
+                .ok()
+                .as_deref()
+                .and_then(discover_mmproj_path)
+                .and_then(|p| quarrel_runtime::MmprojProjector::open(&p).ok())
+        } else {
+            None
+        };
+        let messages = prepare_chat_messages_with_mmproj(&request.messages, mmproj.as_ref())?;
         let prompt = chat_template::fallback(&messages);
         if let Some(plan) = plan_tool_call(request, &prompt)? {
             return self.tool_call_events(request, &model, &prompt, &plan);
@@ -2042,14 +2078,60 @@ fn chat_request_from_ollama(
     })
 }
 
+fn discover_mmproj_path(model_path: &Path) -> Option<PathBuf> {
+    let dir = model_path.parent()?;
+    let stem = model_path.file_stem()?.to_str()?;
+    for candidate in [
+        dir.join(format!("{stem}-mmproj.gguf")),
+        dir.join(format!("{stem}.mmproj.gguf")),
+        dir.join("mmproj.gguf"),
+    ] {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut matches: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("mmproj") && n.ends_with(".gguf"))
+        })
+        .collect();
+    matches.sort();
+    matches.into_iter().next()
+}
+
 /// Convert OpenAI/Ollama messages into template messages, projecting any
 /// multimodal `image_url` / `input_audio` parts into `hidden_size` embeddings
-/// while keeping text-only messages 100% byte-identical (P11-01 / P11-05).
-fn prepare_chat_messages(
+/// (through a companion `MmprojProjector` when present) while keeping
+/// text-only messages 100% byte-identical (P11-01 / P11-05 / P13-09).
+fn prepare_chat_messages_with_mmproj(
     messages: &[ChatMessage],
+    mmproj: Option<&quarrel_runtime::MmprojProjector>,
 ) -> Result<Vec<chat_template::ChatMessage>, ApiError> {
-    let vision = VisionTower::new(VisionTowerConfig::default())?;
-    let audio = AudioEncoder::new(VisionTowerConfig::default().hidden_size, 8)?;
+    let mut vision_cfg = VisionTowerConfig::default();
+    let mut audio_hidden = vision_cfg.hidden_size;
+    if let Some(proj) = mmproj {
+        if let Some(h) = proj.config().vision_hidden_size {
+            vision_cfg.hidden_size = h;
+        }
+        if let Some(ps) = proj.config().vision_patch_size {
+            vision_cfg.patch_size = ps;
+        }
+        if let Some(img) = proj.config().vision_image_size {
+            vision_cfg.image_size = img;
+        }
+        if let Some(ah) = proj.config().audio_hidden_size {
+            audio_hidden = ah;
+        }
+    }
+    let vision = VisionTower::new(vision_cfg)?;
+    let audio = AudioEncoder::new(audio_hidden, 8)?;
     let mut rendered = Vec::with_capacity(messages.len());
     for message in messages {
         if !message.has_media() {
@@ -2066,7 +2148,16 @@ fn prepare_chat_messages(
                     ContentPart::Text { .. } => {}
                     ContentPart::ImageUrl { image_url } => {
                         let decoded = parse_data_url(&image_url.url)?;
-                        let patches = vision.encode(&decoded)?;
+                        let mut patches = vision.encode(&decoded)?;
+                        if let Some(proj) = mmproj
+                            && proj.has_vision()
+                        {
+                            patches = patches
+                                .into_iter()
+                                .map(|p| proj.project_vision_features(&p))
+                                .collect::<Result<Vec<_>, _>>()
+                                .map_err(|e| ApiError::Engine(e.to_string()))?;
+                        }
                         let tag = media_projection_summary(decoded.kind, &patches);
                         if !combined.is_empty() {
                             combined.push(' ');
@@ -2075,7 +2166,16 @@ fn prepare_chat_messages(
                     }
                     ContentPart::InputAudio { input_audio } => {
                         let decoded = decode_input_audio(&input_audio.data, &input_audio.format)?;
-                        let frames = audio.encode(&decoded)?;
+                        let mut frames = audio.encode(&decoded)?;
+                        if let Some(proj) = mmproj
+                            && proj.has_audio()
+                        {
+                            frames = frames
+                                .into_iter()
+                                .map(|f| proj.project_audio_features(&f))
+                                .collect::<Result<Vec<_>, _>>()
+                                .map_err(|e| ApiError::Engine(e.to_string()))?;
+                        }
                         let tag = media_projection_summary(decoded.kind, &frames);
                         if !combined.is_empty() {
                             combined.push(' ');
@@ -3086,6 +3186,79 @@ mod tests {
             })
             .is_err()
         );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn multimodal_chat_discovers_and_applies_companion_mmproj_gguf() {
+        use quarrel_gguf::{DType, GgufVersion, GgufWriter, MetadataValue};
+        let tmp = std::env::temp_dir().join(format!("quarrel-mmproj-wire-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let model_path = tmp.join("vlm-stub.gguf");
+        std::fs::write(&model_path, b"GGUF").unwrap();
+
+        let mmproj_path = tmp.join("vlm-stub-mmproj.gguf");
+        let mut writer = GgufWriter::new(GgufVersion::V3);
+        writer
+            .set_metadata("clip.vision.embedding_length", MetadataValue::Uint32(4))
+            .unwrap();
+        writer
+            .set_metadata("clip.vision.patch_size", MetadataValue::Uint32(14))
+            .unwrap();
+        writer
+            .set_metadata("clip.vision.image_size", MetadataValue::Uint32(28))
+            .unwrap();
+        writer
+            .set_metadata("clip.vision.projection_dim", MetadataValue::Uint32(2))
+            .unwrap();
+        let w_bytes: Vec<u8> = [1.0f32, 0.5, -0.5, 0.25, 0.0, 1.0, 0.5, -0.25]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        writer
+            .add_tensor("mm.0.weight", vec![4, 2], DType::F32, w_bytes)
+            .unwrap();
+        let mut f = std::fs::File::create(&mmproj_path).unwrap();
+        writer.write_to(&mut f).unwrap();
+
+        assert_eq!(discover_mmproj_path(&model_path), Some(mmproj_path));
+
+        let service = InferenceService::new(&tmp);
+        let tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let resp = service
+            .chat(&ChatCompletionRequest {
+                model: "vlm-stub".to_owned(),
+                messages: vec![ChatMessage {
+                    role: "user".to_owned(),
+                    content: "describe".to_owned(),
+                    content_parts: Some(vec![
+                        ContentPart::Text {
+                            text: "describe".to_owned(),
+                        },
+                        ContentPart::ImageUrl {
+                            image_url: crate::dto::ImageUrl {
+                                url: format!("data:image/png;base64,{tiny_png_b64}"),
+                                detail: None,
+                            },
+                        },
+                    ]),
+                    tool_calls: None,
+                    tool_call_id: None,
+                }],
+                stream: None,
+                temperature: Some(0.0),
+                top_p: None,
+                top_k: None,
+                repetition_penalty: None,
+                stop: None,
+                max_tokens: Some(4),
+                seed: Some(1),
+                tools: None,
+                tool_choice: None,
+            })
+            .unwrap();
+        assert_eq!(resp.choices.len(), 1);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
