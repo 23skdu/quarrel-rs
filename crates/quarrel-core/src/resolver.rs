@@ -1083,5 +1083,36 @@ mod tests {
             token_subsequence(&["a", "b"], &["x", "a", "y", "b", "a", "z", "b"]),
             Some((1, 1))
         );
+        // Kills || -> && at match_rank:402 and !query_compact.is_empty() at :431
+        assert_eq!(match_rank("a-b", "ab"), Some(MatchRank::new(0, 0, 0, 0)));
+        assert_eq!(match_rank("---", "abc"), None);
+        // Kills token_subsequence DP predecessor tie-breaking mutants (:511, :530)
+        assert_eq!(
+            token_subsequence(&["a", "b", "c"], &["a", "b", "x", "a", "b", "c"]),
+            Some((0, 3))
+        );
+        assert_eq!(
+            token_subsequence(&["a", "b", "c"], &["x", "a", "b", "a", "b", "c"]),
+            Some((0, 3))
+        );
+        assert_eq!(
+            token_subsequence(&["a", "b", "c"], &["a", "x", "b", "c", "a", "b", "y", "c"]),
+            Some((1, 0))
+        );
+
+        // Kills scan_directory NotFound guard mutant (:350) by passing a regular file.
+        let file_path = std::env::temp_dir().join(format!(
+            "quarrel-resolver-notdir-{}.gguf",
+            std::process::id()
+        ));
+        std::fs::write(&file_path, b"not-a-dir").unwrap();
+        assert!(scan_directory(&file_path, 0, &mut Vec::new()).is_err());
+        assert_eq!(
+            ModelResolver::with_sources(vec![ModelSource::Explicit(file_path.clone())])
+                .model_files()
+                .unwrap(),
+            vec![file_path.clone()]
+        );
+        let _ = std::fs::remove_file(&file_path);
     }
 }
