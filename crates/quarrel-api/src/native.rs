@@ -21,7 +21,7 @@ use quarrel_engine::grammar::{Grammar, TokenAlphabet};
 use quarrel_engine::scheduler::SchedulerConfig;
 use quarrel_runtime::{
     BatchGenerationRequest, ChatMessage as RuntimeChatMessage, GenerationOptions, InferenceSession,
-    Model, Tokenizer, generate_continuous_batch, generate_stream,
+    Model, Tokenizer, generate_continuous_batch, generate_speculative, generate_stream,
 };
 use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{info, warn};
@@ -97,6 +97,7 @@ type WorkerCell = Arc<OnceLock<Option<ModelWorker>>>;
 #[derive(Debug, Clone)]
 pub(crate) struct NativeRuntimePool {
     config: NativeRuntimeConfig,
+    draft_model: Option<PathBuf>,
     entries: Arc<Mutex<HashMap<PathBuf, WorkerCell>>>,
 }
 
@@ -139,6 +140,13 @@ enum WorkerJob {
         scheduler_config: SchedulerConfig,
         reply: mpsc::SyncSender<Result<Vec<NativeGeneration>, ApiError>>,
     },
+    Speculative {
+        draft_path: PathBuf,
+        input: NativeInput,
+        options: GenerationOptions,
+        draft_len: usize,
+        reply: mpsc::SyncSender<Result<NativeGeneration, ApiError>>,
+    },
 }
 
 enum ActiveSession<'a> {
@@ -153,8 +161,22 @@ impl NativeRuntimePool {
     pub fn new(config: NativeRuntimeConfig) -> Self {
         Self {
             config,
+            draft_model: None,
             entries: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Configures an optional draft GGUF model path for speculative decoding.
+    #[must_use]
+    pub fn with_draft_model(mut self, draft_path: PathBuf) -> Self {
+        self.draft_model = Some(draft_path);
+        self
+    }
+
+    /// Returns the configured draft model path, if any.
+    #[must_use]
+    pub fn draft_model(&self) -> Option<&Path> {
+        self.draft_model.as_deref()
     }
 
     /// Runs a non-streaming generation if `path` is a real GGUF supported by `quarrel-runtime`.
@@ -269,6 +291,38 @@ impl NativeRuntimePool {
             .recv()
             .map_err(|_| ApiError::Engine("native inference worker disconnected".to_owned()))??;
         Ok(Some(generations))
+    }
+
+    /// Runs speculative decoding against `draft_path` when `path` is a real GGUF supported by
+    /// `quarrel-runtime`.
+    ///
+    /// Returns `Ok(None)` when `path` falls back to `ReferenceBackend`.
+    pub fn generate_speculative(
+        &self,
+        path: &Path,
+        draft_path: &Path,
+        input: NativeInput,
+        options: GenerationOptions,
+        draft_len: usize,
+    ) -> Result<Option<NativeGeneration>, ApiError> {
+        let Some(worker) = self.worker_for(path) else {
+            return Ok(None);
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        worker
+            .tx
+            .send(WorkerJob::Speculative {
+                draft_path: draft_path.to_path_buf(),
+                input,
+                options,
+                draft_len,
+                reply: reply_tx,
+            })
+            .map_err(|_| ApiError::Engine("native inference worker stopped".to_owned()))?;
+        let generation = reply_rx
+            .recv()
+            .map_err(|_| ApiError::Engine("native inference worker disconnected".to_owned()))??;
+        Ok(Some(generation))
     }
 
     /// Reports approximate VRAM bytes held for a loaded model (`0` if unloaded or CPU-only).
@@ -418,6 +472,24 @@ fn spawn_worker(path: &Path, config: NativeRuntimeConfig) -> Option<ModelWorker>
                     } => {
                         let result =
                             run_batch(&model, &tokenizer, &model_name, &inputs, scheduler_config);
+                        let _ = reply.send(result);
+                    }
+                    WorkerJob::Speculative {
+                        draft_path,
+                        input,
+                        options,
+                        draft_len,
+                        reply,
+                    } => {
+                        let result = run_speculative(
+                            &model,
+                            &tokenizer,
+                            &model_name,
+                            &draft_path,
+                            &input,
+                            &options,
+                            draft_len,
+                        );
                         let _ = reply.send(result);
                     }
                 }
@@ -728,6 +800,45 @@ fn run_batch(
         });
     }
     Ok(results)
+}
+
+fn run_speculative(
+    model: &Model,
+    tokenizer: &Tokenizer,
+    model_name: &str,
+    draft_path: &Path,
+    input: &NativeInput,
+    options: &GenerationOptions,
+    draft_len: usize,
+) -> Result<NativeGeneration, ApiError> {
+    let started = std::time::Instant::now();
+    let draft_model = Model::open(draft_path).map_err(|e| ApiError::Engine(e.to_string()))?;
+    let prompt_ids = encode_input(tokenizer, input)?;
+    let prompt_tokens = prompt_ids.len() as u32;
+    let token_ids = generate_speculative(model, &draft_model, &prompt_ids, options, draft_len)
+        .map_err(|e| ApiError::Engine(e.to_string()))?;
+    let text = tokenizer.decode(&token_ids);
+    let completion_tokens = token_ids.len() as u32;
+    let finish_reason = if token_ids.len() < options.max_new_tokens {
+        "stop"
+    } else {
+        "length"
+    };
+    record_native_inference_metrics(
+        model_name,
+        prompt_tokens,
+        completion_tokens,
+        started,
+        None,
+        false,
+    );
+    Ok(NativeGeneration {
+        text,
+        token_ids,
+        prompt_tokens,
+        completion_tokens,
+        finish_reason,
+    })
 }
 
 fn run_stream(
@@ -1488,6 +1599,38 @@ mod tests {
         assert_eq!(batched.len(), 2);
         assert_eq!(batched[0].token_ids, single1.token_ids);
         assert_eq!(batched[1].token_ids, single2.token_ids);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_synthetic_gguf_speculative_matches_greedy_generation() {
+        let dir = temp_dir("spec");
+        let model_path = dir.join("tiny-spec.gguf");
+        write_tiny_spm_gguf(&model_path);
+
+        let pool = NativeRuntimePool::new(NativeRuntimeConfig {
+            use_cuda: false,
+            gpu_layers: None,
+        })
+        .with_draft_model(model_path.clone());
+        assert_eq!(pool.draft_model(), Some(model_path.as_path()));
+        let opts = GenerationOptions {
+            max_new_tokens: 3,
+            temperature: 0.0,
+            stop_on_eos: false,
+            ..GenerationOptions::default()
+        };
+        let input = NativeInput::RawPrompt("hi".to_owned());
+        let greedy = pool
+            .generate(&model_path, input.clone(), opts.clone(), vec![])
+            .unwrap()
+            .unwrap();
+        let spec = pool
+            .generate_speculative(&model_path, &model_path, input, opts, 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(spec.token_ids, greedy.token_ids);
+        assert_eq!(spec.text, greedy.text);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

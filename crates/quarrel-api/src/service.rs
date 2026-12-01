@@ -107,6 +107,13 @@ impl InferenceService {
         self
     }
 
+    /// Configures an optional draft GGUF model path for speculative decoding.
+    #[must_use]
+    pub fn with_draft_model(mut self, draft_path: PathBuf) -> Self {
+        self.native = self.native.with_draft_model(draft_path);
+        self
+    }
+
     /// Attempts token-ID generation on a real GGUF model via the shared native runtime pool.
     ///
     /// Used by the Arrow Flight gRPC server mounted inside `quarrel-server` so Flight requests
@@ -459,22 +466,34 @@ impl InferenceService {
         }
 
         for (index, prompt) in prompts.iter().enumerate() {
-            if let Some(path) = model_path.as_deref()
-                && let Some(output) = self.native.generate(
-                    path,
-                    NativeInput::RawPrompt(prompt.clone()),
-                    native_options(&params, Some(seed.wrapping_add(index as u64))),
-                    Vec::new(),
-                )?
-            {
-                prompt_tokens += output.prompt_tokens;
-                completion_tokens += output.completion_tokens;
-                choices.push(CompletionChoice {
-                    index: index as u32,
-                    text: output.text,
-                    finish_reason: Some(output.finish_reason.to_owned()),
-                });
-                continue;
+            if let Some(path) = model_path.as_deref() {
+                let opts = native_options(&params, Some(seed.wrapping_add(index as u64)));
+                let native_out = if let Some(draft_path) = self.native.draft_model() {
+                    self.native.generate_speculative(
+                        path,
+                        draft_path,
+                        NativeInput::RawPrompt(prompt.clone()),
+                        opts,
+                        4,
+                    )?
+                } else {
+                    self.native.generate(
+                        path,
+                        NativeInput::RawPrompt(prompt.clone()),
+                        opts,
+                        Vec::new(),
+                    )?
+                };
+                if let Some(output) = native_out {
+                    prompt_tokens += output.prompt_tokens;
+                    completion_tokens += output.completion_tokens;
+                    choices.push(CompletionChoice {
+                        index: index as u32,
+                        text: output.text,
+                        finish_reason: Some(output.finish_reason.to_owned()),
+                    });
+                    continue;
+                }
             }
             let ids = encode_prompt(prompt)?;
             prompt_tokens += ids.len() as u32;
