@@ -261,8 +261,8 @@ Contract rules:
 ## 4. Remaining open work
 
 Completed phases (Phases 0, 2, 4, 5, 7, 8, 10, 11, 12, and closed items `P13-01`..`P13-07`,
-`P13-09`..`P13-11`) have been removed from the active checklist. Only open or partially implemented
-items remain below.
+`P13-09`..`P13-13`) have been removed from the active checklist. Only open or partially
+implemented items remain below.
 
 ### Phase 1 — Oracle parity (open)
 
@@ -297,16 +297,12 @@ context holds constant VRAM; `loom` concurrency tests pass (`make loom`).
 | Gap | Priority | Area | Remaining gap | Remediation |
 |-----|----------|------|---------------|-------------|
 | **GAP-07** | P1 | Open v1.0 parity, hardware & verification gates | `make coverage-floors`, `make rss-gate`, `make loom`, `docs/parity.md`, `quarrel-backend-metal` skeleton, zero actionable mutants in `quarrel-core`/`quarrel-simd`/`quarrel-engine::sampler` (`P8-02`), and `unsafe` confinement audit (`0` in `quarrel-api`/`quarrel-runtime`; `MmapOptions::map` + test `CountingAllocator` in `quarrel-gguf`; `sysconf`/`task_info` RSS helpers in `quarrel-server`) landed; remaining: Go oracle fixtures (`P1-03`), Metal MSL kernels (`P6-03`/`P3-09`), real 4B Q8_0 `< 20 MB` RSS gate run, and `P9-01`. | `P13-08` |
-| **GAP-13** | P1 | CLI/Server `--draft-model` config wiring | `quarrel-server` (`Config` + `AppState::new`) does not yet expose `--draft-model` / `QUARREL_DRAFT_MODEL` to wire `InferenceService::with_draft_model`. | `P13-12` |
-| **GAP-14** | P1 | Streamed & Ollama multimodal `mmproj` parity | `chat_events`, `ollama_chat`, and `ollama_chat_stream` still pass `None` instead of discovering companion `mmproj*.gguf` projectors like `chat()`. | `P13-13` |
 
 #### Remaining remediation steps
 
 - [ ] **P13-08** *(P0 · release blocker)* Close remaining v1.0 quality, platform, and release gates (`GAP-07`):
       capture real Go oracle fixtures (`P1-03`); implement Metal MSL kernels + LoRA (`P6-03`, `P3-09`);
       run real 4B Q8_0 `< 20 MB` RSS gate; finalize `docs/parity.md` and `P9-01`.
-- [ ] **P13-12** *(P1)* Add `--draft-model` / `QUARREL_DRAFT_MODEL` to `quarrel-server` `Config` and wire into `AppState::new` (`GAP-13`).
-- [ ] **P13-13** *(P1)* Wire companion `mmproj*.gguf` discovery into `chat_events`, `ollama_chat`, and `ollama_chat_stream` (`GAP-14`).
 
 **Acceptance:** all `make ci`, `make allocation-gate`, `make leak-gate`, `make coverage-floors`,
 `make oracle-gate`, `make loom`, and `make mutants` gates are green; `docs/parity.md` matches
