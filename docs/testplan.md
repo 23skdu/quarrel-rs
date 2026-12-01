@@ -19,7 +19,7 @@ In scope: all workspace crates, the fuzz harness, the Go benchtool, the Python d
 SDK, container
 images, Helm chart and monitoring assets.
 
-Out of scope for v1.0: multi-GPU tensor parallelism, GPTQ/AWQ/Vulkan/ROCm/WebGPU backends and the
+Out of scope for v1.0: multi-GPU tensor parallelism, Vulkan/ROCm/WebGPU backends and the
 Python inference rewrite listed in roadmap §1.2.
 
 ## 2. Test levels
@@ -48,6 +48,8 @@ Enforced by `make coverage-floors`:
 |------|-----------------------|
 | `quarrel-core`, `quarrel-gguf`, `quarrel-simd` | 85 % |
 | `quarrel-engine`, `quarrel-api`, `quarrel-server` | 80 % |
+| `quarrel-runtime`, `quarrel-flight` | 70 % |
+| `quarrel-backend-cuda` | 60 % |
 
 Coverage is a floor, not a substitute for property/fuzz/oracle tests. A parser with 100 % line
 coverage can still panic on an input the tests never generated.

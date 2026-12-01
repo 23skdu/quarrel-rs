@@ -113,6 +113,8 @@ contract bump and regenerated fixtures, not a test edit that blindly accepts new
 | `quarrel-core`, `quarrel-gguf`, `quarrel-simd` | 85 % lines |
 | `quarrel-engine` | 80 % lines |
 | `quarrel-api` / `quarrel-server` | 80 % lines |
+| `quarrel-runtime` / `quarrel-flight` | 70 % lines |
+| `quarrel-backend-cuda` | 60 % lines |
 
 Coverage is a floor, not a goal: a well-tested parser still needs property and fuzz tests. The HTML
 report is written to `target/llvm-cov/html/index.html`.
@@ -142,6 +144,8 @@ These are not required for every commit, but are required before a release tag.
 | Bench replay | `make bench-regression` | Go benchtool replays quality + performance profiles with baseline comparison |
 | Allocation | `make allocation-gate` | Zero payload-copy allocations in decode/Flight paths after warm-up |
 | Leak | `make leak-gate` | 16 load/search/close cycles with < 5 MB heap growth |
+| RSS | `make rss-gate` | Steady-state heap and RSS within 20 MiB of mapped weights |
+| Loom | `make loom` | Deterministic concurrency permutation check on `SequenceScheduler` |
 | Oracle | `make oracle-gate` | Presence check for recorded Go logits/tokens/KV fixtures; parity remains blocked by P1-03 until those fixtures exist |
 | Accuracy | `make accuracy-gate` | Replays the real Q4_K_M greedy goldens from `QUARREL_MODEL_DIR` in release mode |
 
