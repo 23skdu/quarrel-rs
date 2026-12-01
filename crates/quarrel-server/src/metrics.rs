@@ -398,6 +398,12 @@ impl Metrics {
     }
 }
 
+/// Read resident set size in bytes on Linux (`/proc/self/statm`) and macOS (`mach_task_basic_info`).
+#[must_use]
+pub fn process_rss_bytes() -> u64 {
+    rss_bytes() as u64
+}
+
 /// Read resident set size on Linux (`/proc/self/statm`) and macOS (`mach_task_basic_info`).
 fn rss_bytes() -> f64 {
     #[cfg(target_os = "linux")]

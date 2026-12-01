@@ -58,7 +58,10 @@ under `P13-08` / `P1-03`.
 
 - Go oracle fixtures unrecorded (`P1-03`).
 - Metal backend absent (`P6-03`, `P3-09`).
-- Real 4B Q8_0 `< 20 MB` RSS gate requires local 4B GGUF weights (`QUARREL_MODEL_DIR`).
+- `make rss-gate` (`CountingAllocator` + `process_rss_bytes()` `< 20 MiB` steady-state overhead gate)
+  passes on synthetic `Q8_0` GGUF and local real models (`smollm2-360m-q4_k_m.gguf`: `5.0 MiB`
+  steady-state heap, `gemma-3-270m-it-q4_k_m.gguf`: `1.1 MiB` steady-state heap); running against
+  a 4B `Q8_0` GGUF (`q8_0-4b.gguf` / `QUARREL_RSS_MODEL`) requires local 4B weights (`QUARREL_MODEL_DIR`).
 - `make coverage-floors` verified locally (`quarrel-core/gguf/simd >= 85%`, `quarrel-engine/api/server >= 80%`,
   `quarrel-runtime/flight >= 70%` at `75.46%`, `quarrel-backend-cuda >= 60%` at `77.62%`).
 

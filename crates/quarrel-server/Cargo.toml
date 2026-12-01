@@ -50,4 +50,5 @@ utoipa.workspace = true
 arrow-flight.workspace = true
 bytes.workspace = true
 quarrel-gguf.workspace = true
+quarrel-runtime.workspace = true
 tower = { workspace = true, features = ["util"] }

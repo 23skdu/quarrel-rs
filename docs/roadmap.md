@@ -297,7 +297,7 @@ context holds constant VRAM; `loom` concurrency tests pass (`make loom`).
 
 | Gap | Priority | Area | Remaining gap | Remediation |
 |-----|----------|------|---------------|-------------|
-| **GAP-07** | P1 | Open v1.0 parity, hardware & verification gates | `make coverage-floors`, `make rss-gate`, `make loom`, `docs/parity.md`, `quarrel-backend-metal` skeleton, zero actionable mutants in `quarrel-core`/`quarrel-simd`/`quarrel-engine::sampler` (`P8-02`), and `unsafe` confinement audit (`0` in `quarrel-api`/`quarrel-runtime`; `MmapOptions::map` + test `CountingAllocator` in `quarrel-gguf`; `sysconf`/`task_info` RSS helpers in `quarrel-server`) landed; remaining: Go oracle fixtures (`P1-03`), Metal MSL kernels (`P6-03`/`P3-09`), real 4B Q8_0 `< 20 MB` RSS gate run, and `P9-01`. | `P13-08` |
+| **GAP-07** | P1 | Open v1.0 parity, hardware & verification gates | `make coverage-floors`, `make rss-gate` (real `CountingAllocator` + `process_rss_bytes()` `< 20 MiB` steady-state gate verified on synthetic `Q8_0` and local 270M/360M GGUFs), `make loom`, `docs/parity.md`, `quarrel-backend-metal` skeleton, zero actionable mutants in `quarrel-core`/`quarrel-simd`/`quarrel-engine::sampler` (`P8-02`), and `unsafe` confinement audit (`0` in `quarrel-api`/`quarrel-runtime`; `MmapOptions::map` + test `CountingAllocator` in `quarrel-gguf`; `sysconf`/`task_info` RSS helpers in `quarrel-server`) landed; remaining: Go oracle fixtures (`P1-03`), Metal MSL kernels (`P6-03`/`P3-09`), 4B `Q8_0` GGUF run of `make rss-gate`, and `P9-01`. | `P13-08` |
 
 #### Remaining remediation steps
 
