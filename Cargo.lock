@@ -2092,6 +2092,24 @@ name = "quarrel-backend-metal"
 version = "0.1.0"
 
 [[package]]
+name = "quarrel-backend-rocm"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "quarrel-gguf",
+ "thiserror",
+]
+
+[[package]]
+name = "quarrel-backend-vulkan"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "quarrel-gguf",
+ "thiserror",
+]
+
+[[package]]
 name = "quarrel-cli"
 version = "0.1.0"
 dependencies = [

@@ -41,6 +41,7 @@
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
+pub mod amx;
 mod scalar;
 pub mod turboquant;
 #[cfg(target_arch = "x86_64")]

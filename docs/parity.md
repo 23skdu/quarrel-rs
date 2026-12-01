@@ -24,13 +24,16 @@ The Go oracle fixtures live under `tests/oracle/` and are verified by
 
 ## 3. Kernel parity
 
-- CPU SIMD: `quarrel-simd` dispatched kernels (`dot`, `softmax`, `argmax`, `turboquant`) agree
-  with the scalar oracle up to floating-point rounding; see `crates/quarrel-simd/src/lib.rs`
-  (`all_available_kernels_match_scalar_oracle`, `dispatch_forces_each_mode_and_is_stable`).
+- CPU SIMD: `quarrel-simd` dispatched kernels (`dot`, `softmax`, `argmax`, `turboquant`, plus
+  `amx` capability detection and tiled BF16/INT8 GEMM) agree with the scalar oracle up to
+  floating-point rounding; see `crates/quarrel-simd/src/lib.rs` and `crates/quarrel-simd/src/amx.rs`.
 - CUDA: `crates/quarrel-backend-cuda` `matvec`/`matmul` (`F32`, `F16`, `BF16`, `Q4_0`, `Q5_0`,
   `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`), `RMSNorm`, `RoPE`, `SiLU`, ring-buffer
   sliding-window KV attention, and `TurboQuant` kernels pass parity tests against CPU references
   (22/22 unit tests passing).
+- ROCm / Vulkan: `crates/quarrel-backend-rocm` (`quarrel_rocm.hip` kernels + KFD discovery) and
+  `crates/quarrel-backend-vulkan` (GLSL 450 compute shaders compiled to SPIR-V via `glslc` +
+  `vulkaninfo` discovery) pass unit and shader-compilation parity checks.
 - Metal: not yet implemented (`P6-03`).
 
 ## 4. Generation parity

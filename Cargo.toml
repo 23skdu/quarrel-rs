@@ -6,6 +6,8 @@ members = [
     "crates/quarrel-backend-cpu",
     "crates/quarrel-backend-cuda",
     "crates/quarrel-backend-metal",
+    "crates/quarrel-backend-rocm",
+    "crates/quarrel-backend-vulkan",
     "crates/quarrel-core",
     "crates/quarrel-engine",
     "crates/quarrel-flight",

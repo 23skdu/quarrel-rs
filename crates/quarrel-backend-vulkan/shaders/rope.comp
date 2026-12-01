@@ -1,0 +1,31 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint heads;
+    uint head_dim;
+    uint rope_dim;
+    uint pos;
+    float theta;
+} params;
+
+layout(std430, binding = 0) buffer Data { float qk[]; };
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint pairs = params.rope_dim / 2u;
+    uint total = params.heads * pairs;
+    if (idx >= total) {
+        return;
+    }
+    uint head = idx / pairs;
+    uint pair = idx % pairs;
+    float angle = float(params.pos) / pow(params.theta, float(2u * pair) / float(params.rope_dim));
+    float c = cos(angle);
+    float s = sin(angle);
+    uint base = head * params.head_dim + 2u * pair;
+    float x0 = qk[base];
+    float x1 = qk[base + 1u];
+    qk[base] = x0 * c - x1 * s;
+    qk[base + 1u] = x0 * s + x1 * c;
+}

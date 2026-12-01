@@ -92,6 +92,8 @@ flowchart TB
 | `quarrel-observability` | Metric constants, recorder, tracing layers and OTLP feature (currently living in `quarrel-server`) | ⏳ |
 | `quarrel-backend-cpu` | Batch-aware CPU backend using dispatched SIMD with a deterministic scalar fallback (surrogate weights, not Go parity) | ✅ |
 | `quarrel-backend-cuda` | CUDA GPU-resident forward pass and dynamic `-ngl` layer offload (`F32`/`F16`/`BF16`/`Q4_0`/`Q5_0`/`Q8_0`/`Q2_K`–`Q6_K`, MoE grouped GEMM, `TurboQuant`) behind `--features cuda` | ✅ |
+| `quarrel-backend-rocm` | AMD ROCm/HIP compute kernels (`quarrel_rocm.hip`: `F32`/`Q8_0` matvec, RMSNorm, RoPE, SwiGLU) + KFD topology discovery | ✅ |
+| `quarrel-backend-vulkan` | Vulkan GLSL 450 compute shaders (`matvec_f32`, `matvec_q8_0`, `rmsnorm`, `rope`, `silu`) + SPIR-V validation & device discovery | ✅ |
 | `quarrel-backend-metal` | macOS Metal backend (not yet implemented) | ⏳ |
 
 `quarrel-server` is intentionally thin: all behaviour lives in libraries so integration tests and

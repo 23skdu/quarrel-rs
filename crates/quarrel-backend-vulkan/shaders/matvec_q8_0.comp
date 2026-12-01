@@ -1,0 +1,48 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint rows;
+    uint cols;
+} params;
+
+// Packed Q8_0 blocks: 2-byte f16 scale + 32 int8 quants (34 bytes per block).
+layout(std430, binding = 0) readonly buffer Weights { uint w_words[]; };
+layout(std430, binding = 1) readonly buffer Input { float x[]; };
+layout(std430, binding = 2) writeonly buffer Output { float y[]; };
+
+uint read_u8(uint byte_offset) {
+    uint word = w_words[byte_offset >> 2];
+    return (word >> ((byte_offset & 3u) * 8u)) & 0xFFu;
+}
+
+float read_f16(uint byte_offset) {
+    uint lo = read_u8(byte_offset);
+    uint hi = read_u8(byte_offset + 1u);
+    return unpackHalf2x16(lo | (hi << 8u)).x;
+}
+
+int read_i8(uint byte_offset) {
+    uint b = read_u8(byte_offset);
+    return (b >= 128u) ? int(b) - 256 : int(b);
+}
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= params.rows) {
+        return;
+    }
+    uint blocks_per_row = params.cols / 32u;
+    float acc = 0.0;
+    for (uint blk = 0; blk < blocks_per_row; ++blk) {
+        uint blk_byte = (row * blocks_per_row + blk) * 34u;
+        float scale = read_f16(blk_byte);
+        float block_sum = 0.0;
+        uint x_base = blk * 32u;
+        for (uint i = 0; i < 32u; ++i) {
+            block_sum += float(read_i8(blk_byte + 2u + i)) * x[x_base + i];
+        }
+        acc += scale * block_sum;
+    }
+    y[row] = acc;
+}

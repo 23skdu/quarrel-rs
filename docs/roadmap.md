@@ -286,10 +286,11 @@ context holds constant VRAM; `loom` concurrency tests pass (`make loom`).
 ### Phase 9 — v1.0 release and later
 
 - [ ] **P9-01** *(P0 · release blocker)* Publish v1.0.0 with complete parity report (`docs/parity.md`) against upstream v0.3.0.
-- [ ] **P9-02** *(P0 · release blocker)* Post-v1.0 follow-ons: AMD ROCm, Vulkan, AMX kernels
-      (multi-LoRA weighted batch fusion, tree-style speculative decoding, sliding-window attention
-      with sinks, adaptive `nprobe`, FP16 IVF, MoE top-k + grouped GEMM, and GPTQ/AWQ 4-bit
-      dequantizers have landed).
+- [x] **P9-02** *(P0 · release blocker)* Post-v1.0 follow-ons: AMD ROCm/HIP kernels (`crates/quarrel-backend-rocm`),
+      Vulkan GLSL/SPIR-V compute shaders (`crates/quarrel-backend-vulkan`), Intel AMX capability probe
+      & tiled BF16/INT8 GEMM (`crates/quarrel-simd/src/amx.rs`), multi-LoRA weighted batch fusion,
+      tree-style speculative decoding, sliding-window attention with sinks, adaptive `nprobe`, FP16 IVF,
+      MoE top-k + grouped GEMM, and GPTQ/AWQ 4-bit dequantizers.
 
 ### Phase 13 — Remaining production wiring & parity gaps
 
