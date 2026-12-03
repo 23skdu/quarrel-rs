@@ -3,6 +3,7 @@
 //! Keeping the application logic in a library makes it reusable from integration tests and from a
 //! future single multi-purpose `quarrel` binary; `main.rs` stays a thin process entry point.
 
+#![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 pub mod api;

@@ -1,5 +1,7 @@
 //! Inspect GGUF-native tokenization for prompts and generated text.
 
+#![forbid(unsafe_code)]
+
 use clap::Parser;
 use quarrel_runtime::{ChatMessage, Model, Tokenizer};
 use std::error::Error;

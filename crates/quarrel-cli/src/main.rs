@@ -2,6 +2,8 @@
 //!
 //! Subcommands: `serve`, `generate`, `tokens`, `quantize`, `bench`.
 
+#![forbid(unsafe_code)]
+
 use clap::{Parser, Subcommand};
 use quarrel_gguf::DType;
 use quarrel_gguf::writer::requantize_gguf;

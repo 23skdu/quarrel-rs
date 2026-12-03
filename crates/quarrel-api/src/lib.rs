@@ -10,6 +10,7 @@
 //! `ReferenceBackend` is a deterministic fixture, **not** a Go-parity model. All generated text and
 //! embeddings are stable and finite but carry no semantic meaning.
 
+#![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 pub mod dto;

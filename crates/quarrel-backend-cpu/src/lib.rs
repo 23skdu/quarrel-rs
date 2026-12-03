@@ -29,6 +29,7 @@
 //! # Ok::<(), quarrel_engine::EngineError>(())
 //! ```
 
+#![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 use quarrel_engine::EngineError;

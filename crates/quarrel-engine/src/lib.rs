@@ -24,6 +24,7 @@
 //! The reference backend is a test fixture, **not** a Go-parity model. Use a
 //! real backend implementation when logits must match the Go engine.
 
+#![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 // These dependencies are reserved for the model-backed backend that will

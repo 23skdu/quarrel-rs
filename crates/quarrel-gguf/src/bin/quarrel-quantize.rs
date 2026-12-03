@@ -1,5 +1,7 @@
 //! CLI front end for [`quarrel_gguf::writer::requantize_gguf`].
 
+#![forbid(unsafe_code)]
+
 use clap::{Parser, ValueEnum};
 use quarrel_gguf::writer::requantize_gguf;
 use quarrel_gguf::{DType, GgufError};

@@ -5,6 +5,7 @@
 //! canonical quantized kernels, and builds tokenizers from the GGUF metadata
 //! arrays embedded in the model file.
 
+#![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 pub mod error;

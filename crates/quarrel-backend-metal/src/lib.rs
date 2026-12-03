@@ -1,5 +1,6 @@
 //! Apple Metal backend: MSL kernels, budgeted tensor pool, and Metal-resident LoRA (`P6-03`, `P3-09`).
 
+#![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 use std::collections::HashMap;

@@ -11,6 +11,7 @@
 //! * [`resolver`] — filesystem discovery and resolution of GGUF models.
 //! * [`element_size`] — backend element-width contracts enforced by tests.
 
+#![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 pub mod chat_template;

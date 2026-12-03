@@ -1,5 +1,6 @@
 //! AMD ROCm/HIP compute backend and kernels for `quarrel-rs` (`P9-02`).
 
+#![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 use std::{

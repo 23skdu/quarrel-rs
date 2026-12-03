@@ -1,5 +1,7 @@
 //! Generate tokens from a real GGUF model using the native Rust runtime.
 
+#![forbid(unsafe_code)]
+
 use clap::Parser;
 use quarrel_runtime::{
     ChatMessage, GenerationOptions, InferenceSession, Model, Tokenizer, generate,

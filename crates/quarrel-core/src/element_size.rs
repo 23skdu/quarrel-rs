@@ -262,4 +262,38 @@ mod tests {
         assert_eq!(CPU.bytes_per_element(Buffer::Activations), 4);
         assert_eq!(CUDA.bytes_per_element(Buffer::Weights), 2);
     }
+
+    #[test]
+    fn forbid_unsafe_code_is_enforced_outside_simd_and_ffi_crates() {
+        let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("workspace root");
+        let safe_roots = [
+            "crates/quarrel-api/src/lib.rs",
+            "crates/quarrel-backend-cpu/src/lib.rs",
+            "crates/quarrel-backend-metal/src/lib.rs",
+            "crates/quarrel-backend-rocm/src/lib.rs",
+            "crates/quarrel-backend-vulkan/src/lib.rs",
+            "crates/quarrel-cli/src/main.rs",
+            "crates/quarrel-core/src/lib.rs",
+            "crates/quarrel-engine/src/lib.rs",
+            "crates/quarrel-flight/src/lib.rs",
+            "crates/quarrel-gguf/src/bin/quarrel-quantize.rs",
+            "crates/quarrel-observability/src/lib.rs",
+            "crates/quarrel-oracle/src/lib.rs",
+            "crates/quarrel-runtime/src/lib.rs",
+            "crates/quarrel-runtime/src/bin/quarrel-generate.rs",
+            "crates/quarrel-runtime/src/bin/quarrel-tokens.rs",
+            "crates/quarrel-server/src/lib.rs",
+            "crates/quarrel-server/src/main.rs",
+        ];
+        for rel in safe_roots {
+            let source = std::fs::read_to_string(workspace_root.join(rel)).expect(rel);
+            assert!(
+                source.contains("#![forbid(unsafe_code)]"),
+                "{rel} must declare #![forbid(unsafe_code)] per Goal G7"
+            );
+        }
+    }
 }

@@ -7,6 +7,7 @@
 //! false pass. This crate provides the comparison primitives and fixture
 //! schema; it does not download or generate fixtures.
 
+#![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 use serde::{Deserialize, Serialize};

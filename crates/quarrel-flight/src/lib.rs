@@ -5,6 +5,7 @@
 //! `api/flight-schema.md`. All payloads stay as Arrow `RecordBatch`es until
 //! they reach an adapter.
 
+#![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 mod adapters;
