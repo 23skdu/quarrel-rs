@@ -209,28 +209,7 @@ fn bearer_token(request: &Request) -> Option<&str> {
 
 /// Collapse concrete URLs into a bounded label set to keep Prometheus cardinality low.
 pub(crate) fn endpoint_label(path: &str) -> &'static str {
-    match path {
-        "/" => "root",
-        "/healthz" => "healthz",
-        "/readyz" => "readyz",
-        "/metrics" => "metrics",
-        "/v1/models" => "v1_models",
-        "/v1/chat/completions" => "v1_chat_completions",
-        "/v1/completions" => "v1_completions",
-        "/v1/embeddings" => "v1_embeddings",
-        "/api/generate" => "api_generate",
-        "/api/chat" => "api_chat",
-        "/api/tags" => "api_tags",
-        "/api/show" => "api_show",
-        "/api/pull" => "api_pull",
-        "/api/ps" => "api_ps",
-        "/api/version" => "api_version",
-        "/api/embed" => "api_embed",
-        "/api/copy" => "api_copy",
-        "/api/delete" => "api_delete",
-        _ if path.starts_with("/docs") || path == "/openapi.json" => "docs",
-        _ => "other",
-    }
+    quarrel_observability::metrics::endpoint_label(path)
 }
 
 /// Generated OpenAPI 3.1 document.

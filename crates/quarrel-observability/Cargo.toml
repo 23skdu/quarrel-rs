@@ -1,0 +1,37 @@
+[package]
+name = "quarrel-observability"
+description = "Prometheus metric constants, recorder, tracing layers, and optional OTLP export for quarrel-rs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+# Optional OTLP trace export and W3C `traceparent` propagation. Off by default:
+# no collector and no OpenTelemetry dependencies are needed for normal builds.
+otel = [
+    "dep:axum",
+    "dep:opentelemetry",
+    "dep:opentelemetry-otlp",
+    "dep:opentelemetry_sdk",
+    "dep:tracing-opentelemetry",
+]
+
+[dependencies]
+axum = { workspace = true, optional = true }
+metrics.workspace = true
+metrics-exporter-prometheus.workspace = true
+opentelemetry = { workspace = true, optional = true }
+opentelemetry-otlp = { workspace = true, optional = true }
+opentelemetry_sdk = { workspace = true, optional = true }
+thiserror.workspace = true
+tracing.workspace = true
+tracing-opentelemetry = { workspace = true, optional = true }
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+tower = { workspace = true, features = ["util"] }

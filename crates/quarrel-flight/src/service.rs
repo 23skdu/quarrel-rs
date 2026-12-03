@@ -466,19 +466,19 @@ impl QuarrelFlightService {
             }
         }
         metrics::gauge!(
-            "quarrel_kv_cache_blocks_used",
+            quarrel_observability::metrics::KV_CACHE_BLOCKS_USED,
             "model" => "flight",
             "pool" => "flight"
         )
         .set(total_blocks as f64);
         metrics::counter!(
-            "quarrel_kv_cache_lookups_total",
+            quarrel_observability::metrics::KV_CACHE_LOOKUPS,
             "model" => "flight",
             "pool" => "flight"
         )
         .increment(total_blocks as u64);
         metrics::counter!(
-            "quarrel_kv_cache_hits_total",
+            quarrel_observability::metrics::KV_CACHE_HITS,
             "model" => "flight",
             "pool" => "flight"
         )
@@ -526,27 +526,33 @@ fn record_flight_metrics(
     bytes_out: u64,
     elapsed: std::time::Duration,
 ) {
-    metrics::counter!("quarrel_flight_batches_total",
+    metrics::counter!(
+        quarrel_observability::metrics::FLIGHT_BATCHES,
         "method" => method,
         "status" => status,
     )
     .increment(1);
     if bytes_in > 0 {
-        metrics::counter!("quarrel_flight_bytes_total",
+        metrics::counter!(
+            quarrel_observability::metrics::FLIGHT_BYTES,
             "method" => method,
             "direction" => "in",
         )
         .increment(bytes_in);
     }
     if bytes_out > 0 {
-        metrics::counter!("quarrel_flight_bytes_total",
+        metrics::counter!(
+            quarrel_observability::metrics::FLIGHT_BYTES,
             "method" => method,
             "direction" => "out",
         )
         .increment(bytes_out);
     }
-    metrics::histogram!("quarrel_flight_batch_duration_seconds", "method" => method)
-        .record(elapsed.as_secs_f64());
+    metrics::histogram!(
+        quarrel_observability::metrics::FLIGHT_BATCH_DURATION,
+        "method" => method
+    )
+    .record(elapsed.as_secs_f64());
 }
 
 #[tonic::async_trait]

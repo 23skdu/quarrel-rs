@@ -26,6 +26,7 @@ opentelemetry_sdk = { workspace = true, optional = true }
 prost.workspace = true
 quarrel-core.workspace = true
 quarrel-engine.workspace = true
+quarrel-observability.workspace = true
 quarrel-simd.workspace = true
 serde.workspace = true
 serde_json.workspace = true

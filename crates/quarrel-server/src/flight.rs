@@ -163,8 +163,11 @@ pub fn spawn_longbow_export(config: LongbowConfig, model_id: String, vectors: Ve
                 debug!(model = %model_id, exported, "exported embeddings to Longbow");
             }
             Err(error) => {
-                metrics::counter!("quarrel_engine_errors_total", "code" => "longbow_export_error")
-                    .increment(1);
+                metrics::counter!(
+                    crate::metrics::ENGINE_ERRORS,
+                    "code" => "longbow_export_error"
+                )
+                .increment(1);
                 warn!(
                     model = %model_id,
                     count,

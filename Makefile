@@ -201,7 +201,7 @@ coverage:
 
 ## Enforce the per-area coverage floors from docs/gates.md
 coverage-floors:
-	$(CARGO) llvm-cov -p quarrel-core -p quarrel-gguf -p quarrel-simd --fail-under-lines 85
+	$(CARGO) llvm-cov -p quarrel-core -p quarrel-gguf -p quarrel-simd -p quarrel-observability --fail-under-lines 85
 	$(CARGO) llvm-cov -p quarrel-engine -p quarrel-api -p quarrel-server --fail-under-lines 80
 	$(CARGO) llvm-cov -p quarrel-runtime -p quarrel-flight --fail-under-lines 70
 	$(CARGO) llvm-cov -p quarrel-backend-cuda --fail-under-lines 60
@@ -411,12 +411,13 @@ metrics-check:
 		quarrel_flight_batches_total quarrel_flight_bytes_total quarrel_flight_batch_duration_seconds \
 		quarrel_sse_streams_active quarrel_process_resident_bytes \
 		quarrel_engine_errors_total quarrel_health_checks_total; do \
-		grep -q "$$metric" crates/quarrel-server/src/metrics.rs || { echo "missing in code: $$metric"; exit 1; }; \
+		grep -q "$$metric" crates/quarrel-observability/src/metrics.rs || { echo "missing in code: $$metric"; exit 1; }; \
 		grep -q "$$metric" grafana/dashboards/quarrel-overview.json || { echo "missing in dashboard: $$metric"; exit 1; }; \
 	done
 	@grep -q 'quarrel_requests_total' deploy/prometheus/alerts/quarrel.rules.yml
 	@cmp grafana/dashboards/quarrel-overview.json helm/quarrel/files/quarrel-overview.json \
 		|| { echo "Grafana dashboard drift: copy grafana/dashboards/quarrel-overview.json into helm/quarrel/files/"; exit 1; }
+	$(CARGO) test --locked -p quarrel-observability --lib metrics::tests
 	$(CARGO) test --locked -p quarrel-server --lib metrics::tests
 	@echo "all 27 section-7 metrics agree and emit cleanly"
 

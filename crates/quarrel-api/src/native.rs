@@ -398,16 +398,28 @@ fn spawn_worker(path: &Path, config: NativeRuntimeConfig) -> Option<ModelWorker>
             let (mut session, vram_bytes, gpu_layers, cpu_layers, kv_capacity) =
                 init_session(&model, config, &model_name);
             let load_elapsed = load_started.elapsed();
-            metrics::histogram!("quarrel_model_load_duration_seconds", "model" => model_name.clone())
-                .record(load_elapsed.as_secs_f64());
-            metrics::gauge!("quarrel_model_weights_bytes", "model" => model_name.clone())
-                .set(weights_bytes as f64);
-            metrics::gauge!("quarrel_gpu_layers_active", "model" => model_name.clone())
-                .set(gpu_layers as f64);
-            metrics::gauge!("quarrel_cpu_layers_active", "model" => model_name.clone())
-                .set(cpu_layers as f64);
+            metrics::histogram!(
+                quarrel_observability::metrics::MODEL_LOAD_DURATION,
+                "model" => model_name.clone()
+            )
+            .record(load_elapsed.as_secs_f64());
             metrics::gauge!(
-                "quarrel_kv_cache_blocks_capacity",
+                quarrel_observability::metrics::MODEL_WEIGHTS_BYTES,
+                "model" => model_name.clone()
+            )
+            .set(weights_bytes as f64);
+            metrics::gauge!(
+                quarrel_observability::metrics::GPU_LAYERS_ACTIVE,
+                "model" => model_name.clone()
+            )
+            .set(gpu_layers as f64);
+            metrics::gauge!(
+                quarrel_observability::metrics::CPU_LAYERS_ACTIVE,
+                "model" => model_name.clone()
+            )
+            .set(cpu_layers as f64);
+            metrics::gauge!(
+                quarrel_observability::metrics::KV_CACHE_BLOCKS_CAPACITY,
                 "model" => model_name.clone(),
                 "pool" => "native"
             )
@@ -524,12 +536,12 @@ fn init_session<'a>(
                 let kv_capacity = model.config().context_length.min(4096);
                 if gpu_layers > 0 {
                     metrics::counter!(
-                        "quarrel_layer_offload_transfers_total",
+                        quarrel_observability::metrics::LAYER_OFFLOAD_TRANSFERS,
                         "direction" => "host_to_device"
                     )
                     .increment(gpu_layers as u64);
                     metrics::histogram!(
-                        "quarrel_layer_offload_duration_seconds",
+                        quarrel_observability::metrics::LAYER_OFFLOAD_DURATION,
                         "direction" => "host_to_device"
                     )
                     .record(offload_elapsed.as_secs_f64());
@@ -922,8 +934,11 @@ fn run_stream(
     }
 
     if let Err(error) = run_result {
-        metrics::counter!("quarrel_engine_errors_total", "code" => "native_runtime_error")
-            .increment(1);
+        metrics::counter!(
+            quarrel_observability::metrics::ENGINE_ERRORS,
+            "code" => "native_runtime_error"
+        )
+        .increment(1);
         let _ = events.blocking_send(NativeStreamItem::Error(error.to_string()));
         return;
     }
@@ -973,7 +988,7 @@ fn record_native_inference_metrics(
     let model = model_name.to_owned();
     if prompt_tokens > 0 {
         metrics::counter!(
-            "quarrel_inference_tokens_total",
+            quarrel_observability::metrics::INFERENCE_TOKENS,
             "model" => model.clone(),
             "operation" => "prefill"
         )
@@ -981,7 +996,7 @@ fn record_native_inference_metrics(
     }
     if completion_tokens > 0 {
         metrics::counter!(
-            "quarrel_inference_tokens_total",
+            quarrel_observability::metrics::INFERENCE_TOKENS,
             "model" => model.clone(),
             "operation" => "decode"
         )
@@ -990,33 +1005,39 @@ fn record_native_inference_metrics(
             .saturating_sub(ttft)
             .as_secs_f64()
             .max(total.as_secs_f64().max(1e-6));
-        metrics::gauge!("quarrel_decode_tokens_per_second", "model" => model.clone())
-            .set(f64::from(completion_tokens) / decode_secs);
+        metrics::gauge!(
+            quarrel_observability::metrics::DECODE_TOKENS_PER_SECOND,
+            "model" => model.clone()
+        )
+        .set(f64::from(completion_tokens) / decode_secs);
     }
     metrics::histogram!(
-        "quarrel_inference_duration_seconds",
+        quarrel_observability::metrics::INFERENCE_DURATION,
         "model" => model.clone(),
         "operation" => "total"
     )
     .record(total.as_secs_f64());
-    metrics::histogram!("quarrel_time_to_first_token_seconds", "model" => model.clone())
-        .record(ttft.as_secs_f64());
+    metrics::histogram!(
+        quarrel_observability::metrics::TIME_TO_FIRST_TOKEN,
+        "model" => model.clone()
+    )
+    .record(ttft.as_secs_f64());
     let kv_tokens = u64::from(prompt_tokens) + u64::from(completion_tokens);
     metrics::gauge!(
-        "quarrel_kv_cache_blocks_used",
+        quarrel_observability::metrics::KV_CACHE_BLOCKS_USED,
         "model" => model.clone(),
         "pool" => "native"
     )
     .set(kv_tokens as f64);
     metrics::counter!(
-        "quarrel_kv_cache_lookups_total",
+        quarrel_observability::metrics::KV_CACHE_LOOKUPS,
         "model" => model.clone(),
         "pool" => "native"
     )
     .increment(1);
     if stopped_by_string {
         metrics::counter!(
-            "quarrel_sampling_rejections_total",
+            quarrel_observability::metrics::SAMPLING_REJECTIONS,
             "model" => model,
             "reason" => "stop_sequence"
         )

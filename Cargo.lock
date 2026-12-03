@@ -2058,6 +2058,7 @@ dependencies = [
  "quarrel-core",
  "quarrel-engine",
  "quarrel-gguf",
+ "quarrel-observability",
  "quarrel-runtime",
  "serde",
  "serde_json",
@@ -2172,6 +2173,7 @@ dependencies = [
  "prost",
  "quarrel-core",
  "quarrel-engine",
+ "quarrel-observability",
  "quarrel-simd",
  "serde",
  "serde_json",
@@ -2199,6 +2201,24 @@ dependencies = [
  "serde",
  "thiserror",
  "tracing",
+]
+
+[[package]]
+name = "quarrel-observability"
+version = "1.0.0"
+dependencies = [
+ "axum",
+ "metrics",
+ "metrics-exporter-prometheus",
+ "opentelemetry",
+ "opentelemetry-otlp",
+ "opentelemetry_sdk",
+ "thiserror",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -2239,13 +2259,11 @@ dependencies = [
  "futures",
  "metrics",
  "metrics-exporter-prometheus",
- "opentelemetry",
- "opentelemetry-otlp",
- "opentelemetry_sdk",
  "quarrel-api",
  "quarrel-core",
  "quarrel-flight",
  "quarrel-gguf",
+ "quarrel-observability",
  "quarrel-runtime",
  "serde",
  "serde_json",
@@ -2256,8 +2274,6 @@ dependencies = [
  "tower",
  "tower-http",
  "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber",
  "utoipa",
 ]
 

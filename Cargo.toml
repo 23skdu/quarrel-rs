@@ -12,6 +12,7 @@ members = [
     "crates/quarrel-engine",
     "crates/quarrel-flight",
     "crates/quarrel-gguf",
+    "crates/quarrel-observability",
     "crates/quarrel-oracle",
     "crates/quarrel-runtime",
     "crates/quarrel-server",
@@ -34,6 +35,7 @@ quarrel-core = { path = "crates/quarrel-core", version = "1.0.0" }
 quarrel-engine = { path = "crates/quarrel-engine", version = "1.0.0" }
 quarrel-flight = { path = "crates/quarrel-flight", version = "1.0.0" }
 quarrel-gguf = { path = "crates/quarrel-gguf", version = "1.0.0" }
+quarrel-observability = { path = "crates/quarrel-observability", version = "1.0.0" }
 quarrel-runtime = { path = "crates/quarrel-runtime", version = "1.0.0" }
 quarrel-server = { path = "crates/quarrel-server", version = "1.0.0" }
 quarrel-backend-cuda = { path = "crates/quarrel-backend-cuda", version = "1.0.0" }

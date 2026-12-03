@@ -362,7 +362,7 @@ impl InferenceService {
         );
         if text.stopped {
             metrics::counter!(
-                "quarrel_sampling_rejections_total",
+                quarrel_observability::metrics::SAMPLING_REJECTIONS,
                 "model" => model.as_str().to_owned(),
                 "reason" => "stop_sequence"
             )
@@ -1288,7 +1288,7 @@ impl InferenceService {
         );
         if text.stopped {
             metrics::counter!(
-                "quarrel_sampling_rejections_total",
+                quarrel_observability::metrics::SAMPLING_REJECTIONS,
                 "model" => model.as_str().to_owned(),
                 "reason" => "stop_sequence"
             )
@@ -1621,7 +1621,7 @@ impl InferenceService {
         let model_label = model.as_str().to_owned();
         if !ids.is_empty() {
             metrics::counter!(
-                "quarrel_inference_tokens_total",
+                quarrel_observability::metrics::INFERENCE_TOKENS,
                 "model" => model_label.clone(),
                 "operation" => "prefill"
             )
@@ -1629,23 +1629,29 @@ impl InferenceService {
         }
         if !tokens.is_empty() {
             metrics::counter!(
-                "quarrel_inference_tokens_total",
+                quarrel_observability::metrics::INFERENCE_TOKENS,
                 "model" => model_label.clone(),
                 "operation" => "decode"
             )
             .increment(tokens.len() as u64);
             let secs = elapsed.as_secs_f64().max(1e-6);
-            metrics::gauge!("quarrel_decode_tokens_per_second", "model" => model_label.clone())
-                .set(tokens.len() as f64 / secs);
+            metrics::gauge!(
+                quarrel_observability::metrics::DECODE_TOKENS_PER_SECOND,
+                "model" => model_label.clone()
+            )
+            .set(tokens.len() as f64 / secs);
         }
         metrics::histogram!(
-            "quarrel_inference_duration_seconds",
+            quarrel_observability::metrics::INFERENCE_DURATION,
             "model" => model_label.clone(),
             "operation" => "total"
         )
         .record(elapsed.as_secs_f64());
-        metrics::histogram!("quarrel_time_to_first_token_seconds", "model" => model_label)
-            .record(elapsed.as_secs_f64());
+        metrics::histogram!(
+            quarrel_observability::metrics::TIME_TO_FIRST_TOKEN,
+            "model" => model_label
+        )
+        .record(elapsed.as_secs_f64());
         Ok(tokens)
     }
 
@@ -2391,14 +2397,22 @@ struct ActiveStreamGuard {
 
 impl ActiveStreamGuard {
     fn new(model: String) -> Self {
-        metrics::gauge!("quarrel_sse_streams_active", "model" => model.clone()).increment(1.0);
+        metrics::gauge!(
+            quarrel_observability::metrics::SSE_STREAMS_ACTIVE,
+            "model" => model.clone()
+        )
+        .increment(1.0);
         Self { model }
     }
 }
 
 impl Drop for ActiveStreamGuard {
     fn drop(&mut self) {
-        metrics::gauge!("quarrel_sse_streams_active", "model" => self.model.clone()).decrement(1.0);
+        metrics::gauge!(
+            quarrel_observability::metrics::SSE_STREAMS_ACTIVE,
+            "model" => self.model.clone()
+        )
+        .decrement(1.0);
     }
 }
 
