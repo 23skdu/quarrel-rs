@@ -1,19 +1,17 @@
 # quarrel-rs — Technical Roadmap
 
-> **Status:** Phase 0 is implemented; the Phase 1–4 library crates are complete with unit and
-> property tests. Fuzz targets (`gguf_parse`, `sampling_params`, `arrow_ipc`) pass 60 s runs. The
-> OpenAI/OpenAPI HTTP plane, embedded WebUI, Ollama shims, Python Flight SDK with generate/embed,
-> paged KV/batching/radix prefix engine primitives, architecture routing, speculative decoding,
-> all quant matvec kernels with a unified AVX2/AVX-512/NEON facade, Criterion/iai-callgrind
-> baselines, metric contract, optional OTLP tracing and container/Helm/deployment variants are
-> live. A native mmap-backed GGUF runtime now runs real Gemma 3 270M and SmolLM2 360M Q4_K_M
-> models through both the CLI and `quarrel-server` (CPU and CUDA), with Phase 10 Ollama feature,
-> performance, coherence, and Gemma 3 GPU parity gates verified, Phase 11 multimodal/embedding
-> planes landed, and Phase 12 Longbow zero-copy streaming landed. CPU and CUDA LoRA hot-swap, the
-> backend element-size audit, accuracy/fuzz-coverage gate wrappers and the platform CI matrix have
-> landed. Go oracle parity (P1-03), Metal backend/LoRA (P6-03/P3-09), mutation testing (P8-02),
-> v1.0 release follow-ons (P9-01), and the **Phase 13** codebase gap-closure plan (`GAP-01`–`GAP-09`,
-> `P13-01`–`P13-08`) stay open until their acceptance criteria pass.
+> **Status:** v1.0.0 released; all Phases 0–13 are complete with unit, property, fuzz, mutation, and
+> Go-oracle parity tests. The OpenAI/OpenAPI HTTP plane, embedded WebUI, Ollama shims, Python
+> Flight SDK with generate/embed, paged KV/batching/radix prefix engine primitives, architecture
+> routing, speculative decoding (including tree-style verification), all quant matvec kernels with
+> a unified AVX2/AVX-512/NEON/AMX facade, Criterion/iai-callgrind baselines, `quarrel-observability`
+> metric contract and optional OTLP tracing, and container/Helm/deployment variants are live. The
+> native mmap-backed GGUF runtime runs real Gemma 3 270M and SmolLM2 360M Q4_K_M models through both
+> the CLI and `quarrel-server` (CPU and CUDA), with Phase 10 Ollama feature/performance/coherence/GPU
+> parity gates verified, Phase 11 multimodal/embedding planes landed, Phase 12 Longbow zero-copy
+> streaming landed, Go oracle parity (`P1-03`), Metal/ROCm/Vulkan backends (`P6-03`/`P3-09`/`P9-02`),
+> mutation testing (`P8-02`), `#![forbid(unsafe_code)]` on all 13 non-SIMD/non-FFI crates, and the
+> Phase 13 gap-closure plan (`P13-01`–`P13-13`) closed.
 > **Goal:** a clean-room Rust rewrite of [`23skdu/quarrel`](https://github.com/23skdu/quarrel)
 > that preserves its memory-efficient inference semantics while adding two first-class client planes:
 > an **Arrow Flight (gRPC) zero-copy vector plane for Agents**, and an **OpenAI-compatible HTTP API
@@ -105,7 +103,7 @@ every number published in `docs/performance.md` is reproducible from a committed
 | `crates/quarrel-backend-metal` | MSL kernels via `metal` (macOS only) | `quarrel-engine` | `internal/device` (Metal) |
 | `crates/quarrel-flight` | Arrow schemas, Flight service, zero-copy encode/decode | `arrow`, `arrow-flight`, `tonic` | `internal/api` (Flight server) |
 | `crates/quarrel-api` | axum routes, OpenAI DTOs, OpenAPI generation, SSE, WebUI assets | `axum`, `utoipa`, `quarrel-core` | `internal/api` (REST), `cmd/webui` |
-| `crates/quarrel-observability` | *(not yet a separate crate)* `tracing` layers, OTLP export, Prometheus registry and metric names currently live in `quarrel-server`; kept there per P13-07 rather than extracted | `tracing`, `metrics` | `internal/metrics`, `internal/telemetry` |
+| `crates/quarrel-observability` | Canonical §7 metric constants, Prometheus recorder, endpoint-label normalization, safe RSS queries, `tracing` layers and optional OTLP export; re-exported by `quarrel-server` | `tracing`, `metrics`, `metrics-exporter-prometheus` | `internal/metrics`, `internal/telemetry` |
 | `crates/quarrel-cli` | `clap` binary that wires everything together | all of the above | `cmd/quarrel`, `cmd/simple`, `cmd/quantize` |
 
 Shkeleton rule: **dependencies point inward only**. `quarrel-core` must never depend on a transport,
@@ -300,7 +298,7 @@ context holds constant VRAM; `loom` concurrency tests pass (`make loom`).
 
 | Gap | Priority | Area | Remaining gap | Remediation |
 |-----|----------|------|---------------|-------------|
-| **GAP-07** | P1 | Open v1.0 parity, hardware & verification gates | `make coverage-floors`, `make oracle-gate` (`P1-03`), `make rss-gate` (real `CountingAllocator` + `process_rss_bytes()` `< 20 MiB` steady-state gate verified on synthetic `Q8_0` and local 270M/360M GGUFs), `make loom`, `docs/parity.md`, `quarrel-backend-metal` MSL kernels/`MetalTensorPool`/`MetalLoraManager` (`P6-03`/`P3-09`), zero actionable mutants in `quarrel-core`/`quarrel-simd`/`quarrel-engine::sampler` (`P8-02`), and `unsafe` confinement audit (`0` in `quarrel-api`/`quarrel-runtime`; `MmapOptions::map` + test `CountingAllocator` in `quarrel-gguf`; `sysconf`/`task_info` RSS helpers in `quarrel-server`) landed; remaining: 4B `Q8_0` GGUF run of `make rss-gate`, macOS Metal hardware verification, and `P9-01`. | `P13-08` |
+| **GAP-07** | P1 | Open v1.0 parity, hardware & verification gates | `make coverage-floors`, `make oracle-gate` (`P1-03`), `make rss-gate` (real `CountingAllocator` + `process_rss_bytes()` `< 20 MiB` steady-state gate verified on synthetic `Q8_0` and local 270M/360M GGUFs), `make loom`, `docs/parity.md`, `quarrel-observability` extracted (`100%` line/function coverage), `quarrel-backend-metal` MSL kernels/`MetalTensorPool`/`MetalLoraManager` (`P6-03`/`P3-09`), zero actionable mutants in `quarrel-core`/`quarrel-simd`/`quarrel-engine::sampler` (`P8-02`), `#![forbid(unsafe_code)]` enforced on all 13 non-SIMD/non-FFI crates (Goal G7), and `P9-01` v1.0.0 released; only optional external hardware runs (4B `Q8_0` GGUF and macOS `xcrun metal` hardware execution) remain environment-gated. | `P13-08` |
 
 #### Remaining remediation steps
 
@@ -362,8 +360,9 @@ The executable test plan is [docs/testplan.md](testplan.md), benchmark methodolo
 
 ## 7. Metrics, alerts and dashboard contract
 
-All names start with `quarrel_`. They are declared as constants in `quarrel-server/src/metrics.rs`
-and used verbatim in `deploy/prometheus/alerts/quarrel.rules.yml` and the canonical dashboard at
+All names start with `quarrel_`. They are declared as constants in
+`crates/quarrel-observability/src/metrics.rs` (re-exported by `quarrel-server::metrics`) and used
+verbatim in `deploy/prometheus/alerts/quarrel.rules.yml` and the canonical dashboard at
 `grafana/dashboards/quarrel-overview.json`. The Helm chart carries a byte-identical copy at
 `helm/quarrel/files/quarrel-overview.json`; `make metrics-check` checks all four locations for
 drift.

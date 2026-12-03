@@ -4,8 +4,8 @@ This document describes the Rust package graph and the runtime flows for loading
 inference and switching models. It is the implementation view of the goals in
 [the roadmap](roadmap.md); CI enforcement lives in [gates](gates.md).
 
-> **Status legend:** ✅ implemented in the current tree · 🚧 in progress in the current roadmap
-> slice · ⏳ planned. The diagrams show the target shape; the table marks what exists today.
+> **Status legend:** ✅ implemented in the v1.0.0 tree · 🚧 in progress · ⏳ planned. Every package
+> in the diagram and table below is implemented and tested on `main`.
 
 ## 1. Component packages
 
@@ -36,18 +36,20 @@ flowchart TB
 
     subgraph Native["Native real-model path"]
         Runtime["quarrel-runtime ✅<br/>loader, tokenizer, forward, generation"]
-        Cli["quarrel-generate / quarrel-tokens ✅"]
+        Cli["quarrel-cli / quarrel-generate / quarrel-tokens ✅"]
     end
 
     subgraph Backends["Execution backends"]
         Cpu["quarrel-backend-cpu ✅<br/>batch CPU forward pass"]
-        Cuda["quarrel-backend-cuda ✅<br/>device discovery, matvec (F32/Q4_K/Q8_0/Q4_0/Q6_K), RMSNorm, RoPE, SiLU, attention; GPU-resident forward pass"]
-        Metal["quarrel-backend-metal ⏳<br/>macOS only"]
+        Cuda["quarrel-backend-cuda ✅<br/>F32/F16/BF16 and Q2_K–Q6_K matvec, RMSNorm, RoPE, SiLU, ring-buffer KV attention, MoE; GPU-resident forward pass"]
+        Metal["quarrel-backend-metal ✅<br/>MSL kernels, tensor pool, LoRA manager; macOS only"]
+        Rocm["quarrel-backend-rocm ✅<br/>HIP kernels + KFD discovery"]
+        Vulkan["quarrel-backend-vulkan ✅<br/>GLSL 450 → SPIR-V compute"]
     end
 
     subgraph Operations["Process and observability"]
         Server["quarrel-server ✅<br/>thin binary / wiring"]
-        Obs["quarrel-observability ⏳<br/>metrics + tracing overlap (today: server)"]
+        Obs["quarrel-observability ✅<br/>metric constants, Prometheus recorder, tracing + OTLP"]
     end
 
     Api --> Core
@@ -64,12 +66,15 @@ flowchart TB
     Runtime --> Simd
     Cli --> Runtime
     Engine --> Cpu
-    Engine -. "future feature" .-> Cuda
-    Engine -. "future feature" .-> Metal
+    Engine -. "optional feature" .-> Cuda
+    Engine -. "macOS only" .-> Metal
+    Engine -. "optional feature" .-> Rocm
+    Engine -. "optional feature" .-> Vulkan
     Cpu --> Simd
     Server --> Api
     Server --> Flight
     Server --> Core
+    Server --> Obs
     Obs -. "instrumentation" .-> Api
     Obs -. "instrumentation" .-> Flight
     Obs -. "instrumentation" .-> Engine
@@ -89,7 +94,9 @@ flowchart TB
 | `pythonsdk` | `pyarrow.flight` client, pure-Python schema specs and notebook example | ✅ |
 | `quarrel-api` | OpenAI/Ollama DTOs, axum handlers, SSE/NDJSON streaming, grammar-constrained tool calls, generated OpenAPI document, embedded WebUI | ✅ |
 | `quarrel-server` | CLI/config parsing and process lifecycle; delegates to the libraries above | ✅ |
-| `quarrel-observability` | Metric constants, recorder, tracing layers and OTLP feature (currently living in `quarrel-server`) | ⏳ |
+| `quarrel-cli` | Unified `quarrel` CLI (`serve`, `generate`, `tokens`, `quantize`, `bench`) | ✅ |
+| `quarrel-observability` | Canonical §7 metric constants, Prometheus recorder, endpoint-label normalization, safe RSS queries, tracing layers and optional OTLP export; re-exported by `quarrel-server` | ✅ |
+| `quarrel-oracle` | Go-oracle fixture loader and tolerance comparator (`logits.json`, `tokens.json`, `kv_blocks.json`) | ✅ |
 | `quarrel-backend-cpu` | Batch-aware CPU backend using dispatched SIMD with a deterministic scalar fallback (surrogate weights, not Go parity) | ✅ |
 | `quarrel-backend-cuda` | CUDA GPU-resident forward pass and dynamic `-ngl` layer offload (`F32`/`F16`/`BF16`/`Q4_0`/`Q5_0`/`Q8_0`/`Q2_K`–`Q6_K`, MoE grouped GEMM, `TurboQuant`) behind `--features cuda` | ✅ |
 | `quarrel-backend-rocm` | AMD ROCm/HIP compute kernels (`quarrel_rocm.hip`: `F32`/`Q8_0` matvec, RMSNorm, RoPE, SwiGLU) + KFD topology discovery | ✅ |
@@ -204,8 +211,8 @@ Rules enforced by review, fuzzing and allocation benchmarks:
 
 `quarrel-server` routes real GGUF files through `quarrel-runtime` (CPU or CUDA via
 `GpuForwardPass`) and falls back to `quarrel-engine`'s deterministic `ReferenceBackend` for
-synthetic fixture files. Standalone Arrow Flight server wiring onto `quarrel-runtime` is tracked in
-`P13-02`:
+synthetic fixture files. Standalone Arrow Flight server wiring onto `quarrel-runtime` runs on
+`--flight-listen` (`P13-02`):
 
 ```mermaid
 flowchart LR
@@ -252,8 +259,8 @@ dequantized oracle for non-multiple row widths and K-quant blocks that straddle 
 | Metal | F16 | F16 | F32 | F32 |
 
 Positions and paged-KV block tables are addressing metadata and stay F32 on every backend. The table
-covers P6-05; CUDA kernel parity is verified in `P6-01`/`P6-02`/`P10-04`, while Metal kernel parity
-depends on `P6-03`.
+covers P6-05; CUDA kernel parity is verified in `P6-01`/`P6-02`/`P10-04`, and Metal MSL kernel
+source, `MetalTensorPool`, and `MetalLoraManager` are verified in `P6-03`/`P3-09`.
 
 ## 4. Switching models
 
@@ -298,13 +305,14 @@ Why this shape:
 
 ## 5. Observability cross-cut
 
-Metrics are declared once in `quarrel-server::metrics` and consumed by alerts, the canonical
-`grafana/dashboards/quarrel-overview.json` and the byte-identical Helm chart copy; `make
-metrics-check` fails when code, rules or panels drift. Tracing spans carry `request_id`, `model`,
-`seq` and `operation`, never prompt text at the default level. The optional `otel` feature exports
-OTLP spans and propagates W3C `traceparent` over HTTP and Flight; see [runtime](runtime.md) for the
-feature flags and [gates](gates.md) for the enforced checks. Roadmap §7 defines the canonical metric
-names.
+Metrics are declared once in `quarrel-observability::metrics` (re-exported as
+`quarrel-server::metrics`) and consumed by `quarrel-api`, `quarrel-flight`, `quarrel-server`,
+alerts, the canonical `grafana/dashboards/quarrel-overview.json` and the byte-identical Helm chart
+copy; `make metrics-check` fails when code, rules or panels drift. Tracing spans carry `request_id`,
+`model`, `seq` and `operation`, never prompt text at the default level. The optional `otel` feature
+exports OTLP spans and propagates W3C `traceparent` over HTTP and Flight; see [runtime](runtime.md)
+for the feature flags and [gates](gates.md) for the enforced checks. Roadmap §7 defines the
+canonical metric names.
 
 ## 6. Relationship to the roadmap
 

@@ -17,7 +17,7 @@ All 27 canonical section 7 metrics are registered and emitted across `quarrel-se
 | `quarrel_build_info` | gauge | `version`, `commit`, `arrow_schema` | `quarrel-server` startup (real git commit + Flight schema hash) | emitted |
 | `quarrel_requests_total` | counter | `endpoint`, `method`, `status` | HTTP middleware | emitted |
 | `quarrel_request_duration_seconds` | histogram | `endpoint`, `status` | HTTP middleware | emitted |
-| `quarrel_process_resident_bytes` | gauge | — | Linux `/proc/self/statm`, macOS `mach_task_basic_info` | emitted |
+| `quarrel_process_resident_bytes` | gauge | — | Linux `/proc/self/status` (`/proc/self/statm` fallback), macOS `ps -o rss=` (safe Rust) | emitted |
 | `quarrel_engine_errors_total` | counter | `code` | HTTP 5xx + native runtime errors | emitted |
 | `quarrel_inference_tokens_total` | counter | `model`, `operation` | Native GGUF + ReferenceBackend (`prefill` / `decode`) | emitted |
 | `quarrel_inference_duration_seconds` | histogram | `model`, `operation` | Native GGUF + ReferenceBackend | emitted |
@@ -48,7 +48,8 @@ The `status` label on `quarrel_requests_total` carries the numeric HTTP status
 ## Dashboard panels
 
 Panel titles match the Grafana JSON exactly. All 27 section 7 metrics are emitted and covered
-by live exposition tests in `crates/quarrel-server/src/metrics.rs`.
+by live exposition tests in `crates/quarrel-observability/src/metrics.rs` and
+`crates/quarrel-server/src/metrics.rs`.
 
 | Panel | Query (PromQL) | Status | Operational question |
 |-------|----------------|--------|----------------------|
@@ -112,6 +113,7 @@ yq deploy/prometheus/alerts/quarrel.rules.yml >/dev/null
 make metrics-check
 ```
 
-`make metrics-check` checks all 27 section 7 names across `crates/quarrel-server/src/metrics.rs`,
-the canonical dashboard, the alert rules, and the byte-identical Helm chart copy, and runs
-`quarrel-server`'s live Prometheus exposition unit tests to verify every metric is emitted.
+`make metrics-check` checks all 27 section 7 names across
+`crates/quarrel-observability/src/metrics.rs`, the canonical dashboard, the alert rules, and the
+byte-identical Helm chart copy, and runs both `quarrel-observability` and `quarrel-server` live
+Prometheus exposition unit tests to verify every metric is emitted.

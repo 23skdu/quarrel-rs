@@ -25,7 +25,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install security tools
         run: cargo install cargo-audit cargo-deny --locked
+      - name: Install markdownlint
+        run: npm install -g markdownlint-cli
       - run: make fmt-check
+      - run: make docs-lint
       - run: make fuzz-fmt-check
       - run: make precommit
       - run: make lint

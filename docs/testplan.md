@@ -19,8 +19,8 @@ In scope: all workspace crates, the fuzz harness, the Go benchtool, the Python d
 SDK, container
 images, Helm chart and monitoring assets.
 
-Out of scope for v1.0: multi-GPU tensor parallelism, Vulkan/ROCm/WebGPU backends and the
-Python inference rewrite listed in roadmap §1.2.
+Out of scope for v1.0: multi-GPU tensor parallelism and the Python inference rewrite listed in
+roadmap §1.2.
 
 ## 2. Test levels
 
@@ -46,7 +46,7 @@ Enforced by `make coverage-floors`:
 
 | Area | Minimum line coverage |
 |------|-----------------------|
-| `quarrel-core`, `quarrel-gguf`, `quarrel-simd` | 85 % |
+| `quarrel-core`, `quarrel-gguf`, `quarrel-simd`, `quarrel-observability` | 85 % |
 | `quarrel-engine`, `quarrel-api`, `quarrel-server` | 80 % |
 | `quarrel-runtime`, `quarrel-flight` | 70 % |
 | `quarrel-backend-cuda` | 60 % |

@@ -65,8 +65,13 @@ The Go oracle fixtures live under `tests/oracle/` and are verified by
   passes on synthetic `Q8_0` GGUF and local real models (`smollm2-360m-q4_k_m.gguf`: `5.0 MiB`
   steady-state heap, `gemma-3-270m-it-q4_k_m.gguf`: `1.1 MiB` steady-state heap); running against
   a 4B `Q8_0` GGUF (`q8_0-4b.gguf` / `QUARREL_RSS_MODEL`) requires local 4B weights (`QUARREL_MODEL_DIR`).
-- `make coverage-floors` verified locally (`quarrel-core/gguf/simd >= 85%`, `quarrel-engine/api/server >= 80%`,
+- `make coverage-floors` verified locally (`quarrel-core/gguf/simd/observability >= 85%` with
+  `quarrel-observability` at `100.00%`, `quarrel-engine/api/server >= 80%`,
   `quarrel-runtime/flight >= 70%` at `75.46%`, `quarrel-backend-cuda >= 60%` at `77.62%`).
+- `#![forbid(unsafe_code)]` is enforced at compile time and by unit tests across all 13 non-SIMD/non-FFI
+  crates (`quarrel-api`, `quarrel-backend-cpu`, `quarrel-backend-metal`, `quarrel-backend-rocm`,
+  `quarrel-backend-vulkan`, `quarrel-cli`, `quarrel-core`, `quarrel-engine`, `quarrel-flight`,
+  `quarrel-observability`, `quarrel-oracle`, `quarrel-runtime`, `quarrel-server`).
 
 ## 7. Reproduction
 

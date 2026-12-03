@@ -16,6 +16,9 @@ COMPOSE ?= $(DOCKER) compose
 JQ ?= jq
 YQ ?= yq
 VALGRIND ?= valgrind
+MARKDOWNLINT ?= markdownlint
+MARKDOWN_GLOBS := README.md 'docs/**/*.md' 'api/**/*.md' 'pythonsdk/README.md' \
+	'helm/quarrel/README.md' 'fuzz/README.md' 'benches/baselines/README.md' 'tests/oracle/README.md'
 IAI_RUNNER ?= iai-callgrind-runner
 IAI_VERSION ?= 0.16.1
 IAI_MANIFEST := benches/iai/Cargo.toml
@@ -31,7 +34,7 @@ DOCKER_BUILD_ARGS ?= --build-arg VERSION=$(VERSION) --build-arg REVISION=$(REVIS
 	--build-arg SOURCE_DATE_EPOCH=$(SOURCE_DATE_EPOCH)
 
 BREW_TOOLS := cargo-nextest cargo-deny cargo-audit bacon cargo-llvm-cov cargo-edit \
-	cargo-mutants cargo-bloat cargo-outdated taplo yq jq shellcheck helm
+	cargo-mutants cargo-bloat cargo-outdated taplo yq jq shellcheck helm markdownlint-cli
 CARGO_TOOLS := cargo-fuzz cargo-udeps cargo-geiger
 MIRI_TOOLCHAIN := nightly
 FUZZ_TARGETS := gguf_parse sampling_params arrow_ipc turboquant oracle_fixture chat_template runtime_lora media_decode
@@ -53,7 +56,7 @@ define require_iai_tools
 endef
 
 .PHONY: help tools tools-brew tools-cargo tools-miri check-tools makehooks unmakehooks precommit \
-	build build-release run test test-unit test-benchtool nextest fmt fmt-check lint audit deny \
+	build build-release run test test-unit test-benchtool nextest fmt fmt-check docs-lint lint audit deny \
 	security shellcheck test-pythonsdk \
 	coverage coverage-floors bench bench-iai bench-iai-baseline bench-iai-compare \
 	bench-criterion-baseline bench-criterion-compare bench-baselines \
@@ -165,6 +168,11 @@ fmt:
 ## Fail if any file is not rustfmt-clean
 fmt-check:
 	$(CARGO) fmt --all -- --check
+
+## Fail if any user-facing Markdown document violates the repository lint rules
+docs-lint:
+	@command -v $(MARKDOWNLINT) >/dev/null 2>&1 || { echo "$(MARKDOWNLINT) is required: npm install -g markdownlint-cli"; exit 1; }
+	$(MARKDOWNLINT) $(MARKDOWN_GLOBS)
 
 ## Clippy with warnings denied across all targets
 lint:
@@ -494,7 +502,7 @@ links:
 	@echo "grafana:    http://localhost:3000"
 
 ## Full local gate sequence used by CI
-ci: fmt-check fuzz-fmt-check lint test test-pythonsdk security openapi-check metrics-check helm-lint container-check
+ci: fmt-check docs-lint fuzz-fmt-check lint test test-pythonsdk security openapi-check metrics-check helm-lint container-check
 	$(COMPOSE) config --quiet
 
 ## Release gate: every roadmap item is P0 and must be complete (see docs/roadmap.md §1.3)

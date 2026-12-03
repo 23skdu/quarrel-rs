@@ -46,7 +46,7 @@ The committed convenience workflow `.github/workflows/ci.yml` has six jobs:
 
 | Job | Steps | Rationale |
 |-----|-------|-----------|
-| `rust` | `make fmt-check`, `make fuzz-fmt-check`, `make precommit`, `make lint`, `make test`, `make security`, `make openapi-check`, `make metrics-check` | Source, tests, supply chain and API contract |
+| `rust` | `make fmt-check`, `make docs-lint`, `make fuzz-fmt-check`, `make precommit`, `make lint`, `make test`, `make security`, `make openapi-check`, `make metrics-check` | Source, documentation, tests, supply chain and API contract |
 | `charts` | `make helm-lint`, `make helm-template`, `docker compose config --quiet` | Deployment artefacts are valid YAML and render cleanly |
 | `containers` | `make container-check` | All three Dockerfile variants stay lint-clean without building them |
 | `tooling` | `make test-benchtool`, benchtool dry-run | The Go/Python test tooling itself is tested like any other code |
@@ -61,6 +61,8 @@ deliberately excluded from bot automation because the MSRV is pinned in `rust-to
 ### 3.1 Source and style
 
 - `make fmt-check` — `cargo fmt --all -- --check`; no unformatted Rust enters `main`.
+- `make docs-lint` — `markdownlint` over `README.md`, `docs/`, `api/`, and the SDK/deployment
+  Markdown files using `.markdownlint.json`.
 - `make lint` — `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`.
   Any warning is an error, including redundant documentation attributes and needless returns.
 - `make test` — `cargo nextest run --workspace --locked` when `cargo-nextest` is installed, with a
@@ -110,7 +112,7 @@ contract bump and regenerated fixtures, not a test edit that blindly accepts new
 
 | Area | Floor |
 |------|-------|
-| `quarrel-core`, `quarrel-gguf`, `quarrel-simd` | 85 % lines |
+| `quarrel-core`, `quarrel-gguf`, `quarrel-simd`, `quarrel-observability` | 85 % lines |
 | `quarrel-engine` | 80 % lines |
 | `quarrel-api` / `quarrel-server` | 80 % lines |
 | `quarrel-runtime` / `quarrel-flight` | 70 % lines |
@@ -180,6 +182,7 @@ A `v*` tag is eligible for release only when:
 
 ```bash
 make precommit          # same checks as the git hook
+make docs-lint          # Markdown documentation lint
 make ci                 # full local PR gate set, including Python SDK and compose
 make test-pythonsdk     # Python Flight SDK suite (pyarrow cases skip when unavailable)
 make test-benchtool     # Go + Python tooling tests

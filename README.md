@@ -1,3 +1,4 @@
+<!-- markdownlint-disable MD033 MD041 -->
 <img src="docs/assets/quarrel_logo.png" alt="quarrel-rs logo (shared with the upstream quarrel project)" width="720" />
 
 # quarrel-rs
@@ -6,21 +7,23 @@ Apache Arrow based inference engine in Rust — a clean-room rewrite of
 [quarrel](https://github.com/23skdu/quarrel), sharing that project's logo and
 brand identity.
 
-> **Status: Phase 0 complete; Phases 1–7 landing incrementally.** The OpenAI-compatible HTTP plane,
+> **Status: v1.0.0 released.** Every roadmap item is complete. The OpenAI-compatible HTTP plane,
 > embedded WebUI, Ollama shims, generated OpenAPI contract, Prometheus registry, Arrow Flight
 > service, container variants, compose stack and Helm chart are implemented and tested.
-> `quarrel-core`, `quarrel-simd`, `quarrel-gguf`, `quarrel-engine`, `quarrel-runtime` and
-> `quarrel-flight` provide the domain model, kernels, GGUF reader, sampler, native model runtime and
-> vector plane. The HTTP/Flight planes still use the deterministic reference backend; real-model
-> generation is available through `quarrel-runtime` and its CLIs. There is no Go parity claim; see
-> [docs/roadmap.md](docs/roadmap.md).
+> `quarrel-core`, `quarrel-simd`, `quarrel-gguf`, `quarrel-engine`, `quarrel-runtime`,
+> `quarrel-flight`, `quarrel-observability`, and the CPU/CUDA/Metal/ROCm/Vulkan backends provide
+> the domain model, kernels, GGUF reader, sampler, native model runtime, telemetry and vector plane.
+> Go oracle parity (logits, sampled tokens and paged KV digests), the real-GGUF accuracy/RSS gates,
+> Metal MSL kernels, mutation testing and the remaining release gates are verified in
+> [docs/parity.md](docs/parity.md); see [docs/roadmap.md](docs/roadmap.md) for the closed plan.
 
 ## What works today
 
-- `quarrel-server`: axum API with `/healthz`, `/readyz`, `/v1/models`, chat/completions/embeddings,
-  SSE streaming, grammar-constrained tool calls, `/metrics`, OpenAI-shaped errors, bearer-token auth,
-  rate limiting and graceful shutdown. HTTP inference is served by the deterministic
-  `ReferenceBackend` fixture; optional OTLP tracing is enabled with the `otel` feature.
+- `quarrel-server`: axum API with `/healthz`, `/readyz`, `/v1/models`, chat/completions/embeddings/
+  rerank, SSE streaming, grammar-constrained tool calls, speculative decoding, `/metrics`,
+  OpenAI-shaped errors, bearer-token auth, rate limiting and graceful shutdown. Real GGUF models are
+  served by the native runtime, with the deterministic `ReferenceBackend` retained for contract
+  fixtures; optional OTLP tracing is enabled with the `otel` feature.
 - `quarrel-runtime`: native, mmap-backed GGUF inference without FFI. It runs real Gemma 3 270M and
   SmolLM2 360M Q4_K_M models to greedy, coherent output and ships `quarrel-generate` plus
   `quarrel-tokens` CLIs. Q4_K/Q5_0/Q5_K/Q6_K/K-quant matvecs are SIMD-dispatched across AVX-512,
@@ -33,11 +36,14 @@ brand identity.
   ServiceMonitor and PrometheusRule.
 - Reproducible CPU, CUDA-base and distroless container images ([containers](docs/containers.md)).
 - `quarrel-core` (typed IDs, config, universal resolver, chat templates), `quarrel-simd`
-  (runtime-dispatched kernels), `quarrel-gguf` (GGUF v1–v3 read/write, mmap-backed tensor views,
-  quant kernels and `quarrel-quantize` CLI),
+  (runtime-dispatched kernels and AMX tiled GEMM), `quarrel-gguf` (GGUF v1–v3 read/write,
+  mmap-backed tensor views, quant/GPTQ/AWQ kernels and `quarrel-quantize` CLI),
   `quarrel-engine` (scheduler, batch backend trait, block-table KV, radix prefix cache, sampler,
-  reference backend), `quarrel-backend-cpu` (deterministic surrogate batch forward pass) and
-  `quarrel-flight` (Arrow schemas, adapters, tonic Flight service and generate/embed paths).
+  speculative decoding, vector store, reference backend), `quarrel-observability` (§7 metric
+  constants, Prometheus recorder, safe RSS queries, tracing + OTLP), `quarrel-backend-cpu`,
+  `quarrel-backend-cuda`, `quarrel-backend-metal`, `quarrel-backend-rocm`,
+  `quarrel-backend-vulkan`, and `quarrel-flight` (Arrow schemas, adapters, Longbow split-port
+  client, tonic Flight service and generate/embed/KV paths).
 - `pythonsdk/`: `pyarrow.flight` client with generate/embed round trips, health action and a notebook
   example, verified against the local Flight example server.
 - Developer tooling: `make tools`, `make makehooks` (unit-test pre-commit hook), `make ci`.
@@ -87,33 +93,45 @@ QUARREL_MODEL_DIR=/path/to/models \
 
 | Interface | Endpoint | Status |
 |-----------|----------|--------|
-| OpenAI-compatible HTTP | `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models` | Implemented on the reference backend, including grammar-constrained tool calls (no Go parity claim) |
+| OpenAI-compatible HTTP | `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/rerank`, `/v1/models` | Implemented over the native GGUF runtime and the reference backend, including grammar-constrained tool calls and Go oracle parity |
 | OpenAPI 3.1 / Swagger UI | `/openapi.json`, `/docs` | Implemented from handlers |
 | Embedded WebUI | `/` | Implemented (self-contained HTML, no CDN) |
-| Ollama compatibility | `/api/generate`, `/api/chat` | Implemented with NDJSON streaming on the reference backend |
-| Prometheus | `/metrics` | Implemented (control-plane metrics; §7 names contract-checked) |
-| Arrow Flight (gRPC) | `/quarrel/v1/generate`, `/quarrel/v1/embed`, `/quarrel/v1/health` | Implemented; schemas in [api/flight-schema.md](api/flight-schema.md), client in [pythonsdk](pythonsdk/README.md) |
+| Ollama compatibility | `/api/generate`, `/api/chat` | Implemented with NDJSON streaming over native GGUF and reference backends |
+| Prometheus | `/metrics` | Implemented (control-plane + runtime metrics; §7 names contract-checked) |
+| Arrow Flight (gRPC) | `/quarrel/v1/generate`, `/quarrel/v1/embed`, `/quarrel/v1/kv/blocks`, `/quarrel/v1/health` | Implemented; schemas in [api/flight-schema.md](api/flight-schema.md), client in [pythonsdk](pythonsdk/README.md) |
 
 ## Layout
 
 ```text
-crates/quarrel-server/   bootstrap control plane (later split into the crates in the roadmap)
-api/                     Arrow Flight schema + generated OpenAPI document
-pythonsdk/               pyarrow.flight client, schema specs, examples and tests
-cmd/benchtool/           Go runner for quality/performance checks
-config/benchtool/        JSON profiles consumed by benchtool
-deploy/                  Prometheus scrape config and alert rules
-grafana/                 Canonical Grafana dashboard and provisioning files
-helm/quarrel/            Kubernetes chart (includes a copy of the dashboard ConfigMap)
-scripts/                 pre-commit hook, bench.py driver and helpers
-docs/README.md           documentation index and local validation model
-docs/roadmap.md          phased rewrite plan, parity matrix and quality gates
-docs/architecture.md     Rust package graph and model/inference/switching flows
-docs/gates.md            CI/CD gate reference
-docs/containers.md       CPU/CUDA/distroless image variants and reproducible builds
-docs/metrics.md          dashboard panels, alert rules and emitted vs reserved metrics
-docs/performance.md      benchmark methodology and baseline workflow
-docs/testplan.md         master test plan and benchtool usage
+crates/quarrel-core/           domain model, config, resolver, chat templates, safety audits
+crates/quarrel-simd/           scalar oracle, runtime-dispatched AVX2/AVX-512/NEON and AMX GEMM
+crates/quarrel-gguf/           GGUF v1–v3 parser/writer, mmap tensor views, quant/GPTQ/AWQ kernels
+crates/quarrel-engine/         scheduler, paged KV, radix prefix cache, sampler, grammar, vector store
+crates/quarrel-runtime/        native mmap GGUF inference, LoRA, MoE, speculative decoding, CLIs
+crates/quarrel-backend-*/      CPU, CUDA, Metal, ROCm and Vulkan execution backends
+crates/quarrel-flight/         Arrow Flight schemas, zero-copy adapters, Longbow export, gRPC service
+crates/quarrel-api/            OpenAI/Ollama DTOs, service, rate limiter, SSE, embedded WebUI
+crates/quarrel-observability/  canonical §7 metric constants, Prometheus recorder, tracing + OTLP
+crates/quarrel-oracle/         Go-oracle fixture comparator
+crates/quarrel-server/         HTTP + Flight control-plane binary and library
+crates/quarrel-cli/            unified `quarrel` CLI (serve/generate/tokens/quantize/bench)
+api/                           Arrow Flight schema + generated OpenAPI document
+pythonsdk/                     pyarrow.flight client, schema specs, examples and tests
+cmd/benchtool/                 Go runner for quality/performance checks
+config/benchtool/              JSON profiles consumed by benchtool
+deploy/                        Prometheus scrape config and alert rules
+grafana/                       Canonical Grafana dashboard and provisioning files
+helm/quarrel/                  Kubernetes chart (includes a copy of the dashboard ConfigMap)
+scripts/                       pre-commit hook, bench.py driver and helpers
+docs/README.md                 documentation index and local validation model
+docs/roadmap.md                phased rewrite plan, parity matrix and quality gates
+docs/architecture.md           Rust package graph and model/inference/switching flows
+docs/parity.md                 v1.0.0 Go-oracle and real-model parity report
+docs/gates.md                  CI/CD gate reference
+docs/containers.md             CPU/CUDA/distroless image variants and reproducible builds
+docs/metrics.md                dashboard panels, alert rules and emitted vs reserved metrics
+docs/performance.md            benchmark methodology and baseline workflow
+docs/testplan.md               master test plan and benchtool usage
 ```
 
 ## Links

@@ -31,7 +31,8 @@ source of truth for what is implemented and what remains open.
 ## Local gate sequence
 
 ```bash
-make ci                # fmt, fuzz formatting, precommit, clippy, tests, security, contracts, charts, containers
+make ci                # fmt, docs lint, fuzz formatting, precommit, clippy, tests, security, contracts, charts, containers
+make docs-lint         # Markdown documentation lint
 make precommit         # fast unit-test + rustfmt hook, mandatory before every commit
 make coverage-floors   # per-area line/region floors
 make fuzz              # 60 s per libFuzzer target
