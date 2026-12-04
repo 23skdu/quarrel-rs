@@ -17,9 +17,12 @@ buffer.
 | `llama` / `smollm2` | `Architecture::Llama` | `SmolLM2-360M-Instruct-Q4_K_M.gguf` |
 | `gemma3` | `Architecture::Gemma3` | `gemma-3-270m-it-Q4_K_M.gguf` |
 
-The engine's architecture router additionally recognises Qwen2, Qwen3.5, Mistral, Gemma4, Phi-3 and
-Granite for KV/layout planning. Kernel dispatch covers every quantization used by common releases of
-those families; see [SIMD coverage](architecture.md#33-simd-kernel-coverage-by-family).
+The engine's architecture router additionally recognises Qwen2, Qwen3.5, Mistral, Gemma4, Phi-3,
+Granite, Nemotron (`nemotron-h`), Cosmos3-Edge (`cosmos3`), and Alpamayo 2 Edge (`alpamayo2`) for
+KV/layout planning and Llama-family forward execution. `KvCache::set_quant` supports `KvQuant::F32`,
+`KvQuant::Q8_0`, `KvQuant::Tq1_0` (2-bit TurboQuant), and `KvQuant::Tq2_0` (4-bit TurboQuant).
+Kernel dispatch covers every quantization used by common releases of those families; see
+[SIMD coverage](architecture.md#33-simd-kernel-coverage-by-family).
 
 ## Run generation
 

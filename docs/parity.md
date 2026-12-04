@@ -41,11 +41,13 @@ The Go oracle fixtures live under `tests/oracle/` and are verified by
 ## 4. Generation parity
 
 - Native runtime runs Llama, Mistral, Qwen2, Qwen3.5 (including hybrid SSM linear-attention),
-  Phi-3, Granite, Gemma 3, and Gemma 4 models, plus `MmprojProjector` CLIP/SigLIP vision/audio
-  projectors, `generate_with_grammar` / `generate_gpu_with_grammar`, `generate_speculative`
-  (including tree-style speculative decoding), multi-LoRA weighted batch fusion, MoE top-k
-  routing (CPU + CUDA `grouped_gemm_f32_dev_into`), GPTQ/AWQ 4-bit dequantizers, and
-  `generate_continuous_batch` (`SequenceScheduler` + `BlockTableKvCache`).
+  Phi-3, Granite, Nemotron, Cosmos3-Edge, Alpamayo 2 Edge, Gemma 3, and Gemma 4 models, plus
+  `MmprojProjector` CLIP/SigLIP vision/audio projectors, `KvQuant::{F32, Q8_0, Tq1_0, Tq2_0}`
+  quantized & TurboQuant KV cache (including sliding-window + attention sinks),
+  `generate_with_grammar` / `generate_gpu_with_grammar`, `generate_speculative` (including
+  tree-style speculative decoding), multi-LoRA weighted batch fusion, MoE top-k routing (CPU +
+  CUDA `grouped_gemm_f32_dev_into`), GPTQ/AWQ 4-bit dequantizers, and `generate_continuous_batch`
+  (`SequenceScheduler` + `BlockTableKvCache`).
 - Real Gemma 3 270M and SmolLM2 360M Q4_K_M models produce greedy, coherent output (`real_models`
   integration tests gated on `QUARREL_MODEL_DIR`).
 - `GpuForwardPass` produces bit-identical (within tolerance) logits to the CPU path for Llama,

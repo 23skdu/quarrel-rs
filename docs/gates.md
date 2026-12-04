@@ -136,7 +136,7 @@ These are not required for every commit, but are required before a release tag.
 
 | Gate | Command | Purpose |
 |------|---------|---------|
-| Fuzz | `make fuzz` | 60 s per target: `gguf_parse`, `sampling_params`, `arrow_ipc` |
+| Fuzz | `make fuzz` | 60 s per target across all 8 targets: `arrow_ipc`, `chat_template`, `gguf_parse`, `media_decode`, `oracle_fixture`, `runtime_lora`, `sampling_params`, `turboquant` |
 | Fuzz smoke | `make fuzz-smoke` | Short 5 s per target for PRs when enabled |
 | Fuzz coverage | `make fuzz-coverage` | Corpus coverage for fuzz targets, reported with `cargo fuzz coverage` |
 | Mutation | `make mutants` | `cargo mutants` on core, SIMD and sampler; no surviving mutants |

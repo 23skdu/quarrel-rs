@@ -256,73 +256,27 @@ Contract rules:
 
 ---
 
-## 4. Remaining open work
+## 4. Roadmap status & active work
 
-Completed phases (Phases 0, 2, 4, 5, 7, 8, 10, 11, 12, and closed items `P13-01`..`P13-07`,
-`P13-09`..`P13-13`) have been removed from the active checklist. Only open or partially
-implemented items remain below.
+Completed phases (Phases 0–16, including `P1-03`, `P3-09`, `P6-03`, `P9-01`, `P9-02`, `P13-01`..`P13-13`,
+`P14-01`..`P14-05`, `P15-01`..`P15-05`, and `P16-01`..`P16-05`) are closed; see
+[parity.md](parity.md) for verified results. Only the active Phase 17 checklist remains below.
 
-### Phase 1 — Oracle parity (closed)
+| Closed phase | Summary | Verification |
+|---|---|---|
+| Phases 0–12 | Core, GGUF, SIMD, engine, API, Flight, CUDA, Metal, observability, Helm, `v1.0.0` release, ROCm/Vulkan/AMX | `make ci`, `make oracle-gate`, `make accuracy-gate` |
+| Phase 13 (`GAP-01`..`09`) | Production wiring, `quarrel-observability`, `#![forbid(unsafe_code)]`, `rss-gate`, `coverage-floors` | `make coverage-floors`, `make rss-gate`, `make loom` |
+| Phase 14 (`P14-01`..`05`) | Miri gate, 8-target 60s fuzz suite, mutation survivors, external hardware docs, `cargo deny` | `make miri`, `make fuzz`, `make mutants`, `make security` |
+| Phase 15 (`P15-01`..`05`) | Multi-threaded matvec/GEMV, cache blocking, `KvQuant::{F32, Q8_0, Tq1_0, Tq2_0}`, `make bench-engines` | `cargo test --workspace --locked`, `make bench-iai` |
+| Phase 16 (`P16-01`..`05`) | Nvidia Nemotron architecture routing, GGUF layout, runtime forward pass, templates & resolver | `cargo test -p quarrel-engine -p quarrel-runtime --locked` |
 
-- [x] **P1-03** *(P0 · release blocker)* Real Go engine fixtures (`tests/oracle/{logits,tokens,kv_blocks}.json`)
-      recorded from upstream `github.com/23skdu/quarrel` (`CPUEngine`, `Sampler`, `PagedKVCache`) and
-      verified by `make oracle-gate` (`crates/quarrel-runtime/tests/oracle_parity.rs`).
+### Phase 17 — Cosmos3-Edge, Alpamayo 2 Edge & Raspberry Pi Zero (active)
 
-### Phase 3 — Engine core (closed)
-
-- [x] **P3-09** *(P0 · release blocker)* Metal-resident LoRA adapter merging (`MetalLoraManager` /
-      `MetalLoraAdapter` + `quarrel_lora_merge_f32` MSL kernel in `crates/quarrel-backend-metal`;
-      CPU merge-on-load and CUDA GPU-resident LoRA hot-swap also landed).
-
-**Acceptance:** end-to-end generation matches Go on the golden suite; 100k-token sliding-window
-context holds constant VRAM; `loom` concurrency tests pass (`make loom`).
-
-### Phase 6 — Hardware backends (closed)
-
-- [x] **P6-03** *(P0 · release blocker)* Metal backend (`crates/quarrel-backend-metal`: MSL compute
-      kernels in `shaders/quarrel_metal.metal`, `MetalTensorPool`, `MetalLoraManager`, and
-      `xcrun -sdk macosx metal` compilation gated to `target_os = "macos"`).
-
-### Phase 9 — v1.0 release and later
-
-- [x] **P9-01** *(P0 · release blocker)* Publish v1.0.0 with complete parity report (`docs/parity.md`) against upstream v0.3.0.
-- [x] **P9-02** *(P0 · release blocker)* Post-v1.0 follow-ons: AMD ROCm/HIP kernels (`crates/quarrel-backend-rocm`),
-      Vulkan GLSL/SPIR-V compute shaders (`crates/quarrel-backend-vulkan`), Intel AMX capability probe
-      & tiled BF16/INT8 GEMM (`crates/quarrel-simd/src/amx.rs`), multi-LoRA weighted batch fusion,
-      tree-style speculative decoding, sliding-window attention with sinks, adaptive `nprobe`, FP16 IVF,
-      MoE top-k + grouped GEMM, and GPTQ/AWQ 4-bit dequantizers.
-
-### Phase 13 — Remaining production wiring & parity gaps
-
-#### Open gap matrix
-
-| Gap | Priority | Area | Remaining gap | Remediation |
-|-----|----------|------|---------------|-------------|
-| **GAP-07** | P1 | Open v1.0 parity, hardware & verification gates | `make coverage-floors`, `make oracle-gate` (`P1-03`), `make rss-gate` (real `CountingAllocator` + `process_rss_bytes()` `< 20 MiB` steady-state gate verified on synthetic `Q8_0` and local 270M/360M GGUFs), `make loom`, `docs/parity.md`, `quarrel-observability` extracted (`100%` line/function coverage), `quarrel-backend-metal` MSL kernels/`MetalTensorPool`/`MetalLoraManager` (`P6-03`/`P3-09`), zero actionable mutants in `quarrel-core`/`quarrel-simd`/`quarrel-engine::sampler` (`P8-02`), `#![forbid(unsafe_code)]` enforced on all 13 non-SIMD/non-FFI crates (Goal G7), and `P9-01` v1.0.0 released; only optional external hardware runs (4B `Q8_0` GGUF and macOS `xcrun metal` hardware execution) remain environment-gated. | `P13-08` |
-
-#### Remaining remediation steps
-
-- [x] **P13-08** *(P0 · release blocker)* Close remaining v1.0 quality, platform, and release gates (`GAP-07`):
-      `make ci`, `make allocation-gate`, `make leak-gate`, `make coverage-floors`, `make oracle-gate`
-      (`P1-03`), `make loom`, `make mutants`, `make rss-gate` (synthetic `Q8_0` + 270M/360M real GGUFs),
-      `make accuracy-gate` (CPU + CUDA on RTX 4060), and `P6-03`/`P3-09`/`P9-01` landed; macOS
-      `xcrun metal` execution and 4B `Q8_0` `rss-gate` run remain external hardware-gated checks.
-
-**Acceptance:** all `make ci`, `make allocation-gate`, `make leak-gate`, `make coverage-floors`,
-`make oracle-gate`, `make loom`, and `make mutants` gates are green; `docs/parity.md` matches
-verified multi-architecture real-GGUF and Go-oracle runs.
-
----
-
-## 14. Deep gap closure (P0)
-
-- [x] **P14-01** *(P0 · release blocker)* Install and run Miri (`make miri`) on all unsafe/FFI-adjacent crates; fix or document any findings.
-- [x] **P14-02** *(P0 · release blocker)* Run the full 60-second fuzz suite (`make fuzz`) on all eight targets and add regression unit tests for any crashes.
-- [x] **P14-03** *(P0 · release blocker)* Eliminate remaining mutation survivors in `quarrel-core`, `quarrel-simd`, `quarrel-engine` (including `batch` and `grammar`) or classify them as equivalent in `.cargo/mutants.toml`.
-- [x] **P14-04** *(P0 · release blocker)* Run external hardware gates: 4B `Q8_0` RSS gate, macOS `xcrun metal` execution, and CUDA accuracy gate on RTX 4060.
-- [x] **P14-05** *(P0 · release blocker)* Resolve `cargo deny` duplicate-version warnings for `base64`, `getrandom`, `hashbrown`, `r-efi`, `rand_core`, and `syn`.
-
----
+- [x] **P17-01** *(P0 · release blocker)* Add Cosmos3-Edge and NVIDIA Alpamayo 2 Edge architecture routing and runtime support.
+- [ ] **P17-02** *(P0 · release blocker)* Audit 32-bit `usize` safety and pointer-width assumptions across `quarrel-core`, `quarrel-gguf`, and `quarrel-runtime` for ARMv6 (`arm-unknown-linux-gnueabihf` / Raspberry Pi Zero).
+- [ ] **P17-03** *(P0 · release blocker)* Ensure scalar fallback compiles cleanly on ARMv6 without NEON/AArch64 intrinsics.
+- [ ] **P17-04** *(P0 · release blocker)* Add low-RAM (512 MB) KV-cache/mmap limits and CLI flags for Raspberry Pi Zero deployment.
+- [ ] **P17-05** *(P0 · release blocker)* Add cross-compilation target (`make build-pi-zero`) and verification tests.
 
 ## 5. Go → Rust parity matrix
 
@@ -515,38 +469,3 @@ make ci
 [OpenAPI 3.1](https://spec.openapis.org/oas/v3.1.0) ·
 [Rust API guidelines](https://rust-lang.github.io/api-guidelines/) ·
 [Cargo book](https://doc.rust-lang.org/cargo/)
-
----
-
-## 15. Performance parity with llama.cpp/Ollama (P0)
-
-- [x] **P15-01** *(P0 · release blocker)* Multi-threaded matvec kernels: parallelize Q4_K/Q5_0/Q5_K/Q6_K/K-quant matvecs across CPU cores with work-stealing and deterministic reduction.
-- [x] **P15-02** *(P0 · release blocker)* Threaded GEMV: add a threaded GEMV path for decode and prefill with configurable thread count (`--threads`) and NUMA-aware scheduling.
-- [x] **P15-03** *(P0 · release blocker)* Better cache blocking: tune tile sizes and prefetching for L1/L2/L3 on x86_64 and AArch64; add iai-callgrind regression gates.
-- [x] **P15-04** *(P0 · release blocker)* Quantized attention: implement Q8/Q4 KV attention and fused dequant-attention kernels to reduce decode bandwidth.
-  - [x] **P15-04a** *(P0 · release blocker)* Add a quantized KV storage enum (`KvQuant::F32/F16/Q8_0/Q4_0`) and per-layer quantized buffers in `KvCache`.
-  - [x] **P15-04b** *(P0 · release blocker)* Implement Q8_0/Q4_0 KV append (quantize on write) with scale metadata.
-  - [x] **P15-04c** *(P0 · release blocker)* Implement dequant-on-read attention for Q8/Q4 KV and verify against f32 within tolerance.
-  - [x] **P15-04d** *(P0 · release blocker)* Add fused dequant-attention kernels and SIMD dispatch.
-  - [x] **P15-04e** *(P0 · release blocker)* Add config flag, tests, and benchmarks for quantized attention.
-- [x] **P15-05** *(P0 · release blocker)* HTTP/runtime benchmark harness: auto-discover models in `quarrel-server`, expose tok/s metrics, and add `make bench-engines` comparing against Ollama and llama.cpp.
-
----
-
-## 16. Nvidia Nemotron model family support (P0)
-
-- [x] **P16-01** *(P0 · release blocker)* Add Nemotron architecture routing and chat template presets in `quarrel-core` (architecture id, aliases, hybrid markers).
-- [x] **P16-02** *(P0 · release blocker)* Extend GGUF tensor-name mapping and matvec dispatch for Nemotron-specific quant layouts (including any custom block formats).
-- [x] **P16-03** *(P0 · release blocker)* Update native runtime forward pass and KV-cache geometry for Nemotron (attention, MoE, and sliding-window handling).
-- [x] **P16-04** *(P0 · release blocker)* Add tokenizer/chat-template tests and golden outputs for Nemotron variants.
-- [x] **P16-05** *(P0 · release blocker)* Add model-resolver fixtures and documentation for downloading/serving Nemotron GGUFs.
-
----
-
-## 17. Cosmos3-Edge, Alpamayo 2 Edge & Raspberry Pi Zero support (P0)
-
-- [x] **P17-01** *(P0 · release blocker)* Add Cosmos3-Edge and NVIDIA Alpamayo 2 Edge architecture routing and runtime support.
-- [ ] **P17-02** *(P0 · release blocker)* Audit 32-bit `usize` safety and pointer-width assumptions across `quarrel-core`, `quarrel-gguf`, and `quarrel-runtime` for ARMv6 (`arm-unknown-linux-gnueabihf` / Raspberry Pi Zero).
-- [ ] **P17-03** *(P0 · release blocker)* Ensure scalar fallback compiles cleanly on ARMv6 without NEON/AArch64 intrinsics.
-- [ ] **P17-04** *(P0 · release blocker)* Add low-RAM (512 MB) KV-cache/mmap limits and CLI flags for Raspberry Pi Zero deployment.
-- [ ] **P17-05** *(P0 · release blocker)* Add cross-compilation target (`make build-pi-zero`) and verification tests.

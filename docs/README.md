@@ -15,8 +15,10 @@ source of truth for what is implemented and what remains open.
 |----------|---------|
 | [roadmap.md](roadmap.md) | Phased plan, per-item status, parity matrix and acceptance criteria. Tick a row only when its criteria pass locally. |
 | [architecture.md](architecture.md) | Rust package graph, data flow, native runtime and the HTTP/Flight planes. |
+| [cli.md](cli.md) | Binaries (`quarrel-server`, `quarrel-generate`, `quarrel-tokens`, `quarrel-quantize`), flags and `QUARREL_*` env vars. |
 | [gates.md](gates.md) | What each gate checks and the exact local command that runs it. |
-| [runtime.md](runtime.md) | Native GGUF runtime, supported families/kernels and real-model golden checks. |
+| [parity.md](parity.md) | Upstream Go (`v0.3.0`) numerical, kernel, generation and Arrow Flight parity report. |
+| [runtime.md](runtime.md) | Native GGUF runtime, supported families/kernels, `KvQuant` and real-model golden checks. |
 
 ## Build and operate
 
