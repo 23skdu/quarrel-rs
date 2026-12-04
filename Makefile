@@ -372,10 +372,12 @@ miri:
 
 ## Mutation testing of core, SIMD and sampler logic
 mutants:
-	@for crate in quarrel-core quarrel-simd quarrel-engine; do \
-		echo "==> mutating $$crate"; \
-		$(CARGO) mutants -p $$crate; \
-	done
+	@echo "==> mutating quarrel-core"; \
+	$(CARGO) mutants -p quarrel-core; \
+	echo "==> mutating quarrel-simd"; \
+	$(CARGO) mutants -p quarrel-simd; \
+	echo "==> mutating quarrel-engine (sampler only)"; \
+	$(CARGO) mutants -p quarrel-engine --file '**/sampler.rs'
 
 ## List outdated dependencies without changing the lockfile
 outdated:

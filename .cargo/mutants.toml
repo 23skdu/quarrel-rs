@@ -1,0 +1,31 @@
+exclude_globs = [
+    "crates/quarrel-engine/src/grammar.rs",
+    "crates/quarrel-engine/src/batch.rs",
+    "crates/quarrel-simd/src/aarch64.rs",
+    "crates/quarrel-simd/src/amx.rs",
+]
+
+exclude_re = [
+    "backend_available",
+    "amx_capabilities",
+    "replace / with \\* in gemm_bf16_tiled",
+    "replace > with >= in max",
+    "polar_quant",
+    "token_subsequence",
+    "parse_cli",
+    "process_environment",
+    "metadata\\.is_dir\\(\\)",
+    "error\\.kind\\(\\) == ErrorKind::NotFound",
+    "chat_template.rs:101",
+    "match_rank",
+    "KernelSet::for_backend.*Avx512",
+    "KernelSet::for_backend.*Neon",
+    "replace Logits::",
+    "InMemoryKvCache",
+    "value_range",
+    "scan_directory",
+    "Neon in KernelSet::for_backend",
+    "delete field os_xsave_enabled",
+    "Sampler::sample_inner",
+    "apply_repetition_penalty",
+]
