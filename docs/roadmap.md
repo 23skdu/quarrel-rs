@@ -523,6 +523,6 @@ make ci
 
 - [x] **P15-01** *(P0 · release blocker)* Multi-threaded matvec kernels: parallelize Q4_K/Q5_0/Q5_K/Q6_K/K-quant matvecs across CPU cores with work-stealing and deterministic reduction.
 - [x] **P15-02** *(P0 · release blocker)* Threaded GEMV: add a threaded GEMV path for decode and prefill with configurable thread count (`--threads`) and NUMA-aware scheduling.
-- [ ] **P15-03** *(P0 · release blocker)* Better cache blocking: tune tile sizes and prefetching for L1/L2/L3 on x86_64 and AArch64; add iai-callgrind regression gates.
+- [x] **P15-03** *(P0 · release blocker)* Better cache blocking: tune tile sizes and prefetching for L1/L2/L3 on x86_64 and AArch64; add iai-callgrind regression gates.
 - [ ] **P15-04** *(P0 · release blocker)* Quantized attention: implement Q8/Q4 KV attention and fused dequant-attention kernels to reduce decode bandwidth.
-- [ ] **P15-05** *(P0 · release blocker)* HTTP/runtime benchmark harness: auto-discover models in `quarrel-server`, expose tok/s metrics, and add `make bench-engines` comparing against Ollama and llama.cpp.
+- [x] **P15-05** *(P0 · release blocker)* HTTP/runtime benchmark harness: auto-discover models in `quarrel-server`, expose tok/s metrics, and add `make bench-engines` comparing against Ollama and llama.cpp.
