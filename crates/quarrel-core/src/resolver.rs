@@ -345,7 +345,7 @@ fn scan_directory(
 
     for entry in sorted {
         let path = entry.path();
-        let metadata = match entry.metadata() {
+        let metadata = match fs::metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
             Err(error) => {
