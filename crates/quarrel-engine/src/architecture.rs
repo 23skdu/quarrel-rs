@@ -467,6 +467,51 @@ mod tests {
     }
 
     #[test]
+    fn routes_nemotron() {
+        let profile = assert_profile("nemotron", ArchitectureId::Nemotron, false, 1, 80, 128);
+        assert_eq!(profile.hybrid_marker, HybridMarker::None);
+        assert_eq!(profile.attention_stride, None);
+        assert_eq!(route("nemotron-h").expect("nemotron-h alias"), profile);
+        assert_eq!(route(" NEMOTRON_H ").expect("nemotron_h alias"), profile);
+    }
+
+    #[test]
+    fn routes_cosmos3_edge() {
+        let profile = assert_profile(
+            "cosmos3_edge",
+            ArchitectureId::Cosmos3Edge,
+            false,
+            1,
+            64,
+            128,
+        );
+        assert_eq!(profile.hybrid_marker, HybridMarker::None);
+        assert_eq!(profile.attention_stride, None);
+        assert_eq!(route("cosmos3-edge").expect("cosmos3-edge alias"), profile);
+        assert_eq!(route(" Cosmos3 ").expect("cosmos3 alias"), profile);
+    }
+
+    #[test]
+    fn routes_alpamayo2_edge() {
+        let profile = assert_profile(
+            "alpamayo2_edge",
+            ArchitectureId::Alpamayo2Edge,
+            false,
+            1,
+            64,
+            128,
+        );
+        assert_eq!(profile.hybrid_marker, HybridMarker::None);
+        assert_eq!(profile.attention_stride, None);
+        assert_eq!(
+            route("alpamayo2-edge").expect("alpamayo2-edge alias"),
+            profile
+        );
+        assert_eq!(route("alpamayo2").expect("alpamayo2 alias"), profile);
+        assert_eq!(route(" Alpamayo ").expect("alpamayo alias"), profile);
+    }
+
+    #[test]
     fn unknown_architecture_is_rejected() {
         assert!(matches!(
             route("wizardlm"),

@@ -186,7 +186,7 @@ pub fn matvec(
 /// Bytes per output row for a dtype.
 fn row_bytes(dtype: DType, cols: usize) -> Result<usize, GgufError> {
     let block = |block_size: usize, block_bytes: usize| -> Result<usize, GgufError> {
-        if cols % block_size != 0 {
+        if !cols.is_multiple_of(block_size) {
             return Err(GgufError::InvalidQuantArgument(
                 "cols not block-aligned".to_owned(),
             ));
@@ -1864,6 +1864,130 @@ mod tests {
             Err(GgufError::NonFiniteValue {
                 role: "weights",
                 index: 0,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn threaded_matvec_matches_single_threaded_across_dtypes_and_non_aligned_cols() {
+        // rows >= 64 triggers multi-threaded matvec; 130 is not a power of 2 or
+        // likely thread-count multiple, exercising uneven tail chunks.
+        const ROWS: usize = 130;
+        const UNALIGNED_COLS: usize = 37;
+        let input_unaligned: Vec<f32> = (0..UNALIGNED_COLS)
+            .map(|i| ((i % 11) as f32 - 5.0) * 0.125)
+            .collect();
+
+        let f32_vals: Vec<f32> = (0..ROWS * UNALIGNED_COLS)
+            .map(|i| ((i % 17) as f32 - 8.0) * 0.0625)
+            .collect();
+        let f32_w = f32_bytes(&f32_vals);
+        let f16_w = f16_bytes(&f32_vals);
+        let bf16_w = bf16_bytes(&f32_vals);
+
+        for (dtype, weights) in [
+            (DType::F32, f32_w.as_slice()),
+            (DType::F16, f16_w.as_slice()),
+            (DType::BF16, bf16_w.as_slice()),
+        ] {
+            let mut mt_out = vec![0.0f32; ROWS];
+            let mut st_out = vec![0.0f32; ROWS];
+            matvec(dtype, weights, &input_unaligned, &mut mt_out).unwrap();
+            matvec_one(dtype, weights, &input_unaligned, &mut st_out).unwrap();
+            assert_eq!(mt_out, st_out, "mismatch for {dtype:?}");
+        }
+
+        // 32-aligned quantized dtypes (Q8_0, Q4_0, Q5_0) with 64 columns.
+        const Q_COLS: usize = 64;
+        let q_input: Vec<f32> = (0..Q_COLS).map(|i| ((i % 9) as f32 - 4.0) * 0.25).collect();
+        let q8_w = q8_bytes(f16::from_f32(0.25), &vec![3i8; ROWS * Q_COLS]);
+        let q4_w = q4_bytes(f16::from_f32(0.5), &vec![-3i8; ROWS * Q_COLS]);
+        let mut q5_block = [0u8; Q5_0_BLOCK_BYTES];
+        q5_block[0..2].copy_from_slice(&f16::from_f32(0.5).to_le_bytes());
+        q5_block[2..6].copy_from_slice(&0x5555_5555u32.to_le_bytes());
+        q5_block[6..22].fill(0x21);
+        let q5_w = repeat_block(&q5_block, ROWS * (Q_COLS / BLOCK_ELEMENTS));
+
+        for (dtype, weights) in [
+            (DType::Q8_0, q8_w.as_slice()),
+            (DType::Q4_0, q4_w.as_slice()),
+            (DType::Q5_0, q5_w.as_slice()),
+        ] {
+            let mut mt_out = vec![0.0f32; ROWS];
+            let mut st_out = vec![0.0f32; ROWS];
+            matvec(dtype, weights, &q_input, &mut mt_out).unwrap();
+            matvec_one(dtype, weights, &q_input, &mut st_out).unwrap();
+            assert_eq!(mt_out, st_out, "mismatch for {dtype:?}");
+        }
+
+        // 256-aligned K-quants with rows = 65 (>= 64).
+        const K_ROWS: usize = 65;
+        let k_input: Vec<f32> = (0..QK_K).map(|i| ((i % 13) as f32 - 6.0) * 0.1).collect();
+        let k_one = f16::from_f32(1.0);
+        let k_zero = f16::from_f32(0.0);
+        let q2_w = repeat_block(
+            &q2_k_block(&[0x11u8; 16], &[0xe4u8; 64], k_one, k_zero),
+            K_ROWS,
+        );
+        let q4_w = repeat_block(
+            &q4_k_block(k_one, k_zero, &[0x10u8; 12], &[0x21u8; 128]),
+            K_ROWS,
+        );
+        let q6_w = repeat_block(
+            &q6_k_block(&[0x21u8; 128], &[0xedu8; 64], &[4i8; 16], k_one),
+            K_ROWS,
+        );
+        for (dtype, weights) in [
+            (DType::Q2_K, q2_w.as_slice()),
+            (DType::Q4_K, q4_w.as_slice()),
+            (DType::Q6_K, q6_w.as_slice()),
+        ] {
+            let mut mt_out = vec![0.0f32; K_ROWS];
+            let mut st_out = vec![0.0f32; K_ROWS];
+            matvec(dtype, weights, &k_input, &mut mt_out).unwrap();
+            matvec_one(dtype, weights, &k_input, &mut st_out).unwrap();
+            assert_eq!(mt_out, st_out, "mismatch for {dtype:?}");
+        }
+    }
+
+    #[test]
+    fn threaded_matvec_rejects_non_aligned_and_non_finite_errors() {
+        const ROWS: usize = 128;
+        let mut out = vec![0.0f32; ROWS];
+
+        // Non-32-aligned cols for Q8_0/Q4_0/Q5_0.
+        let bad_input_37 = vec![1.0f32; 37];
+        for dtype in [DType::Q8_0, DType::Q4_0, DType::Q5_0] {
+            assert!(matches!(
+                matvec(dtype, &[], &bad_input_37, &mut out),
+                Err(GgufError::InvalidQuantArgument(_))
+            ));
+        }
+
+        // 32-aligned but non-256-aligned cols for K-quants.
+        let bad_input_32 = vec![1.0f32; 32];
+        for dtype in [
+            DType::Q2_K,
+            DType::Q3_K,
+            DType::Q4_K,
+            DType::Q5_K,
+            DType::Q6_K,
+        ] {
+            assert!(matches!(
+                matvec(dtype, &[], &bad_input_32, &mut out),
+                Err(GgufError::InvalidQuantArgument(_))
+            ));
+        }
+
+        // Worker error propagation (NaN in a later row).
+        let mut vals = vec![1.0f32; ROWS * 37];
+        vals[(ROWS - 1) * 37 + 5] = f32::NAN;
+        let weights = f32_bytes(&vals);
+        assert!(matches!(
+            matvec(DType::F32, &weights, &bad_input_37, &mut out),
+            Err(GgufError::NonFiniteValue {
+                role: "weights",
                 ..
             })
         ));

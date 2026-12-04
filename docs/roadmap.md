@@ -516,7 +516,6 @@ make ci
 [Rust API guidelines](https://rust-lang.github.io/api-guidelines/) ·
 [Cargo book](https://doc.rust-lang.org/cargo/)
 
-
 ---
 
 ## 15. Performance parity with llama.cpp/Ollama (P0)
@@ -532,7 +531,6 @@ make ci
   - [x] **P15-04e** *(P0 · release blocker)* Add config flag, tests, and benchmarks for quantized attention.
 - [x] **P15-05** *(P0 · release blocker)* HTTP/runtime benchmark harness: auto-discover models in `quarrel-server`, expose tok/s metrics, and add `make bench-engines` comparing against Ollama and llama.cpp.
 
-
 ---
 
 ## 16. Nvidia Nemotron model family support (P0)
@@ -542,7 +540,6 @@ make ci
 - [x] **P16-03** *(P0 · release blocker)* Update native runtime forward pass and KV-cache geometry for Nemotron (attention, MoE, and sliding-window handling).
 - [x] **P16-04** *(P0 · release blocker)* Add tokenizer/chat-template tests and golden outputs for Nemotron variants.
 - [x] **P16-05** *(P0 · release blocker)* Add model-resolver fixtures and documentation for downloading/serving Nemotron GGUFs.
-
 
 ---
 

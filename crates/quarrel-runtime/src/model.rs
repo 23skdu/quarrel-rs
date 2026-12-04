@@ -360,11 +360,18 @@ impl ModelConfig {
                 reason: "RoPE dimension must be even and no larger than key width".to_owned(),
             });
         }
-        if (self.architecture == Architecture::Llama
-            || self.architecture == Architecture::Mistral
-            || self.architecture == Architecture::Qwen2
-            || self.architecture == Architecture::Qwen35)
-            && self.key_length != self.value_length
+        if matches!(
+            self.architecture,
+            Architecture::Llama
+                | Architecture::Mistral
+                | Architecture::Qwen2
+                | Architecture::Qwen35
+                | Architecture::Phi3
+                | Architecture::Granite
+                | Architecture::Nemotron
+                | Architecture::Cosmos3Edge
+                | Architecture::Alpamayo2Edge
+        ) && self.key_length != self.value_length
         {
             return Err(RuntimeError::Metadata {
                 key: "attention.value_length".to_owned(),
@@ -939,4 +946,202 @@ pub(crate) fn optional_metadata_string(
     key: &str,
 ) -> Result<Option<String>, RuntimeError> {
     optional_string(header, key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quarrel_gguf::{DType, GgufVersion, GgufWriter};
+    use std::path::PathBuf;
+
+    fn write_minimal_model(tag: &str, general_arch: &str, metadata_prefix: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "quarrel-model-test-{tag}-{}.gguf",
+            std::process::id()
+        ));
+        let vocab = 8usize;
+        let hidden = 8usize;
+        let intermediate = 16usize;
+        let heads = 2usize;
+        let kv_heads = 2usize;
+
+        let mut writer = GgufWriter::new(GgufVersion::V3);
+        writer
+            .set_metadata(
+                "general.architecture",
+                MetadataValue::String(general_arch.to_owned()),
+            )
+            .unwrap();
+        writer
+            .set_metadata(
+                format!("{metadata_prefix}.block_count"),
+                MetadataValue::Uint32(1),
+            )
+            .unwrap();
+        writer
+            .set_metadata(
+                format!("{metadata_prefix}.embedding_length"),
+                MetadataValue::Uint32(hidden as u32),
+            )
+            .unwrap();
+        writer
+            .set_metadata(
+                format!("{metadata_prefix}.feed_forward_length"),
+                MetadataValue::Uint32(intermediate as u32),
+            )
+            .unwrap();
+        writer
+            .set_metadata(
+                format!("{metadata_prefix}.attention.head_count"),
+                MetadataValue::Uint32(heads as u32),
+            )
+            .unwrap();
+        writer
+            .set_metadata(
+                format!("{metadata_prefix}.attention.head_count_kv"),
+                MetadataValue::Uint32(kv_heads as u32),
+            )
+            .unwrap();
+        writer
+            .set_metadata(
+                format!("{metadata_prefix}.context_length"),
+                MetadataValue::Uint32(16),
+            )
+            .unwrap();
+        writer
+            .set_metadata(
+                format!("{metadata_prefix}.rope.freq_base"),
+                MetadataValue::Float32(10_000.0),
+            )
+            .unwrap();
+        writer
+            .set_metadata(
+                format!("{metadata_prefix}.attention.layer_norm_rms_epsilon"),
+                MetadataValue::Float32(1e-5),
+            )
+            .unwrap();
+        writer
+            .set_metadata(
+                "tokenizer.ggml.model",
+                MetadataValue::String("llama".to_owned()),
+            )
+            .unwrap();
+        let tokens: Vec<MetadataValue> = (0..vocab)
+            .map(|i| MetadataValue::String(format!("t{i}")))
+            .collect();
+        writer
+            .set_metadata("tokenizer.ggml.tokens", MetadataValue::Array(tokens))
+            .unwrap();
+
+        let f32_bytes =
+            |vals: &[f32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let ones_h = f32_bytes(&vec![1.0f32; hidden]);
+        writer
+            .add_tensor(
+                "token_embd.weight",
+                vec![hidden as u64, vocab as u64],
+                DType::F32,
+                f32_bytes(&vec![0.1f32; vocab * hidden]),
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "output_norm.weight",
+                vec![hidden as u64],
+                DType::F32,
+                ones_h.clone(),
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.0.attn_norm.weight",
+                vec![hidden as u64],
+                DType::F32,
+                ones_h.clone(),
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.0.ffn_norm.weight",
+                vec![hidden as u64],
+                DType::F32,
+                ones_h,
+            )
+            .unwrap();
+
+        let bytes = writer.to_bytes().unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn nemotron_cosmos3_and_alpamayo_metadata_and_aliases_load() {
+        let cases = [
+            ("nemotron", "nemotron", Architecture::Nemotron, "nemotron"),
+            ("nemotron-h", "llama", Architecture::Nemotron, "nemotron"),
+            ("nemotron_h", "nemotron", Architecture::Nemotron, "nemotron"),
+            (
+                "cosmos3_edge",
+                "cosmos3_edge",
+                Architecture::Cosmos3Edge,
+                "cosmos3_edge",
+            ),
+            (
+                "cosmos3-edge",
+                "llama",
+                Architecture::Cosmos3Edge,
+                "cosmos3_edge",
+            ),
+            (
+                "cosmos3",
+                "cosmos3_edge",
+                Architecture::Cosmos3Edge,
+                "cosmos3_edge",
+            ),
+            (
+                "alpamayo2_edge",
+                "alpamayo2_edge",
+                Architecture::Alpamayo2Edge,
+                "alpamayo2_edge",
+            ),
+            (
+                "alpamayo2-edge",
+                "llama",
+                Architecture::Alpamayo2Edge,
+                "alpamayo2_edge",
+            ),
+            (
+                "alpamayo2",
+                "alpamayo2_edge",
+                Architecture::Alpamayo2Edge,
+                "alpamayo2_edge",
+            ),
+            (
+                "alpamayo",
+                "llama",
+                Architecture::Alpamayo2Edge,
+                "alpamayo2_edge",
+            ),
+        ];
+
+        for (idx, (arch_str, meta_prefix, expected_arch, expected_prefix)) in
+            cases.into_iter().enumerate()
+        {
+            assert_eq!(expected_arch.metadata_prefix(), expected_prefix);
+            assert_eq!(expected_arch.rope_type(), RopeType::Interleaved);
+
+            let path = write_minimal_model(&format!("{idx}-{arch_str}"), arch_str, meta_prefix);
+            let model = Model::open(&path).expect("model should open");
+            let cfg = model.config();
+            assert_eq!(cfg.architecture, expected_arch);
+            assert_eq!(cfg.rope_type(), RopeType::Interleaved);
+            assert!(cfg.is_global_layer(0));
+            assert_eq!(cfg.attention_window(0), cfg.context_length);
+            assert!((cfg.rope_theta_for_layer(0) - 10_000.0).abs() < f32::EPSILON);
+            let expected_scale = 1.0 / (cfg.key_length as f32).sqrt();
+            assert!((cfg.attention_scale() - expected_scale).abs() < 1e-6);
+
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }

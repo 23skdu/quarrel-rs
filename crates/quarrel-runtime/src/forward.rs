@@ -141,25 +141,28 @@ impl KvCache {
             let v_off = slot * value.len();
             entry.keys[k_off..k_off + key.len()].copy_from_slice(key);
             entry.values[v_off..v_off + value.len()].copy_from_slice(value);
+            if entry.quant == KvQuant::Q8_0
+                && entry.q8_keys.len() >= k_off + key.len()
+                && entry.q8_values.len() >= v_off + value.len()
+            {
+                entry.q8_key_scales[slot] =
+                    quantize_q8_0_into(key, &mut entry.q8_keys[k_off..k_off + key.len()]);
+                entry.q8_val_scales[slot] =
+                    quantize_q8_0_into(value, &mut entry.q8_values[v_off..v_off + value.len()]);
+            }
         } else {
             entry.keys.extend_from_slice(key);
             entry.values.extend_from_slice(value);
-            if entry.quant == KvQuant::Q8_0 {
-                let k_scale = key.iter().map(|v| v.abs()).fold(0.0f32, f32::max) / 127.0;
-                let k_inv = if k_scale == 0.0 { 0.0 } else { 1.0 / k_scale };
+            if entry.quant == KvQuant::Q8_0 && entry.q8_keys.len() + key.len() == entry.keys.len() {
+                let old_k_len = entry.q8_keys.len();
+                entry.q8_keys.resize(old_k_len + key.len(), 0);
+                let k_scale = quantize_q8_0_into(key, &mut entry.q8_keys[old_k_len..]);
                 entry.q8_key_scales.push(k_scale);
-                entry.q8_keys.extend(
-                    key.iter()
-                        .map(|&v| (v * k_inv).round().clamp(-127.0, 127.0) as i8),
-                );
-                let v_scale = value.iter().map(|v| v.abs()).fold(0.0f32, f32::max) / 127.0;
-                let v_inv = if v_scale == 0.0 { 0.0 } else { 1.0 / v_scale };
+
+                let old_v_len = entry.q8_values.len();
+                entry.q8_values.resize(old_v_len + value.len(), 0);
+                let v_scale = quantize_q8_0_into(value, &mut entry.q8_values[old_v_len..]);
                 entry.q8_val_scales.push(v_scale);
-                entry.q8_values.extend(
-                    value
-                        .iter()
-                        .map(|&v| (v * v_inv).round().clamp(-127.0, 127.0) as i8),
-                );
             }
         }
         if layer + 1 == self.layers.len() {
@@ -167,6 +170,16 @@ impl KvCache {
         }
         Ok(())
     }
+}
+
+/// Quantize `src` into `dst` using symmetric per-tensor Q8_0 and return the scale.
+fn quantize_q8_0_into(src: &[f32], dst: &mut [i8]) -> f32 {
+    let scale = src.iter().map(|v| v.abs()).fold(0.0f32, f32::max) / 127.0;
+    let inv = if scale == 0.0 { 0.0 } else { 1.0 / scale };
+    for (&v, out) in src.iter().zip(dst.iter_mut()) {
+        *out = (v * inv).round().clamp(-127.0, 127.0) as i8;
+    }
+    scale
 }
 
 /// A reusable model session with its own KV cache.
@@ -778,7 +791,10 @@ fn attention(
         let kv_head = head / kv_group;
         for (slot, &ring_slot) in visible_slots.iter().enumerate() {
             let offset = ring_slot * key_total + kv_head * config.key_length;
-            if cache.quant == KvQuant::Q8_0 && offset + config.key_length <= cache.q8_keys.len() {
+            if cache.quant == KvQuant::Q8_0
+                && cache.q8_keys.len() == cache.keys.len()
+                && offset + config.key_length <= cache.q8_keys.len()
+            {
                 let k_scale = cache.q8_key_scales.get(ring_slot).copied().unwrap_or(0.0);
                 let qk = &cache.q8_keys[offset..offset + config.key_length];
                 let mut sum = 0.0f32;
@@ -802,7 +818,9 @@ fn attention(
         dst.fill(0.0);
         for (slot, &ring_slot) in visible_slots.iter().enumerate() {
             let offset = ring_slot * value_total + kv_head * config.value_length;
-            if cache.quant == KvQuant::Q8_0 && offset + config.value_length <= cache.q8_values.len()
+            if cache.quant == KvQuant::Q8_0
+                && cache.q8_values.len() == cache.values.len()
+                && offset + config.value_length <= cache.q8_values.len()
             {
                 let v_scale = cache.q8_val_scales.get(ring_slot).copied().unwrap_or(0.0);
                 let qv = &cache.q8_values[offset..offset + config.value_length];
@@ -1408,14 +1426,520 @@ mod tests {
 
         let _ = std::fs::remove_file(&path);
     }
+
+    #[test]
+    fn nemotron_cosmos3_and_alpamayo_forward_pass_produce_finite_logits() {
+        use quarrel_gguf::{DType, GgufVersion, GgufWriter, MetadataValue};
+        let vocab = 8usize;
+        let hidden = 8usize;
+        let intermediate = 16usize;
+        let heads = 2usize;
+        let kv_heads = 2usize;
+        let f32_bytes =
+            |vals: &[f32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+
+        for (arch_str, meta_prefix, expected_arch) in [
+            ("nemotron", "nemotron", Architecture::Nemotron),
+            ("cosmos3-edge", "cosmos3_edge", Architecture::Cosmos3Edge),
+            ("alpamayo", "llama", Architecture::Alpamayo2Edge),
+        ] {
+            let path = std::env::temp_dir().join(format!(
+                "quarrel-forward-{arch_str}-{}.gguf",
+                std::process::id()
+            ));
+            let mut writer = GgufWriter::new(GgufVersion::V3);
+            writer
+                .set_metadata(
+                    "general.architecture",
+                    MetadataValue::String(arch_str.to_owned()),
+                )
+                .unwrap();
+            writer
+                .set_metadata(
+                    format!("{meta_prefix}.block_count"),
+                    MetadataValue::Uint32(1),
+                )
+                .unwrap();
+            writer
+                .set_metadata(
+                    format!("{meta_prefix}.embedding_length"),
+                    MetadataValue::Uint32(hidden as u32),
+                )
+                .unwrap();
+            writer
+                .set_metadata(
+                    format!("{meta_prefix}.feed_forward_length"),
+                    MetadataValue::Uint32(intermediate as u32),
+                )
+                .unwrap();
+            writer
+                .set_metadata(
+                    format!("{meta_prefix}.attention.head_count"),
+                    MetadataValue::Uint32(heads as u32),
+                )
+                .unwrap();
+            writer
+                .set_metadata(
+                    format!("{meta_prefix}.attention.head_count_kv"),
+                    MetadataValue::Uint32(kv_heads as u32),
+                )
+                .unwrap();
+            writer
+                .set_metadata(
+                    format!("{meta_prefix}.context_length"),
+                    MetadataValue::Uint32(16),
+                )
+                .unwrap();
+            writer
+                .set_metadata(
+                    format!("{meta_prefix}.rope.freq_base"),
+                    MetadataValue::Float32(10_000.0),
+                )
+                .unwrap();
+            writer
+                .set_metadata(
+                    format!("{meta_prefix}.attention.layer_norm_rms_epsilon"),
+                    MetadataValue::Float32(1e-5),
+                )
+                .unwrap();
+            writer
+                .set_metadata(
+                    "tokenizer.ggml.model",
+                    MetadataValue::String("llama".to_owned()),
+                )
+                .unwrap();
+            let tokens: Vec<MetadataValue> = (0..vocab)
+                .map(|i| MetadataValue::String(format!("t{i}")))
+                .collect();
+            writer
+                .set_metadata("tokenizer.ggml.tokens", MetadataValue::Array(tokens))
+                .unwrap();
+
+            let ones_h = f32_bytes(&vec![1.0f32; hidden]);
+            let w_hh = f32_bytes(&vec![0.05f32; hidden * hidden]);
+            let w_hi = f32_bytes(&vec![0.05f32; hidden * intermediate]);
+            let w_ih = f32_bytes(&vec![0.05f32; intermediate * hidden]);
+
+            writer
+                .add_tensor(
+                    "token_embd.weight",
+                    vec![hidden as u64, vocab as u64],
+                    DType::F32,
+                    f32_bytes(
+                        &(0..vocab * hidden)
+                            .map(|i| ((i % 5) as f32 - 2.0) * 0.1)
+                            .collect::<Vec<_>>(),
+                    ),
+                )
+                .unwrap();
+            writer
+                .add_tensor(
+                    "output_norm.weight",
+                    vec![hidden as u64],
+                    DType::F32,
+                    ones_h.clone(),
+                )
+                .unwrap();
+            writer
+                .add_tensor(
+                    "blk.0.attn_norm.weight",
+                    vec![hidden as u64],
+                    DType::F32,
+                    ones_h.clone(),
+                )
+                .unwrap();
+            writer
+                .add_tensor(
+                    "blk.0.ffn_norm.weight",
+                    vec![hidden as u64],
+                    DType::F32,
+                    ones_h,
+                )
+                .unwrap();
+            for tensor_name in [
+                "blk.0.attn_q.weight",
+                "blk.0.attn_k.weight",
+                "blk.0.attn_v.weight",
+                "blk.0.attn_output.weight",
+            ] {
+                writer
+                    .add_tensor(
+                        tensor_name,
+                        vec![hidden as u64, hidden as u64],
+                        DType::F32,
+                        w_hh.clone(),
+                    )
+                    .unwrap();
+            }
+            writer
+                .add_tensor(
+                    "blk.0.ffn_gate.weight",
+                    vec![hidden as u64, intermediate as u64],
+                    DType::F32,
+                    w_hi.clone(),
+                )
+                .unwrap();
+            writer
+                .add_tensor(
+                    "blk.0.ffn_up.weight",
+                    vec![hidden as u64, intermediate as u64],
+                    DType::F32,
+                    w_hi,
+                )
+                .unwrap();
+            writer
+                .add_tensor(
+                    "blk.0.ffn_down.weight",
+                    vec![intermediate as u64, hidden as u64],
+                    DType::F32,
+                    w_ih,
+                )
+                .unwrap();
+
+            let bytes = writer.to_bytes().unwrap();
+            std::fs::write(&path, bytes).unwrap();
+
+            let model = Model::open(&path).unwrap();
+            assert_eq!(model.config().architecture, expected_arch);
+            let mut session = InferenceSession::new(&model);
+            for (pos, tok) in [1u32, 3, 5].into_iter().enumerate() {
+                let logits = session.forward(tok, pos).unwrap();
+                assert_eq!(logits.len(), vocab);
+                assert!(logits.iter().all(|v| v.is_finite()));
+            }
+            assert_eq!(session.kv.len(), 3);
+
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 #[cfg(test)]
 mod kv_quant_tests {
     use super::*;
+    use quarrel_gguf::{DType, GgufVersion, GgufWriter, MetadataValue};
+    use std::path::PathBuf;
+
+    fn build_test_gemma3(name: &str, window: u32, sinks: u32) -> (Model, PathBuf) {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "quarrel_kv_quant_{name}_{}.gguf",
+            std::process::id()
+        ));
+        let hidden = 8usize;
+        let intermediate = 16usize;
+        let vocab = 16usize;
+        let mut writer = GgufWriter::new(GgufVersion::V3);
+        writer
+            .set_metadata(
+                "general.architecture",
+                MetadataValue::String("gemma3".to_owned()),
+            )
+            .unwrap();
+        writer
+            .set_metadata("gemma3.block_count", MetadataValue::Uint32(1))
+            .unwrap();
+        writer
+            .set_metadata(
+                "gemma3.embedding_length",
+                MetadataValue::Uint32(hidden as u32),
+            )
+            .unwrap();
+        writer
+            .set_metadata(
+                "gemma3.feed_forward_length",
+                MetadataValue::Uint32(intermediate as u32),
+            )
+            .unwrap();
+        writer
+            .set_metadata("gemma3.attention.head_count", MetadataValue::Uint32(2))
+            .unwrap();
+        writer
+            .set_metadata("gemma3.attention.head_count_kv", MetadataValue::Uint32(2))
+            .unwrap();
+        writer
+            .set_metadata("gemma3.attention.key_length", MetadataValue::Uint32(4))
+            .unwrap();
+        writer
+            .set_metadata("gemma3.attention.value_length", MetadataValue::Uint32(4))
+            .unwrap();
+        writer
+            .set_metadata("gemma3.context_length", MetadataValue::Uint32(16))
+            .unwrap();
+        writer
+            .set_metadata(
+                "gemma3.attention.sliding_window",
+                MetadataValue::Uint32(window),
+            )
+            .unwrap();
+        writer
+            .set_metadata("gemma3.attention.sink_tokens", MetadataValue::Uint32(sinks))
+            .unwrap();
+        writer
+            .set_metadata("gemma3.sliding_window_pattern", MetadataValue::Uint32(6))
+            .unwrap();
+        writer
+            .set_metadata("gemma3.vocab_size", MetadataValue::Uint32(vocab as u32))
+            .unwrap();
+        writer
+            .set_metadata("gemma3.rope.freq_base", MetadataValue::Float32(10_000.0))
+            .unwrap();
+        writer
+            .set_metadata(
+                "gemma3.attention.layer_norm_rms_epsilon",
+                MetadataValue::Float32(1e-5),
+            )
+            .unwrap();
+        writer
+            .set_metadata(
+                "tokenizer.ggml.model",
+                MetadataValue::String("llama".to_owned()),
+            )
+            .unwrap();
+        let tokens: Vec<MetadataValue> = (0..vocab)
+            .map(|i| MetadataValue::String(format!("t{i}")))
+            .collect();
+        writer
+            .set_metadata("tokenizer.ggml.tokens", MetadataValue::Array(tokens))
+            .unwrap();
+
+        let f32_bytes =
+            |vals: &[f32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let ones_h = f32_bytes(&vec![1.0f32; hidden]);
+        let ones_hd = f32_bytes(&[1.0f32; 4]);
+        let w_hh = f32_bytes(
+            &(0..hidden * hidden)
+                .map(|i| ((i % 5) as f32 - 2.0) * 0.05)
+                .collect::<Vec<_>>(),
+        );
+        let w_hi = f32_bytes(&vec![0.05f32; hidden * intermediate]);
+        let w_ih = f32_bytes(&vec![0.05f32; intermediate * hidden]);
+        writer
+            .add_tensor(
+                "token_embd.weight",
+                vec![hidden as u64, vocab as u64],
+                DType::F32,
+                f32_bytes(
+                    &(0..vocab * hidden)
+                        .map(|i| ((i % 7) as f32 - 3.0) * 0.1)
+                        .collect::<Vec<_>>(),
+                ),
+            )
+            .unwrap();
+        for name in [
+            "output_norm.weight",
+            "blk.0.attn_norm.weight",
+            "blk.0.ffn_norm.weight",
+            "blk.0.post_attention_norm.weight",
+            "blk.0.post_ffw_norm.weight",
+        ] {
+            writer
+                .add_tensor(name, vec![hidden as u64], DType::F32, ones_h.clone())
+                .unwrap();
+        }
+        for name in ["blk.0.attn_q_norm.weight", "blk.0.attn_k_norm.weight"] {
+            writer
+                .add_tensor(name, vec![4], DType::F32, ones_hd.clone())
+                .unwrap();
+        }
+        for name in [
+            "blk.0.attn_q.weight",
+            "blk.0.attn_k.weight",
+            "blk.0.attn_v.weight",
+            "blk.0.attn_output.weight",
+        ] {
+            writer
+                .add_tensor(
+                    name,
+                    vec![hidden as u64, hidden as u64],
+                    DType::F32,
+                    w_hh.clone(),
+                )
+                .unwrap();
+        }
+        writer
+            .add_tensor(
+                "blk.0.ffn_gate.weight",
+                vec![hidden as u64, intermediate as u64],
+                DType::F32,
+                w_hi.clone(),
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.0.ffn_up.weight",
+                vec![hidden as u64, intermediate as u64],
+                DType::F32,
+                w_hi,
+            )
+            .unwrap();
+        writer
+            .add_tensor(
+                "blk.0.ffn_down.weight",
+                vec![intermediate as u64, hidden as u64],
+                DType::F32,
+                w_ih,
+            )
+            .unwrap();
+
+        let mut f = std::fs::File::create(&path).unwrap();
+        writer.write_to(&mut f).unwrap();
+        let model = Model::open(&path).unwrap();
+        (model, path)
+    }
+
     #[test]
     fn kv_quant_enum_and_setter_work() {
         assert_ne!(KvQuant::F32, KvQuant::Q8_0);
         assert_eq!(KvQuant::Q8_0, KvQuant::Q8_0);
+    }
+
+    #[test]
+    fn q8_0_non_32_aligned_matches_f32_within_tolerance() {
+        let (model, path) = build_test_gemma3("non_aligned", 16, 0);
+        let mut f32_sess = InferenceSession::new(&model);
+        let mut q8_sess = InferenceSession::new(&model);
+        q8_sess.kv.set_quant(KvQuant::Q8_0);
+
+        for pos in 0..5 {
+            let tok = (pos + 1) as u32;
+            let f32_logits = f32_sess.forward(tok, pos).unwrap();
+            let q8_logits = q8_sess.forward(tok, pos).unwrap();
+            let max_diff = f32_logits
+                .iter()
+                .zip(&q8_logits)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 0.05,
+                "pos {pos} Q8_0 vs F32 max_diff {max_diff} too large"
+            );
+        }
+        assert_eq!(q8_sess.kv.layers[0].q8_keys.len(), 5 * 8);
+        assert_eq!(q8_sess.kv.layers[0].q8_key_scales.len(), 5);
+        assert_eq!(q8_sess.kv.layers[0].q8_values.len(), 5 * 8);
+        assert_eq!(q8_sess.kv.layers[0].q8_val_scales.len(), 5);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn q8_0_sliding_window_updates_wrapped_slots() {
+        let (model, path) = build_test_gemma3("sliding_window", 4, 0);
+        let mut f32_sess = InferenceSession::new(&model);
+        let mut q8_sess = InferenceSession::new(&model);
+        q8_sess.kv.set_quant(KvQuant::Q8_0);
+
+        let mut initial_slot0_q8 = Vec::new();
+        for pos in 0..7 {
+            let tok = (pos + 1) as u32;
+            let f32_logits = f32_sess.forward(tok, pos).unwrap();
+            let q8_logits = q8_sess.forward(tok, pos).unwrap();
+            if pos == 0 {
+                initial_slot0_q8 = q8_sess.kv.layers[0].q8_keys[..8].to_vec();
+            }
+            let max_diff = f32_logits
+                .iter()
+                .zip(&q8_logits)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 0.05,
+                "pos {pos} Q8_0 sliding window vs F32 max_diff {max_diff} too large"
+            );
+        }
+        // Slot 0 was overwritten at pos 4, so its Q8_0 payload must have changed.
+        assert_ne!(
+            &q8_sess.kv.layers[0].q8_keys[..8],
+            initial_slot0_q8.as_slice()
+        );
+        assert_eq!(q8_sess.kv.layers[0].q8_keys.len(), 4 * 8);
+        assert_eq!(q8_sess.kv.layers[0].q8_key_scales.len(), 4);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn q8_0_attention_sinks_preserve_sink_and_update_ring() {
+        let (model, path) = build_test_gemma3("sinks", 4, 1);
+        let mut f32_sess = InferenceSession::new(&model);
+        let mut q8_sess = InferenceSession::new(&model);
+        q8_sess.kv.set_quant(KvQuant::Q8_0);
+
+        let mut sink_q8_k = Vec::new();
+        let mut sink_k_scale = 0.0f32;
+        let mut slot1_q8_k = Vec::new();
+        for pos in 0..7 {
+            let tok = (pos + 1) as u32;
+            let f32_logits = f32_sess.forward(tok, pos).unwrap();
+            let q8_logits = q8_sess.forward(tok, pos).unwrap();
+            if pos == 0 {
+                sink_q8_k = q8_sess.kv.layers[0].q8_keys[..8].to_vec();
+                sink_k_scale = q8_sess.kv.layers[0].q8_key_scales[0];
+            } else if pos == 1 {
+                slot1_q8_k = q8_sess.kv.layers[0].q8_keys[8..16].to_vec();
+            }
+            assert_eq!(&q8_sess.kv.layers[0].q8_keys[..8], sink_q8_k.as_slice());
+            assert_eq!(q8_sess.kv.layers[0].q8_key_scales[0], sink_k_scale);
+            let max_diff = f32_logits
+                .iter()
+                .zip(&q8_logits)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 0.05,
+                "pos {pos} Q8_0 sinks vs F32 max_diff {max_diff} too large"
+            );
+        }
+        // Slot 1 (first ring slot after sink) was overwritten at pos 4.
+        assert_ne!(&q8_sess.kv.layers[0].q8_keys[8..16], slot1_q8_k.as_slice());
+        assert_eq!(q8_sess.kv.layers[0].q8_keys.len(), 4 * 8);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn set_quant_after_reset_clears_and_repopulates_q8_0() {
+        let (model, path) = build_test_gemma3("reset_set_quant", 16, 0);
+        let mut session = InferenceSession::new(&model);
+
+        session.forward(1, 0).unwrap();
+        session.forward(2, 1).unwrap();
+        assert!(session.kv.layers[0].q8_keys.is_empty());
+
+        session.reset();
+        session.kv.set_quant(KvQuant::Q8_0);
+        session.forward(1, 0).unwrap();
+        session.forward(2, 1).unwrap();
+        assert_eq!(session.kv.layers[0].q8_keys.len(), 2 * 8);
+        assert_eq!(session.kv.layers[0].q8_key_scales.len(), 2);
+
+        session.reset();
+        session.kv.set_quant(KvQuant::F32);
+        session.forward(1, 0).unwrap();
+        assert!(session.kv.layers[0].q8_keys.is_empty());
+        assert!(session.kv.layers[0].q8_key_scales.is_empty());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn q8_0_zero_kv_vectors_produce_finite_output() {
+        let (model, path) = build_test_gemma3("zero_kv", 16, 0);
+        let mut kv = KvCache::new(&model);
+        kv.set_quant(KvQuant::Q8_0);
+        let zeros = vec![0.0f32; 8];
+        kv.append(0, &zeros, &zeros, 0).unwrap();
+        assert_eq!(kv.layers[0].q8_key_scales, vec![0.0]);
+        assert_eq!(kv.layers[0].q8_val_scales, vec![0.0]);
+        assert_eq!(kv.layers[0].q8_keys, vec![0i8; 8]);
+        assert_eq!(kv.layers[0].q8_values, vec![0i8; 8]);
+
+        let query = vec![1.0f32; 8];
+        let mut out = vec![0.0f32; 8];
+        attention(&kv.layers[0], &query, model.config(), 0, 0, &mut out).unwrap();
+        assert!(out.iter().all(|&v| v == 0.0 && v.is_finite()));
+
+        let _ = std::fs::remove_file(&path);
     }
 }
