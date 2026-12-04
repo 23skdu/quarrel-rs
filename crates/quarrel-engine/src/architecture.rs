@@ -60,6 +60,8 @@ pub enum ArchitectureId {
     Smollm2,
     /// Granite dense decoder stacks.
     Granite,
+    /// Nvidia Nemotron decoder stacks.
+    Nemotron,
 }
 
 impl ArchitectureId {
@@ -73,6 +75,7 @@ impl ArchitectureId {
         Self::Phi3,
         Self::Smollm2,
         Self::Granite,
+        Self::Nemotron,
     ];
 
     /// Parses an identifier, accepting the small set of documented aliases.
@@ -94,6 +97,7 @@ impl ArchitectureId {
             "phi3" => Self::Phi3,
             "smollm2" | "smol_lm2" => Self::Smollm2,
             "granite" => Self::Granite,
+            "nemotron" | "nemotron-h" | "nemotron_h" => Self::Nemotron,
             _ => {
                 return Err(EngineError::UnknownArchitecture {
                     identifier: identifier.to_owned(),
@@ -115,6 +119,7 @@ impl ArchitectureId {
             Self::Phi3 => "phi3",
             Self::Smollm2 => "smollm2",
             Self::Granite => "granite",
+            Self::Nemotron => "nemotron",
         }
     }
 }
@@ -332,6 +337,7 @@ fn base_profile(id: ArchitectureId) -> ArchitectureProfile {
         ArchitectureId::Phi3 => (1, 48, 32, 128, None),
         ArchitectureId::Smollm2 => (1, 32, 16, 64, None),
         ArchitectureId::Granite => (1, 48, 24, 64, None),
+        ArchitectureId::Nemotron => (1, 80, 32, 128, None),
     };
     let hybrid = id == ArchitectureId::Qwen35;
     ArchitectureProfile {
@@ -402,6 +408,7 @@ mod tests {
         assert_eq!(ArchitectureId::Phi3.as_str(), "phi3");
         assert_eq!(ArchitectureId::Smollm2.as_str(), "smollm2");
         assert_eq!(ArchitectureId::Granite.as_str(), "granite");
+        assert_eq!(ArchitectureId::Nemotron.as_str(), "nemotron");
     }
 
     #[test]
@@ -455,7 +462,7 @@ mod tests {
             route_config(&ModelArchitecture::new("")),
             Err(EngineError::UnknownArchitecture { .. })
         ));
-        assert_eq!(ArchitectureId::SUPPORTED.len(), 8);
+        assert_eq!(ArchitectureId::SUPPORTED.len(), 9);
     }
 
     #[test]

@@ -537,7 +537,7 @@ make ci
 
 ## 16. Nvidia Nemotron model family support (P0)
 
-- [ ] **P16-01** *(P0 · release blocker)* Add Nemotron architecture routing and chat template presets in `quarrel-core` (architecture id, aliases, hybrid markers).
+- [x] **P16-01** *(P0 · release blocker)* Add Nemotron architecture routing and chat template presets in `quarrel-core` (architecture id, aliases, hybrid markers).
 - [ ] **P16-02** *(P0 · release blocker)* Extend GGUF tensor-name mapping and matvec dispatch for Nemotron-specific quant layouts (including any custom block formats).
 - [ ] **P16-03** *(P0 · release blocker)* Update native runtime forward pass and KV-cache geometry for Nemotron (attention, MoE, and sliding-window handling).
 - [ ] **P16-04** *(P0 · release blocker)* Add tokenizer/chat-template tests and golden outputs for Nemotron variants.
