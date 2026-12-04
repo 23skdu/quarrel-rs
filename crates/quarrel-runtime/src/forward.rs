@@ -771,11 +771,21 @@ fn attention(
         let kv_head = head / kv_group;
         for (slot, &ring_slot) in visible_slots.iter().enumerate() {
             let offset = ring_slot * key_total + kv_head * config.key_length;
-            let key = &cache.keys[offset..offset + config.key_length];
-            scores[slot] = dot_f32(q, key).map_err(|error| RuntimeError::Numeric {
-                operation: "attention score",
-                reason: error.to_string(),
-            })? * scale;
+            if cache.quant == KvQuant::Q8_0 && offset + config.key_length <= cache.q8_keys.len() {
+                let k_scale = cache.q8_key_scales.get(ring_slot).copied().unwrap_or(0.0);
+                let qk = &cache.q8_keys[offset..offset + config.key_length];
+                let mut sum = 0.0f32;
+                for (&qv, &kv) in q.iter().zip(qk) {
+                    sum += qv * (kv as f32) * k_scale;
+                }
+                scores[slot] = sum * scale;
+            } else {
+                let key = &cache.keys[offset..offset + config.key_length];
+                scores[slot] = dot_f32(q, key).map_err(|error| RuntimeError::Numeric {
+                    operation: "attention score",
+                    reason: error.to_string(),
+                })? * scale;
+            }
         }
         softmax_into(&scores, &mut probs).map_err(|error| RuntimeError::Numeric {
             operation: "attention softmax",
@@ -785,9 +795,19 @@ fn attention(
         dst.fill(0.0);
         for (slot, &ring_slot) in visible_slots.iter().enumerate() {
             let offset = ring_slot * value_total + kv_head * config.value_length;
-            let value = &cache.values[offset..offset + config.value_length];
-            for (dst, &value) in dst.iter_mut().zip(value) {
-                *dst = probs[slot].mul_add(value, *dst);
+            if cache.quant == KvQuant::Q8_0 && offset + config.value_length <= cache.q8_values.len()
+            {
+                let v_scale = cache.q8_val_scales.get(ring_slot).copied().unwrap_or(0.0);
+                let qv = &cache.q8_values[offset..offset + config.value_length];
+                let p = probs[slot] * v_scale;
+                for (dst, &v) in dst.iter_mut().zip(qv) {
+                    *dst = p.mul_add(v as f32, *dst);
+                }
+            } else {
+                let value = &cache.values[offset..offset + config.value_length];
+                for (dst, &value) in dst.iter_mut().zip(value) {
+                    *dst = probs[slot].mul_add(value, *dst);
+                }
             }
         }
     }
