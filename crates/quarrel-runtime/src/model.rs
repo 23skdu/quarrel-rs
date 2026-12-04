@@ -35,6 +35,8 @@ pub enum Architecture {
     Phi3,
     /// Granite models (Llama-family transformer).
     Granite,
+    /// Nvidia Nemotron models (Llama-family transformer).
+    Nemotron,
     /// Gemma 4 text models (treated as Gemma 3-family for now).
     Gemma4,
     /// Gemma 3 text models with q/k normalization and per-layer attention windows.
@@ -52,6 +54,7 @@ impl Architecture {
             Self::Qwen35 => "qwen35",
             Self::Phi3 => "phi3",
             Self::Granite => "granite",
+            Self::Nemotron => "nemotron",
             Self::Gemma4 => "gemma4",
             Self::Gemma3 => "gemma3",
         }
@@ -67,6 +70,7 @@ impl Architecture {
             Self::Qwen35 => RopeType::NeoX,
             Self::Phi3 => RopeType::Interleaved,
             Self::Granite => RopeType::Interleaved,
+            Self::Nemotron => RopeType::Interleaved,
             Self::Gemma4 => RopeType::NeoX,
             Self::Gemma3 => RopeType::NeoX,
         }
@@ -157,7 +161,8 @@ impl ModelConfig {
             | Architecture::Qwen2
             | Architecture::Qwen35
             | Architecture::Phi3
-            | Architecture::Granite => true,
+            | Architecture::Granite
+            | Architecture::Nemotron => true,
             Architecture::Gemma3 | Architecture::Gemma4 => {
                 self.sliding_window_pattern > 0
                     && (index + 1).is_multiple_of(self.sliding_window_pattern)
@@ -208,7 +213,8 @@ impl ModelConfig {
             | Architecture::Qwen2
             | Architecture::Qwen35
             | Architecture::Phi3
-            | Architecture::Granite => 1.0 / (self.key_length as f32).sqrt(),
+            | Architecture::Granite
+            | Architecture::Nemotron => 1.0 / (self.key_length as f32).sqrt(),
             Architecture::Gemma3 | Architecture::Gemma4 => 1.0,
         }
     }
@@ -222,6 +228,7 @@ impl ModelConfig {
             "qwen35" | "qwen3.5" | "qwen3" => Architecture::Qwen35,
             "phi3" => Architecture::Phi3,
             "granite" => Architecture::Granite,
+            "nemotron" | "nemotron-h" | "nemotron_h" => Architecture::Nemotron,
             "gemma4" => Architecture::Gemma4,
             "gemma3" => Architecture::Gemma3,
             other => return Err(RuntimeError::UnsupportedArchitecture(other.to_owned())),
