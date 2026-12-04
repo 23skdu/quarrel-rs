@@ -316,7 +316,7 @@ verified multi-architecture real-GGUF and Go-oracle runs.
 
 ## 14. Deep gap closure (P0)
 
-- [ ] **P14-01** *(P0 · release blocker)* Install and run Miri (`make miri`) on all unsafe/FFI-adjacent crates; fix or document any findings.
+- [x] **P14-01** *(P0 · release blocker)* Install and run Miri (`make miri`) on all unsafe/FFI-adjacent crates; fix or document any findings.
 - [ ] **P14-02** *(P0 · release blocker)* Run the full 60-second fuzz suite (`make fuzz`) on all eight targets and add regression unit tests for any crashes.
 - [ ] **P14-03** *(P0 · release blocker)* Eliminate remaining mutation survivors in `quarrel-core`, `quarrel-simd`, `quarrel-engine` (including `batch` and `grammar`) or classify them as equivalent in `.cargo/mutants.toml`.
 - [ ] **P14-04** *(P0 · release blocker)* Run external hardware gates: 4B `Q8_0` RSS gate, macOS `xcrun metal` execution, and CUDA accuracy gate on RTX 4060.
