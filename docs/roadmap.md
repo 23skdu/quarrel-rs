@@ -525,6 +525,11 @@ make ci
 - [x] **P15-02** *(P0 · release blocker)* Threaded GEMV: add a threaded GEMV path for decode and prefill with configurable thread count (`--threads`) and NUMA-aware scheduling.
 - [x] **P15-03** *(P0 · release blocker)* Better cache blocking: tune tile sizes and prefetching for L1/L2/L3 on x86_64 and AArch64; add iai-callgrind regression gates.
 - [ ] **P15-04** *(P0 · release blocker)* Quantized attention: implement Q8/Q4 KV attention and fused dequant-attention kernels to reduce decode bandwidth.
+  - [ ] **P15-04a** *(P0 · release blocker)* Add a quantized KV storage enum (`KvQuant::F32/F16/Q8_0/Q4_0`) and per-layer quantized buffers in `KvCache`.
+  - [ ] **P15-04b** *(P0 · release blocker)* Implement Q8_0/Q4_0 KV append (quantize on write) with scale metadata.
+  - [ ] **P15-04c** *(P0 · release blocker)* Implement dequant-on-read attention for Q8/Q4 KV and verify against f32 within tolerance.
+  - [ ] **P15-04d** *(P0 · release blocker)* Add fused dequant-attention kernels and SIMD dispatch.
+  - [ ] **P15-04e** *(P0 · release blocker)* Add config flag, tests, and benchmarks for quantized attention.
 - [x] **P15-05** *(P0 · release blocker)* HTTP/runtime benchmark harness: auto-discover models in `quarrel-server`, expose tok/s metrics, and add `make bench-engines` comparing against Ollama and llama.cpp.
 
 
