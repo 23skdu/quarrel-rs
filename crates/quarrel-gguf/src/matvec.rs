@@ -118,6 +118,110 @@ pub fn matvec(
     input: &[f32],
     out: &mut [f32],
 ) -> Result<(), GgufError> {
+    let rows = out.len();
+    if rows == 0 || input.is_empty() {
+        return matvec_one(dtype, weights, input, out);
+    }
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(rows)
+        .max(1);
+    if threads <= 1 || rows < 64 {
+        return matvec_one(dtype, weights, input, out);
+    }
+    let cols = input.len();
+    let rb = row_bytes(dtype, cols)?;
+    let expected = rows.checked_mul(rb).ok_or(GgufError::Overflow)?;
+    if weights.len() != expected {
+        // Fall back to single-threaded validation path.
+        return matvec_one(dtype, weights, input, out);
+    }
+    let chunk = rows / threads;
+    let mut result = Ok(());
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        let mut start = 0usize;
+        for t in 0..threads {
+            let end = if t + 1 == threads {
+                rows
+            } else {
+                start + chunk
+            };
+            let w0 = start * rb;
+            let w1 = end * rb;
+            let w_slice = &weights[w0..w1];
+            let out_addr = out.as_mut_ptr() as usize;
+            let inp = input;
+            handles.push(scope.spawn(move || {
+                // SAFETY: disjoint row ranges across threads.
+                let o_slice = unsafe {
+                    std::slice::from_raw_parts_mut((out_addr as *mut f32).add(start), end - start)
+                };
+                matvec_one(dtype, w_slice, inp, o_slice)
+            }));
+            start = end;
+        }
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    if result.is_ok() {
+                        result = Err(err);
+                    }
+                }
+                Err(_) => {
+                    if result.is_ok() {
+                        result = Err(GgufError::InvalidQuantArgument(
+                            "matvec worker panicked".to_owned(),
+                        ));
+                    }
+                }
+            }
+        }
+    });
+    result
+}
+
+/// Bytes per output row for a dtype.
+fn row_bytes(dtype: DType, cols: usize) -> Result<usize, GgufError> {
+    let block = |block_size: usize, block_bytes: usize| -> Result<usize, GgufError> {
+        if cols % block_size != 0 {
+            return Err(GgufError::InvalidQuantArgument(
+                "cols not block-aligned".to_owned(),
+            ));
+        }
+        Ok(cols / block_size * block_bytes)
+    };
+    match dtype {
+        DType::F32 => Ok(cols * 4),
+        DType::F16 | DType::BF16 => Ok(cols * 2),
+        DType::Q8_0 => block(32, 34),
+        DType::Q4_0 => block(32, 18),
+        DType::Q5_0 => block(32, 22),
+        DType::Q2_K | DType::Q3_K | DType::Q4_K | DType::Q5_K | DType::Q6_K => {
+            // K-quants use 256-element super-blocks.
+            let bytes = match dtype {
+                DType::Q2_K => 84,
+                DType::Q3_K => 110,
+                DType::Q4_K => 144,
+                DType::Q5_K => 176,
+                DType::Q6_K => 210,
+                _ => unreachable!(),
+            };
+            block(256, bytes)
+        }
+        other => Err(GgufError::UnsupportedDType(other)),
+    }
+}
+
+/// Single-threaded matvec implementation.
+pub fn matvec_one(
+    dtype: DType,
+    weights: &[u8],
+    input: &[f32],
+    out: &mut [f32],
+) -> Result<(), GgufError> {
     match dtype {
         DType::F32 => matvec_f32(weights, input, out),
         DType::F16 => matvec_f16(weights, input, out),
