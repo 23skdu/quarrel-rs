@@ -830,6 +830,29 @@ mod tests {
     }
 
     #[test]
+    fn kv_geometry_rejects_each_zero_dimension() {
+        assert!(KvGeometry::new(0, 2, 3).validate().is_err());
+        assert!(KvGeometry::new(4, 0, 3).validate().is_err());
+        assert!(KvGeometry::new(4, 2, 0).validate().is_err());
+    }
+
+    #[test]
+    fn empty_batch_reports_empty() {
+        let empty = Batch {
+            seq_ids: Vec::new(),
+            tokens: Vec::new(),
+            context_len: 0,
+        };
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn batch_tokens_round_trip() {
+        let valid = batch();
+        assert_eq!(valid.tokens(), &[1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
     fn batch_validates_shape_and_sequence_ids() {
         assert!(matches!(
             Batch::new(vec![], vec![], 2),

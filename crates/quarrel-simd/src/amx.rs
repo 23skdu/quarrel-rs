@@ -238,6 +238,34 @@ mod tests {
     }
 
     #[test]
+    fn supports_requires_all_components() {
+        for tile in [false, true] {
+            for bf16 in [false, true] {
+                for int8 in [false, true] {
+                    for os in [false, true] {
+                        let caps = AmxCapabilities {
+                            tile,
+                            bf16,
+                            int8,
+                            os_xsave_enabled: os,
+                        };
+                        assert_eq!(caps.supports_bf16(), tile && bf16 && os);
+                        assert_eq!(caps.supports_int8(), tile && int8 && os);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bf16_conversion_uses_high_half() {
+        assert_eq!(f32_to_bf16(1.0), 0x3f80);
+        assert_eq!(bf16_to_f32(0x3f80), 1.0);
+        assert_eq!(bf16_to_f32(f32_to_bf16(2.5)), 2.5);
+        assert_eq!(f32_to_bf16(0.0), 0);
+    }
+
+    #[test]
     fn bf16_tiled_gemm_matches_naive_across_tile_boundaries() {
         let (m, n, k) = (19, 17, 35);
         let a: Vec<u16> = (0..m * k)

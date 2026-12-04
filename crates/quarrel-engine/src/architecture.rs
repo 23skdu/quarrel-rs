@@ -393,6 +393,18 @@ mod tests {
     }
 
     #[test]
+    fn architecture_id_as_str_is_canonical() {
+        assert_eq!(ArchitectureId::Llama.as_str(), "llama");
+        assert_eq!(ArchitectureId::Qwen2.as_str(), "qwen2");
+        assert_eq!(ArchitectureId::Qwen35.as_str(), "qwen35");
+        assert_eq!(ArchitectureId::Mistral.as_str(), "mistral");
+        assert_eq!(ArchitectureId::Gemma4.as_str(), "gemma4");
+        assert_eq!(ArchitectureId::Phi3.as_str(), "phi3");
+        assert_eq!(ArchitectureId::Smollm2.as_str(), "smollm2");
+        assert_eq!(ArchitectureId::Granite.as_str(), "granite");
+    }
+
+    #[test]
     fn routes_qwen2() {
         let profile = assert_profile("qwen2", ArchitectureId::Qwen2, false, 1, 80, 128);
         assert_eq!(profile.hybrid_marker, HybridMarker::None);

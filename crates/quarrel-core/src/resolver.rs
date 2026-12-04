@@ -1041,7 +1041,13 @@ mod tests {
         let g2 = temp2.write("extra-model.gguf");
         by_source.add_source(ModelSource::Explicit(g2));
         assert_eq!(by_source.discover().unwrap().len(), 2);
-        let _default_res = ModelResolver::with_default_sources();
+        let default_res = ModelResolver::with_default_sources();
+        assert_eq!(
+            default_res.roots,
+            ModelResolver::with_sources(ModelSource::defaults()).roots
+        );
+        // Kills process_environment -> default map mutant.
+        assert_eq!(process_environment(), std::env::vars_os().collect());
 
         let btree_env = BTreeMap::from([("HOME", "/tmp/h"), ("USERPROFILE", "/tmp/u")]);
         assert_eq!(home_from(&btree_env), PathBuf::from("/tmp/h"));
