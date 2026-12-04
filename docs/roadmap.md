@@ -526,3 +526,14 @@ make ci
 - [x] **P15-03** *(P0 · release blocker)* Better cache blocking: tune tile sizes and prefetching for L1/L2/L3 on x86_64 and AArch64; add iai-callgrind regression gates.
 - [ ] **P15-04** *(P0 · release blocker)* Quantized attention: implement Q8/Q4 KV attention and fused dequant-attention kernels to reduce decode bandwidth.
 - [x] **P15-05** *(P0 · release blocker)* HTTP/runtime benchmark harness: auto-discover models in `quarrel-server`, expose tok/s metrics, and add `make bench-engines` comparing against Ollama and llama.cpp.
+
+
+---
+
+## 16. Nvidia Nemotron model family support (P0)
+
+- [ ] **P16-01** *(P0 · release blocker)* Add Nemotron architecture routing and chat template presets in `quarrel-core` (architecture id, aliases, hybrid markers).
+- [ ] **P16-02** *(P0 · release blocker)* Extend GGUF tensor-name mapping and matvec dispatch for Nemotron-specific quant layouts (including any custom block formats).
+- [ ] **P16-03** *(P0 · release blocker)* Update native runtime forward pass and KV-cache geometry for Nemotron (attention, MoE, and sliding-window handling).
+- [ ] **P16-04** *(P0 · release blocker)* Add tokenizer/chat-template tests and golden outputs for Nemotron variants.
+- [ ] **P16-05** *(P0 · release blocker)* Add model-resolver fixtures and documentation for downloading/serving Nemotron GGUFs.
