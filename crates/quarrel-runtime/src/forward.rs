@@ -3,6 +3,7 @@
 use crate::error::RuntimeError;
 use crate::model::{Architecture, Model, ModelConfig, RopeType};
 use quarrel_gguf::matvec::matvec;
+use quarrel_simd::turboquant::{TurboQuantType, dequantize_turbo_quant, polar_quant_variant};
 use quarrel_simd::{dot_f32, softmax_into};
 
 /// Quantization format for stored KV cache values.
@@ -16,6 +17,20 @@ pub enum KvQuant {
     Q8_0,
     /// 4-bit quantized (Q4_0).
     Q4_0,
+    /// 2-bit TurboQuant (PolarQuant).
+    Tq1_0,
+    /// 4-bit TurboQuant (PolarQuant).
+    Tq2_0,
+}
+
+impl KvQuant {
+    const fn turboquant_type(self) -> Option<TurboQuantType> {
+        match self {
+            Self::Tq1_0 => Some(TurboQuantType::Two),
+            Self::Tq2_0 => Some(TurboQuantType::Four),
+            Self::F32 | Self::F16 | Self::Q8_0 | Self::Q4_0 => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -27,6 +42,10 @@ struct LayerKv {
     q8_key_scales: Vec<f32>,
     q8_values: Vec<i8>,
     q8_val_scales: Vec<f32>,
+    tq_keys: Vec<i8>,
+    tq_key_scales: Vec<f32>,
+    tq_values: Vec<i8>,
+    tq_val_scales: Vec<f32>,
     ssm_state: Vec<f32>,
 }
 
@@ -53,6 +72,10 @@ impl KvCache {
                 q8_key_scales: Vec::new(),
                 q8_values: Vec::new(),
                 q8_val_scales: Vec::new(),
+                tq_keys: Vec::new(),
+                tq_key_scales: Vec::new(),
+                tq_values: Vec::new(),
+                tq_val_scales: Vec::new(),
                 ssm_state: Vec::new(),
             })
             .collect();
@@ -95,6 +118,10 @@ impl KvCache {
             layer.q8_key_scales.clear();
             layer.q8_values.clear();
             layer.q8_val_scales.clear();
+            layer.tq_keys.clear();
+            layer.tq_key_scales.clear();
+            layer.tq_values.clear();
+            layer.tq_val_scales.clear();
             layer.ssm_state.clear();
         }
         self.len = 0;
@@ -150,6 +177,17 @@ impl KvCache {
                 entry.q8_val_scales[slot] =
                     quantize_q8_0_into(value, &mut entry.q8_values[v_off..v_off + value.len()]);
             }
+            if let Some(tq_type) = entry.quant.turboquant_type()
+                && entry.tq_keys.len() >= k_off + key.len()
+                && entry.tq_values.len() >= v_off + value.len()
+            {
+                let (k_q, k_scale) = quantize_turboquant(key, tq_type)?;
+                let (v_q, v_scale) = quantize_turboquant(value, tq_type)?;
+                entry.tq_keys[k_off..k_off + key.len()].copy_from_slice(&k_q);
+                entry.tq_key_scales[slot] = k_scale;
+                entry.tq_values[v_off..v_off + value.len()].copy_from_slice(&v_q);
+                entry.tq_val_scales[slot] = v_scale;
+            }
         } else {
             entry.keys.extend_from_slice(key);
             entry.values.extend_from_slice(value);
@@ -163,6 +201,17 @@ impl KvCache {
                 entry.q8_values.resize(old_v_len + value.len(), 0);
                 let v_scale = quantize_q8_0_into(value, &mut entry.q8_values[old_v_len..]);
                 entry.q8_val_scales.push(v_scale);
+            }
+            if let Some(tq_type) = entry.quant.turboquant_type()
+                && entry.tq_keys.len() + key.len() == entry.keys.len()
+                && entry.tq_values.len() + value.len() == entry.values.len()
+            {
+                let (k_q, k_scale) = quantize_turboquant(key, tq_type)?;
+                let (v_q, v_scale) = quantize_turboquant(value, tq_type)?;
+                entry.tq_keys.extend_from_slice(&k_q);
+                entry.tq_key_scales.push(k_scale);
+                entry.tq_values.extend_from_slice(&v_q);
+                entry.tq_val_scales.push(v_scale);
             }
         }
         if layer + 1 == self.layers.len() {
@@ -180,6 +229,21 @@ fn quantize_q8_0_into(src: &[f32], dst: &mut [i8]) -> f32 {
         *out = (v * inv).round().clamp(-127.0, 127.0) as i8;
     }
     scale
+}
+
+/// Quantize `src` using PolarQuant from `quarrel_simd::turboquant`.
+fn quantize_turboquant(
+    src: &[f32],
+    tq_type: TurboQuantType,
+) -> Result<(Vec<i8>, f32), RuntimeError> {
+    let (quantized, scale, _residual) =
+        polar_quant_variant(src, &[], src.len(), tq_type).map_err(|error| {
+            RuntimeError::Numeric {
+                operation: "turboquant encode",
+                reason: error.to_string(),
+            }
+        })?;
+    Ok((quantized, scale))
 }
 
 /// A reusable model session with its own KV cache.
@@ -802,6 +866,22 @@ fn attention(
                     sum += qv * (kv as f32) * k_scale;
                 }
                 scores[slot] = sum * scale;
+            } else if cache.quant.turboquant_type().is_some()
+                && cache.tq_keys.len() == cache.keys.len()
+                && offset + config.key_length <= cache.tq_keys.len()
+            {
+                let k_scale = cache.tq_key_scales.get(ring_slot).copied().unwrap_or(0.0);
+                let qk = &cache.tq_keys[offset..offset + config.key_length];
+                let deq_k = dequantize_turbo_quant(qk, k_scale, &[], config.key_length).map_err(
+                    |error| RuntimeError::Numeric {
+                        operation: "turboquant key decode",
+                        reason: error.to_string(),
+                    },
+                )?;
+                scores[slot] = dot_f32(q, &deq_k).map_err(|error| RuntimeError::Numeric {
+                    operation: "attention score",
+                    reason: error.to_string(),
+                })? * scale;
             } else {
                 let key = &cache.keys[offset..offset + config.key_length];
                 scores[slot] = dot_f32(q, key).map_err(|error| RuntimeError::Numeric {
@@ -827,6 +907,21 @@ fn attention(
                 let p = probs[slot] * v_scale;
                 for (dst, &v) in dst.iter_mut().zip(qv) {
                     *dst = p.mul_add(v as f32, *dst);
+                }
+            } else if cache.quant.turboquant_type().is_some()
+                && cache.tq_values.len() == cache.values.len()
+                && offset + config.value_length <= cache.tq_values.len()
+            {
+                let v_scale = cache.tq_val_scales.get(ring_slot).copied().unwrap_or(0.0);
+                let qv = &cache.tq_values[offset..offset + config.value_length];
+                let deq_v = dequantize_turbo_quant(qv, v_scale, &[], config.value_length).map_err(
+                    |error| RuntimeError::Numeric {
+                        operation: "turboquant value decode",
+                        reason: error.to_string(),
+                    },
+                )?;
+                for (dst, &value) in dst.iter_mut().zip(&deq_v) {
+                    *dst = probs[slot].mul_add(value, *dst);
                 }
             } else {
                 let value = &cache.values[offset..offset + config.value_length];
@@ -1939,6 +2034,186 @@ mod kv_quant_tests {
         let mut out = vec![0.0f32; 8];
         attention(&kv.layers[0], &query, model.config(), 0, 0, &mut out).unwrap();
         assert!(out.iter().all(|&v| v == 0.0 && v.is_finite()));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn tq_enum_and_setter_work() {
+        assert_ne!(KvQuant::Tq1_0, KvQuant::Tq2_0);
+        assert_ne!(KvQuant::F32, KvQuant::Tq1_0);
+        assert_eq!(KvQuant::Tq1_0.turboquant_type(), Some(TurboQuantType::Two));
+        assert_eq!(KvQuant::Tq2_0.turboquant_type(), Some(TurboQuantType::Four));
+        assert_eq!(KvQuant::Q8_0.turboquant_type(), None);
+    }
+
+    #[test]
+    fn tq1_0_and_tq2_0_produce_finite_logits_and_match_f32() {
+        let (model, path) = build_test_gemma3("tq_accuracy", 16, 0);
+        let mut f32_sess = InferenceSession::new(&model);
+        let mut tq1_sess = InferenceSession::new(&model);
+        let mut tq2_sess = InferenceSession::new(&model);
+        tq1_sess.kv.set_quant(KvQuant::Tq1_0);
+        tq2_sess.kv.set_quant(KvQuant::Tq2_0);
+
+        for pos in 0..5 {
+            let tok = (pos + 1) as u32;
+            let f32_logits = f32_sess.forward(tok, pos).unwrap();
+            let tq1_logits = tq1_sess.forward(tok, pos).unwrap();
+            let tq2_logits = tq2_sess.forward(tok, pos).unwrap();
+
+            assert!(tq1_logits.iter().all(|v| v.is_finite()));
+            assert!(tq2_logits.iter().all(|v| v.is_finite()));
+
+            let tq1_diff = f32_logits
+                .iter()
+                .zip(&tq1_logits)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let tq2_diff = f32_logits
+                .iter()
+                .zip(&tq2_logits)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+
+            assert!(
+                tq2_diff < 0.25,
+                "pos {pos} Tq2_0 vs F32 max_diff {tq2_diff} too large"
+            );
+            assert!(
+                tq1_diff < 1.0,
+                "pos {pos} Tq1_0 vs F32 max_diff {tq1_diff} too large"
+            );
+        }
+
+        for sess in [&tq1_sess, &tq2_sess] {
+            assert_eq!(sess.kv.layers[0].tq_keys.len(), 5 * 8);
+            assert_eq!(sess.kv.layers[0].tq_key_scales.len(), 5);
+            assert_eq!(sess.kv.layers[0].tq_values.len(), 5 * 8);
+            assert_eq!(sess.kv.layers[0].tq_val_scales.len(), 5);
+        }
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn tq2_0_sliding_window_updates_wrapped_slots() {
+        let (model, path) = build_test_gemma3("tq_sliding_window", 4, 0);
+        let mut f32_sess = InferenceSession::new(&model);
+        let mut tq2_sess = InferenceSession::new(&model);
+        tq2_sess.kv.set_quant(KvQuant::Tq2_0);
+
+        let mut initial_slot0_tq = Vec::new();
+        for pos in 0..7 {
+            let tok = (pos + 1) as u32;
+            let f32_logits = f32_sess.forward(tok, pos).unwrap();
+            let tq2_logits = tq2_sess.forward(tok, pos).unwrap();
+            if pos == 0 {
+                initial_slot0_tq = tq2_sess.kv.layers[0].tq_keys[..8].to_vec();
+            }
+            assert!(tq2_logits.iter().all(|v| v.is_finite()));
+            let max_diff = f32_logits
+                .iter()
+                .zip(&tq2_logits)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 0.25,
+                "pos {pos} Tq2_0 sliding window vs F32 max_diff {max_diff} too large"
+            );
+        }
+        assert_ne!(
+            &tq2_sess.kv.layers[0].tq_keys[..8],
+            initial_slot0_tq.as_slice()
+        );
+        assert_eq!(tq2_sess.kv.layers[0].tq_keys.len(), 4 * 8);
+        assert_eq!(tq2_sess.kv.layers[0].tq_key_scales.len(), 4);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn tq2_0_attention_sinks_preserve_sink_and_update_ring() {
+        let (model, path) = build_test_gemma3("tq_sinks", 4, 1);
+        let mut f32_sess = InferenceSession::new(&model);
+        let mut tq2_sess = InferenceSession::new(&model);
+        tq2_sess.kv.set_quant(KvQuant::Tq2_0);
+
+        let mut sink_tq_k = Vec::new();
+        let mut sink_k_scale = 0.0f32;
+        let mut slot1_tq_k = Vec::new();
+        for pos in 0..7 {
+            let tok = (pos + 1) as u32;
+            let f32_logits = f32_sess.forward(tok, pos).unwrap();
+            let tq2_logits = tq2_sess.forward(tok, pos).unwrap();
+            if pos == 0 {
+                sink_tq_k = tq2_sess.kv.layers[0].tq_keys[..8].to_vec();
+                sink_k_scale = tq2_sess.kv.layers[0].tq_key_scales[0];
+            } else if pos == 1 {
+                slot1_tq_k = tq2_sess.kv.layers[0].tq_keys[8..16].to_vec();
+            }
+            assert!(tq2_logits.iter().all(|v| v.is_finite()));
+            assert_eq!(&tq2_sess.kv.layers[0].tq_keys[..8], sink_tq_k.as_slice());
+            assert_eq!(tq2_sess.kv.layers[0].tq_key_scales[0], sink_k_scale);
+            let max_diff = f32_logits
+                .iter()
+                .zip(&tq2_logits)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 0.25,
+                "pos {pos} Tq2_0 sinks vs F32 max_diff {max_diff} too large"
+            );
+        }
+        assert_ne!(&tq2_sess.kv.layers[0].tq_keys[8..16], slot1_tq_k.as_slice());
+        assert_eq!(tq2_sess.kv.layers[0].tq_keys.len(), 4 * 8);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn set_quant_after_reset_clears_and_repopulates_turboquant() {
+        let (model, path) = build_test_gemma3("tq_reset_set_quant", 16, 0);
+        let mut session = InferenceSession::new(&model);
+
+        session.forward(1, 0).unwrap();
+        session.forward(2, 1).unwrap();
+        assert!(session.kv.layers[0].tq_keys.is_empty());
+
+        session.reset();
+        session.kv.set_quant(KvQuant::Tq2_0);
+        session.forward(1, 0).unwrap();
+        session.forward(2, 1).unwrap();
+        assert_eq!(session.kv.layers[0].tq_keys.len(), 2 * 8);
+        assert_eq!(session.kv.layers[0].tq_key_scales.len(), 2);
+
+        session.reset();
+        session.kv.set_quant(KvQuant::F32);
+        session.forward(1, 0).unwrap();
+        assert!(session.kv.layers[0].tq_keys.is_empty());
+        assert!(session.kv.layers[0].tq_key_scales.is_empty());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn tq_zero_kv_vectors_produce_finite_output() {
+        let (model, path) = build_test_gemma3("tq_zero_kv", 16, 0);
+        for quant in [KvQuant::Tq1_0, KvQuant::Tq2_0] {
+            let mut kv = KvCache::new(&model);
+            kv.set_quant(quant);
+            let zeros = vec![0.0f32; 8];
+            kv.append(0, &zeros, &zeros, 0).unwrap();
+            assert_eq!(kv.layers[0].tq_key_scales, vec![1.0]);
+            assert_eq!(kv.layers[0].tq_val_scales, vec![1.0]);
+            assert_eq!(kv.layers[0].tq_keys, vec![0i8; 8]);
+            assert_eq!(kv.layers[0].tq_values, vec![0i8; 8]);
+
+            let query = vec![1.0f32; 8];
+            let mut out = vec![0.0f32; 8];
+            attention(&kv.layers[0], &query, model.config(), 0, 0, &mut out).unwrap();
+            assert!(out.iter().all(|&v| v == 0.0 && v.is_finite()));
+        }
 
         let _ = std::fs::remove_file(&path);
     }
