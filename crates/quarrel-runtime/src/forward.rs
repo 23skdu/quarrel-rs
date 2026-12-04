@@ -5,8 +5,22 @@ use crate::model::{Architecture, Model, ModelConfig, RopeType};
 use quarrel_gguf::matvec::matvec;
 use quarrel_simd::{dot_f32, softmax_into};
 
+/// Quantization format for stored KV cache values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KvQuant {
+    /// 32-bit floating point (default).
+    F32,
+    /// 16-bit floating point.
+    F16,
+    /// 8-bit quantized (Q8_0).
+    Q8_0,
+    /// 4-bit quantized (Q4_0).
+    Q4_0,
+}
+
 #[derive(Debug, Clone)]
 struct LayerKv {
+    quant: KvQuant,
     keys: Vec<f32>,
     values: Vec<f32>,
     ssm_state: Vec<f32>,
@@ -28,6 +42,7 @@ impl KvCache {
         let config = model.config();
         let layers = (0..config.block_count)
             .map(|_| LayerKv {
+                quant: KvQuant::F32,
                 keys: Vec::new(),
                 values: Vec::new(),
                 ssm_state: Vec::new(),
