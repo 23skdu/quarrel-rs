@@ -527,3 +527,19 @@ proptest! {
         }
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn for_backend_avx512_uses_avx512_kernels() {
+    let ks = KernelSet::for_backend(Backend::Avx512);
+    let expected = super::x86::avx512_kernels();
+    assert_eq!(ks.ops.dot as usize, expected.dot as usize);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn for_backend_neon_uses_neon_kernels() {
+    let ks = KernelSet::for_backend(Backend::Neon);
+    let expected = super::aarch64::neon_kernels();
+    assert_eq!(ks.ops.dot as usize, expected.dot as usize);
+}
