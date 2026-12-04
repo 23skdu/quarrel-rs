@@ -37,6 +37,10 @@ pub enum Architecture {
     Granite,
     /// Nvidia Nemotron models (Llama-family transformer).
     Nemotron,
+    /// NVIDIA Cosmos3-Edge models.
+    Cosmos3Edge,
+    /// NVIDIA Alpamayo 2 Edge models.
+    Alpamayo2Edge,
     /// Gemma 4 text models (treated as Gemma 3-family for now).
     Gemma4,
     /// Gemma 3 text models with q/k normalization and per-layer attention windows.
@@ -55,6 +59,8 @@ impl Architecture {
             Self::Phi3 => "phi3",
             Self::Granite => "granite",
             Self::Nemotron => "nemotron",
+            Self::Cosmos3Edge => "cosmos3_edge",
+            Self::Alpamayo2Edge => "alpamayo2_edge",
             Self::Gemma4 => "gemma4",
             Self::Gemma3 => "gemma3",
         }
@@ -71,6 +77,8 @@ impl Architecture {
             Self::Phi3 => RopeType::Interleaved,
             Self::Granite => RopeType::Interleaved,
             Self::Nemotron => RopeType::Interleaved,
+            Self::Cosmos3Edge => RopeType::Interleaved,
+            Self::Alpamayo2Edge => RopeType::Interleaved,
             Self::Gemma4 => RopeType::NeoX,
             Self::Gemma3 => RopeType::NeoX,
         }
@@ -162,7 +170,9 @@ impl ModelConfig {
             | Architecture::Qwen35
             | Architecture::Phi3
             | Architecture::Granite
-            | Architecture::Nemotron => true,
+            | Architecture::Nemotron
+            | Architecture::Cosmos3Edge
+            | Architecture::Alpamayo2Edge => true,
             Architecture::Gemma3 | Architecture::Gemma4 => {
                 self.sliding_window_pattern > 0
                     && (index + 1).is_multiple_of(self.sliding_window_pattern)
@@ -214,7 +224,9 @@ impl ModelConfig {
             | Architecture::Qwen35
             | Architecture::Phi3
             | Architecture::Granite
-            | Architecture::Nemotron => 1.0 / (self.key_length as f32).sqrt(),
+            | Architecture::Nemotron
+            | Architecture::Cosmos3Edge
+            | Architecture::Alpamayo2Edge => 1.0 / (self.key_length as f32).sqrt(),
             Architecture::Gemma3 | Architecture::Gemma4 => 1.0,
         }
     }
@@ -229,6 +241,10 @@ impl ModelConfig {
             "phi3" => Architecture::Phi3,
             "granite" => Architecture::Granite,
             "nemotron" | "nemotron-h" | "nemotron_h" => Architecture::Nemotron,
+            "cosmos3_edge" | "cosmos3-edge" | "cosmos3" => Architecture::Cosmos3Edge,
+            "alpamayo2_edge" | "alpamayo2-edge" | "alpamayo2" | "alpamayo" => {
+                Architecture::Alpamayo2Edge
+            }
             "gemma4" => Architecture::Gemma4,
             "gemma3" => Architecture::Gemma3,
             other => return Err(RuntimeError::UnsupportedArchitecture(other.to_owned())),

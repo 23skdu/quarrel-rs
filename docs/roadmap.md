@@ -540,5 +540,16 @@ make ci
 - [x] **P16-01** *(P0 · release blocker)* Add Nemotron architecture routing and chat template presets in `quarrel-core` (architecture id, aliases, hybrid markers).
 - [x] **P16-02** *(P0 · release blocker)* Extend GGUF tensor-name mapping and matvec dispatch for Nemotron-specific quant layouts (including any custom block formats).
 - [x] **P16-03** *(P0 · release blocker)* Update native runtime forward pass and KV-cache geometry for Nemotron (attention, MoE, and sliding-window handling).
-- [ ] **P16-04** *(P0 · release blocker)* Add tokenizer/chat-template tests and golden outputs for Nemotron variants.
-- [ ] **P16-05** *(P0 · release blocker)* Add model-resolver fixtures and documentation for downloading/serving Nemotron GGUFs.
+- [x] **P16-04** *(P0 · release blocker)* Add tokenizer/chat-template tests and golden outputs for Nemotron variants.
+- [x] **P16-05** *(P0 · release blocker)* Add model-resolver fixtures and documentation for downloading/serving Nemotron GGUFs.
+
+
+---
+
+## 17. Cosmos3-Edge, Alpamayo 2 Edge & Raspberry Pi Zero support (P0)
+
+- [x] **P17-01** *(P0 · release blocker)* Add Cosmos3-Edge and NVIDIA Alpamayo 2 Edge architecture routing and runtime support.
+- [ ] **P17-02** *(P0 · release blocker)* Audit 32-bit `usize` safety and pointer-width assumptions across `quarrel-core`, `quarrel-gguf`, and `quarrel-runtime` for ARMv6 (`arm-unknown-linux-gnueabihf` / Raspberry Pi Zero).
+- [ ] **P17-03** *(P0 · release blocker)* Ensure scalar fallback compiles cleanly on ARMv6 without NEON/AArch64 intrinsics.
+- [ ] **P17-04** *(P0 · release blocker)* Add low-RAM (512 MB) KV-cache/mmap limits and CLI flags for Raspberry Pi Zero deployment.
+- [ ] **P17-05** *(P0 · release blocker)* Add cross-compilation target (`make build-pi-zero`) and verification tests.

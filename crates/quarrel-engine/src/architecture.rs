@@ -62,6 +62,10 @@ pub enum ArchitectureId {
     Granite,
     /// Nvidia Nemotron decoder stacks.
     Nemotron,
+    /// NVIDIA Cosmos3-Edge decoder stacks.
+    Cosmos3Edge,
+    /// NVIDIA Alpamayo 2 Edge decoder stacks.
+    Alpamayo2Edge,
 }
 
 impl ArchitectureId {
@@ -76,6 +80,8 @@ impl ArchitectureId {
         Self::Smollm2,
         Self::Granite,
         Self::Nemotron,
+        Self::Cosmos3Edge,
+        Self::Alpamayo2Edge,
     ];
 
     /// Parses an identifier, accepting the small set of documented aliases.
@@ -98,6 +104,8 @@ impl ArchitectureId {
             "smollm2" | "smol_lm2" => Self::Smollm2,
             "granite" => Self::Granite,
             "nemotron" | "nemotron-h" | "nemotron_h" => Self::Nemotron,
+            "cosmos3_edge" | "cosmos3-edge" | "cosmos3" => Self::Cosmos3Edge,
+            "alpamayo2_edge" | "alpamayo2-edge" | "alpamayo2" | "alpamayo" => Self::Alpamayo2Edge,
             _ => {
                 return Err(EngineError::UnknownArchitecture {
                     identifier: identifier.to_owned(),
@@ -120,6 +128,8 @@ impl ArchitectureId {
             Self::Smollm2 => "smollm2",
             Self::Granite => "granite",
             Self::Nemotron => "nemotron",
+            Self::Cosmos3Edge => "cosmos3_edge",
+            Self::Alpamayo2Edge => "alpamayo2_edge",
         }
     }
 }
@@ -338,6 +348,8 @@ fn base_profile(id: ArchitectureId) -> ArchitectureProfile {
         ArchitectureId::Smollm2 => (1, 32, 16, 64, None),
         ArchitectureId::Granite => (1, 48, 24, 64, None),
         ArchitectureId::Nemotron => (1, 80, 32, 128, None),
+        ArchitectureId::Cosmos3Edge => (1, 64, 24, 128, None),
+        ArchitectureId::Alpamayo2Edge => (1, 64, 24, 128, None),
     };
     let hybrid = id == ArchitectureId::Qwen35;
     ArchitectureProfile {
@@ -409,6 +421,8 @@ mod tests {
         assert_eq!(ArchitectureId::Smollm2.as_str(), "smollm2");
         assert_eq!(ArchitectureId::Granite.as_str(), "granite");
         assert_eq!(ArchitectureId::Nemotron.as_str(), "nemotron");
+        assert_eq!(ArchitectureId::Cosmos3Edge.as_str(), "cosmos3_edge");
+        assert_eq!(ArchitectureId::Alpamayo2Edge.as_str(), "alpamayo2_edge");
     }
 
     #[test]
@@ -462,7 +476,7 @@ mod tests {
             route_config(&ModelArchitecture::new("")),
             Err(EngineError::UnknownArchitecture { .. })
         ));
-        assert_eq!(ArchitectureId::SUPPORTED.len(), 9);
+        assert_eq!(ArchitectureId::SUPPORTED.len(), 11);
     }
 
     #[test]
