@@ -23,6 +23,10 @@ struct LayerKv {
     quant: KvQuant,
     keys: Vec<f32>,
     values: Vec<f32>,
+    q8_keys: Vec<i8>,
+    q8_key_scales: Vec<f32>,
+    q8_values: Vec<i8>,
+    q8_val_scales: Vec<f32>,
     ssm_state: Vec<f32>,
 }
 
@@ -45,6 +49,10 @@ impl KvCache {
                 quant: KvQuant::F32,
                 keys: Vec::new(),
                 values: Vec::new(),
+                q8_keys: Vec::new(),
+                q8_key_scales: Vec::new(),
+                q8_values: Vec::new(),
+                q8_val_scales: Vec::new(),
                 ssm_state: Vec::new(),
             })
             .collect();
@@ -76,6 +84,10 @@ impl KvCache {
         for layer in &mut self.layers {
             layer.keys.clear();
             layer.values.clear();
+            layer.q8_keys.clear();
+            layer.q8_key_scales.clear();
+            layer.q8_values.clear();
+            layer.q8_val_scales.clear();
             layer.ssm_state.clear();
         }
         self.len = 0;
@@ -125,6 +137,23 @@ impl KvCache {
         } else {
             entry.keys.extend_from_slice(key);
             entry.values.extend_from_slice(value);
+            if entry.quant == KvQuant::Q8_0 {
+                let k_scale = key.iter().map(|v| v.abs()).fold(0.0f32, f32::max) / 127.0;
+                let k_inv = if k_scale == 0.0 { 0.0 } else { 1.0 / k_scale };
+                entry.q8_key_scales.push(k_scale);
+                entry.q8_keys.extend(
+                    key.iter()
+                        .map(|&v| (v * k_inv).round().clamp(-127.0, 127.0) as i8),
+                );
+                let v_scale = value.iter().map(|v| v.abs()).fold(0.0f32, f32::max) / 127.0;
+                let v_inv = if v_scale == 0.0 { 0.0 } else { 1.0 / v_scale };
+                entry.q8_val_scales.push(v_scale);
+                entry.q8_values.extend(
+                    value
+                        .iter()
+                        .map(|&v| (v * v_inv).round().clamp(-127.0, 127.0) as i8),
+                );
+            }
         }
         if layer + 1 == self.layers.len() {
             self.len += 1;
