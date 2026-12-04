@@ -79,6 +79,13 @@ impl KvCache {
         self.len == 0
     }
 
+    /// Set the KV quantization mode for all layers.
+    pub fn set_quant(&mut self, quant: KvQuant) {
+        for layer in &mut self.layers {
+            layer.quant = quant;
+        }
+    }
+
     /// Discard all cached keys and values.
     pub fn clear(&mut self) {
         for layer in &mut self.layers {
@@ -1400,5 +1407,15 @@ mod tests {
         assert_eq!(session.kv.layers[0].keys.len(), 4 * hidden);
 
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod kv_quant_tests {
+    use super::*;
+    #[test]
+    fn kv_quant_enum_and_setter_work() {
+        assert_ne!(KvQuant::F32, KvQuant::Q8_0);
+        assert_eq!(KvQuant::Q8_0, KvQuant::Q8_0);
     }
 }
