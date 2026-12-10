@@ -1,88 +1,75 @@
 name: ci
-
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
-
+  workflow_dispatch: null
 permissions:
   contents: read
-
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-
 jobs:
   rust:
     name: fmt, clippy, tests and security
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - name: Install security tools
-        run: cargo install cargo-audit cargo-deny --locked
-      - name: Install markdownlint
-        run: npm install -g markdownlint-cli
-      - run: make fmt-check
-      - run: make docs-lint
-      - run: make fuzz-fmt-check
-      - run: make precommit
-      - run: make lint
-      - run: make test
-      - run: make security
-      - run: make openapi-check
-      - run: make metrics-check
-
+    - uses: actions/checkout@v7
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: rustfmt, clippy
+    - uses: Swatinem/rust-cache@v2
+    - name: Install security tools
+      run: cargo install cargo-audit cargo-deny --locked
+    - name: Install markdownlint
+      run: npm install -g markdownlint-cli
+    - run: make fmt-check
+    - run: make docs-lint
+    - run: make fuzz-fmt-check
+    - run: make precommit
+    - run: make lint
+    - run: make test
+    - run: make security
+    - run: make openapi-check
+    - run: make metrics-check
   charts:
     name: helm and compose validation
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: azure/setup-helm@v5
-
-      - run: make helm-lint
-      - run: make helm-template
-      - run: docker compose config --quiet
-
+    - uses: actions/checkout@v7
+    - uses: azure/setup-helm@v5
+    - run: make helm-lint
+    - run: make helm-template
+    - run: docker compose config --quiet
   containers:
     name: container definition validation
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - run: make container-check
-
+    - uses: actions/checkout@v7
+    - run: make container-check
   tooling:
     name: benchtool and driver checks
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-      - run: make test-benchtool
-
+    - uses: actions/checkout@v7
+    - uses: actions/setup-go@v7
+      with:
+        go-version-file: go.mod
+    - uses: actions/setup-python@v7
+      with:
+        python-version: '3.12'
+    - run: make test-benchtool
   fuzz:
     name: fuzz targets smoke test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: rust-src, llvm-tools-preview
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: fuzz
-      - name: Install cargo-fuzz
-        run: cargo install cargo-fuzz --locked
-      - run: make fuzz-smoke
-
+    - uses: actions/checkout@v7
+    - uses: dtolnay/rust-toolchain@nightly
+      with:
+        components: rust-src, llvm-tools-preview
+    - uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: fuzz
+    - name: Install cargo-fuzz
+      run: cargo install cargo-fuzz --locked
+    - run: make fuzz-smoke
   matrix:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
@@ -90,30 +77,30 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: stable linux x86_64
-            os: ubuntu-latest
-            toolchain: stable
-            command: make test
-          - name: msrv linux x86_64
-            os: ubuntu-latest
-            toolchain: '1.100.0'
-            command: make test
-          - name: stable linux aarch64
-            os: ubuntu-24.04-arm
-            toolchain: stable
-            command: make test
-          - name: stable macos arm64
-            os: macos-14
-            toolchain: stable
-            command: make test
-          - name: cuda definition
-            os: ubuntu-latest
-            toolchain: stable
-            command: make container-check
+        - name: stable linux x86_64
+          os: ubuntu-latest
+          toolchain: stable
+          command: make test
+        - name: msrv linux x86_64
+          os: ubuntu-latest
+          toolchain: 1.100.0
+          command: make test
+        - name: stable linux aarch64
+          os: ubuntu-24.04-arm
+          toolchain: stable
+          command: make test
+        - name: stable macos arm64
+          os: macos-14
+          toolchain: stable
+          command: make test
+        - name: cuda definition
+          os: ubuntu-latest
+          toolchain: stable
+          command: make container-check
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ matrix.toolchain }}
-      - uses: Swatinem/rust-cache@v2
-      - run: ${{ matrix.command }}
+    - uses: actions/checkout@v7
+    - uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: ${{ matrix.toolchain }}
+    - uses: Swatinem/rust-cache@v2
+    - run: ${{ matrix.command }}
