@@ -1,5 +1,8 @@
 # quarrel-rs — Technical Roadmap
 
+This project is released under the [Unlicense](https://unlicense.org).
+
+
 > **Status:** v1.0.0 released; all Phases 0–13 are complete with unit, property, fuzz, mutation, and
 > Go-oracle parity tests. The OpenAI/OpenAPI HTTP plane, embedded WebUI, Ollama shims, Python
 > Flight SDK with generate/embed, paged KV/batching/radix prefix engine primitives, architecture
